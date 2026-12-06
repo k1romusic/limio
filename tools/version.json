@@ -1,13 +1,13 @@
 {
-  "versionCode": 16,
-  "versionName": "1.8.0",
-  "apkUrl": "https://github.com/k1romusic/limio-updates/releases/download/v1.8.0/LIMIO_v1.8.0.apk",
-  "sha256": "78d5ba3ade5579a2787cf3ab2619e321238688929e159d39ca7464a5a022639f",
+  "versionCode": 17,
+  "versionName": "1.8.1",
+  "apkUrl": "https://github.com/k1romusic/limio-updates/releases/download/v1.8.1/LIMIO_v1.8.1.apk",
+  "sha256": "5d32c71aa966d465dbc1330b20ce0b07ce49a834e3bdae693c3c7cf17887c682",
   "apkSizeBytes": 35901412,
   "mandatory": false,
   "changelog": [
-    "Автообновление по воздуху (OTA) прямо с пульта ТВ",
-    "Горячее обновление зеркал без переустановки приложения",
-    "Новая титановая иконка и экран загрузки в стиле Apple"
+    "Живая проверка автообновления по воздуху с пульта ТВ",
+    "Быстрая перемотка ±15 сек и разгон 2x–16x при удержании",
+    "Автосинхронизация зеркал без переустановки"
   ]
 }
