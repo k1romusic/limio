@@ -1,0 +1,13 @@
+{
+  "versionCode": 16,
+  "versionName": "1.8.0",
+  "apkUrl": "https://github.com/k1romusic/limio-updates/releases/download/v1.8.0/LIMIO_v1.8.0.apk",
+  "sha256": "78d5ba3ade5579a2787cf3ab2619e321238688929e159d39ca7464a5a022639f",
+  "apkSizeBytes": 35901412,
+  "mandatory": false,
+  "changelog": [
+    "Автообновление по воздуху (OTA) прямо с пульта ТВ",
+    "Горячее обновление зеркал без переустановки приложения",
+    "Новая титановая иконка и экран загрузки в стиле Apple"
+  ]
+}

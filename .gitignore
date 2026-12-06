@@ -1,0 +1,25 @@
+# Android / Gradle build artifacts & caches
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.iml
+.idea/
+local.properties
+
+# Release signing keys & credentials (NEVER commit to git!)
+keystore/
+*.jks
+*.keystore
+keystore.properties
+
+# Compiled binary APKs (distributed via GitHub Releases, not git history)
+release/*.apk
+app/release/
+
+# macOS junk
+.DS_Store
+._*

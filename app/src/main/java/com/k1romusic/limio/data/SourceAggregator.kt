@@ -1,0 +1,801 @@
+package com.k1romusic.limio.data
+
+import com.k1romusic.limio.model.MediaDetails
+import com.k1romusic.limio.model.OnlineStreamOption
+import com.k1romusic.limio.model.SkipSegment
+import com.k1romusic.limio.model.SubtitleTrackOption
+import com.k1romusic.limio.model.TorrentReleaseOption
+import com.k1romusic.limio.network.LimioNetwork
+import com.k1romusic.limio.update.LimioRemoteConfig
+import com.k1romusic.limio.util.LimioLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.Locale
+
+data class AggregatedSources(
+    val onlineStreams: List<OnlineStreamOption>,
+    val torrents: List<TorrentReleaseOption>
+)
+
+/**
+ * Resolves clean, ad-free, maximum-quality voiceover streams (1080p Full HD DASH/HLS + 4K Ultra HD)
+ * in parallel, signs CDN URLs automatically, and extracts embedded intro/credits skip markers.
+ */
+class SourceAggregator {
+
+    companion object {
+        private val EMBED_MIRRORS = listOf(
+            "https://api.kinogram.best",
+            "https://api.nextembed.ws"
+        )
+        private val TORRENT_INDEXERS = listOf(
+            "http://crab.rip/api/v1.0/torrents",
+            "https://jr.maxvol.pro/api/v1.0/torrents",
+            "http://jacred.freebie.tom.ru/api/v1.0/torrents"
+        )
+        private val EXCLUDED_UKR_TRACKERS = setOf("mazepa", "toloka", "hurtom")
+    }
+
+    suspend fun loadSources(
+        details: MediaDetails,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        preferredStudio: String
+    ): AggregatedSources = withContext(Dispatchers.IO) {
+        coroutineScope {
+            val onlineJob = async {
+                resolveAllOnlineStreams(details, seasonNumber, episodeNumber, preferredStudio)
+            }
+            val torrentJob = async {
+                resolveAllTorrents(details, seasonNumber, preferredStudio)
+            }
+            AggregatedSources(
+                onlineStreams = onlineJob.await(),
+                torrents = torrentJob.await()
+            )
+        }
+    }
+
+    suspend fun loadOnlineOnly(
+        details: MediaDetails,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        preferredStudio: String
+    ): List<OnlineStreamOption> = withContext(Dispatchers.IO) {
+        resolveAllOnlineStreams(details, seasonNumber, episodeNumber, preferredStudio)
+    }
+
+    suspend fun loadTorrentsOnly(
+        details: MediaDetails,
+        seasonNumber: Int,
+        preferredStudio: String
+    ): List<TorrentReleaseOption> = withContext(Dispatchers.IO) {
+        resolveAllTorrents(details, seasonNumber, preferredStudio)
+    }
+
+    private suspend fun resolveAllOnlineStreams(
+        details: MediaDetails,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        preferredStudio: String
+    ): List<OnlineStreamOption> = coroutineScope {
+        val jobs = buildList {
+            if (details.imdbId.isNotBlank()) {
+                add(async { withTimeoutOrNull(4_500L) { fetchMultiAudioEmbedStreams(details, seasonNumber, episodeNumber) }.orEmpty() })
+            }
+            add(async { withTimeoutOrNull(3_800L) { fetchBwaLiteStreams(details, seasonNumber, episodeNumber) }.orEmpty() })
+            if (details.genres.any { it.contains("Мульт", ignoreCase = true) || it.contains("Аниме", ignoreCase = true) }) {
+                add(async { withTimeoutOrNull(3_800L) { fetchAniLibertyStreams(details, episodeNumber) }.orEmpty() })
+            }
+        }
+
+        val combined = jobs.awaitAll().flatten()
+
+        // Deduplicate identical studio names from same provider while prioritizing clean Russian dubs
+        val seenStudioProvider = HashSet<String>()
+        val deduped = combined.filter { opt ->
+            val key = "${opt.providerName}_${opt.studioName}"
+            seenStudioProvider.add(key)
+        }
+
+        deduped.sortedWith(
+            compareBy<OnlineStreamOption> {
+                // Clean ad-free versions ALWAYS go first; ad-warned versions stay available at the bottom!
+                if (it.hasAdsWarning) 1 else 0
+            }.thenByDescending {
+                VoiceNormalizer.studioMatchesPreference(it.studioName, preferredStudio)
+            }.thenByDescending {
+                it.qualityLabel.contains("4K") || it.qualityLabel.contains("1080p")
+            }.thenBy {
+                studioPriorityRank(it.studioName)
+            }
+        )
+    }
+
+    private fun studioPriorityRank(studioName: String): Int {
+        val lower = studioName.lowercase(Locale.ROOT)
+        return when {
+            lower == "дубляж" -> 0
+            lower.contains("red head") -> 1
+            lower.contains("кинопоиск") || lower.contains("амедиа") -> 2
+            lower.contains("hdrezka studio") -> 3
+            lower.contains("кубик") -> 4
+            lower.contains("lostfilm") || lower.contains("tvshows") -> 5
+            lower.contains("украин") -> 20
+            lower.contains("оригинал") -> 15
+            else -> 8
+        }
+    }
+
+    /**
+     * Primary ad-free multi-audio Full HD DASH/HLS resolver.
+     * Signs dynamic CDN token and prioritizes 1920p VP9 + 48kHz Opus DASH stream with HLS fallback.
+     */
+    private fun fetchMultiAudioEmbedStreams(
+        details: MediaDetails,
+        seasonNumber: Int,
+        episodeNumber: Int
+    ): List<OnlineStreamOption> {
+        val imdb = details.imdbId.trim()
+        if (imdb.isEmpty()) return emptyList()
+
+        val embedMirrors = (LimioRemoteConfig.embedMirrors + EMBED_MIRRORS).distinct()
+        for (mirror in embedMirrors) {
+            val url = "$mirror/embed/imdb/$imdb"
+            val html = LimioNetwork.getString(
+                url,
+                mapOf("Referer" to "$mirror/")
+            ) ?: continue
+
+            val parsed = parseMakePlayerHtml(
+                html = html,
+                origin = mirror,
+                isSeries = details.isSeries,
+                targetSeason = seasonNumber.coerceAtLeast(1),
+                targetEpisode = episodeNumber.coerceAtLeast(1)
+            )
+            if (parsed.isNotEmpty()) {
+                LimioLogger.info("SOURCES", "Resolved ${parsed.size} clean studio voices via $mirror for $imdb")
+                return parsed
+            }
+        }
+        return emptyList()
+    }
+
+    internal fun extractDynamicSignatureToken(html: String): String {
+        // Matches: o[k]+='&'+<varName> followed by var lok = 1, <varName> = "<token>"
+        val varMatch = Regex("""o\[k\]\s*\+=\s*['"]&['"]\s*\+\s*([a-zA-Z0-9_]+)""").find(html)
+        val varName = varMatch?.groupValues?.get(1).orEmpty()
+        if (varName.isNotBlank()) {
+            val lokMatch = Regex("""var\s+lok\s*=\s*\d+\s*,\s*${Regex.escape(varName)}\s*=\s*["']([^"']+)["']""").find(html)
+            if (lokMatch != null) return lokMatch.groupValues[1]
+
+            // Secondary match outside decoy string
+            val allAssigns = Regex("""(?<![a-zA-Z0-9_,'"])${Regex.escape(varName)}\s*=\s*["']([^"']+)["']\s*;""")
+                .findAll(html)
+                .map { it.groupValues[1] }
+                .toList()
+            if (allAssigns.isNotEmpty()) return allAssigns.last()
+        }
+        return ""
+    }
+
+    private fun signStreamUrl(url: String, token: String): String {
+        if (url.isBlank()) return ""
+        val clean = url.replace("\\/", "/")
+        if (token.isBlank() || clean.endsWith("&$token") || clean.contains("&$token&")) return clean
+        val sep = if (clean.contains("?")) "&" else "?"
+        return "$clean$sep$token"
+    }
+
+    internal fun parseMakePlayerHtml(
+        html: String,
+        origin: String,
+        isSeries: Boolean,
+        targetSeason: Int,
+        targetEpisode: Int
+    ): List<OnlineStreamOption> {
+        val headers = mapOf(
+            "Origin" to origin,
+            "Referer" to "$origin/"
+        )
+        val sigToken = extractDynamicSignatureToken(html)
+
+        if (isSeries) {
+            val seasonsIdx = html.indexOf("seasons:")
+            if (seasonsIdx != -1) {
+                val bracketStart = html.indexOf('[', seasonsIdx)
+                val seasonsJsonStr = extractBalancedJson(html, bracketStart, '[', ']')
+                if (!seasonsJsonStr.isNullOrBlank()) {
+                    val seasonsArr = runCatching { JSONArray(seasonsJsonStr) }.getOrNull()
+                    if (seasonsArr != null) {
+                        var chosenEpObj: JSONObject? = null
+                        for (i in 0 until seasonsArr.length()) {
+                            val sObj = seasonsArr.optJSONObject(i) ?: continue
+                            if (sObj.optInt("season", -1) == targetSeason) {
+                                val eps = sObj.optJSONArray("episodes") ?: continue
+                                for (j in 0 until eps.length()) {
+                                    val ep = eps.optJSONObject(j) ?: continue
+                                    if (ep.optString("episode").toIntOrNull() == targetEpisode) {
+                                        chosenEpObj = ep
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if (chosenEpObj != null) {
+                            return buildStreamsFromVideoNode(chosenEpObj, headers, sigToken, "S${targetSeason}E${targetEpisode}")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Movie (or single-stream fallback)
+        val hlsMatch = Regex(""""?hls"?\s*:\s*["'](https?://[^"']+)["']""").find(html)
+        val dashMatch = Regex(""""?dash"?\s*:\s*["'](https?://[^"']+)["']""").find(html)
+        val signedHls = signStreamUrl(hlsMatch?.groupValues?.get(1).orEmpty(), sigToken)
+        val signedDash = signStreamUrl(dashMatch?.groupValues?.get(1).orEmpty(), sigToken)
+        if (signedHls.isBlank() && signedDash.isBlank()) return emptyList()
+
+        val audioKeyIdx = html.indexOf("audio:").takeIf { it != -1 } ?: html.indexOf("\"audio\":")
+        val indexedVoices = mutableListOf<Triple<Int, String, String>>()
+        val allSlotLabels = mutableListOf<String>()
+        if (audioKeyIdx != -1) {
+            val braceStart = html.indexOf('{', audioKeyIdx)
+            val audioJson = extractBalancedJson(html, braceStart, '{', '}')
+            if (!audioJson.isNullOrBlank()) {
+                val aObj = runCatching { JSONObject(audioJson) }.getOrNull()
+                val namesArr = aObj?.optJSONArray("names")
+                if (namesArr != null) {
+                    for (i in 0 until namesArr.length()) {
+                        val rawName = namesArr.optString(i)
+                        val normalized = if (VoiceNormalizer.isJunkVoiceTrack(rawName)) "" else VoiceNormalizer.normalizeStudioName(rawName)
+                        val warn = VoiceNormalizer.detectContentWarning(rawName)
+                        allSlotLabels.add(normalized.ifBlank { "Скрытая дорожка" })
+                        if (normalized.isNotBlank() && normalized != "Украинская дорожка") {
+                            indexedVoices.add(Triple(i, normalized, warn))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (indexedVoices.isEmpty()) {
+            indexedVoices.add(Triple(0, "Дубляж", ""))
+            if (allSlotLabels.isEmpty()) allSlotLabels.add("Дубляж")
+        }
+
+        // Extract movie subtitles (cc: [...]) and embedded skip sections (sections: [...])
+        val movieSubtitles = run {
+            val ccIdx = html.indexOf("cc:").takeIf { it != -1 } ?: html.indexOf("\"cc\":")
+            if (ccIdx != -1) {
+                val brStart = html.indexOf('[', ccIdx)
+                val ccJson = if (brStart != -1 && brStart - ccIdx < 24) extractBalancedJson(html, brStart, '[', ']') else null
+                parseSubtitlesJsonArray(ccJson?.let { runCatching { JSONArray(it) }.getOrNull() }, sigToken)
+            } else emptyList()
+        }
+        val movieSkips = run {
+            val secIdx = html.indexOf("sections:").takeIf { it != -1 } ?: html.indexOf("\"sections\":")
+            if (secIdx != -1) {
+                val brStart = html.indexOf('[', secIdx)
+                val secJson = if (brStart != -1 && brStart - secIdx < 32) extractBalancedJson(html, brStart, '[', ']') else null
+                parseCollapsSections(secJson?.let { runCatching { JSONArray(it) }.getOrNull() })
+            } else emptyList()
+        }
+        val hasEmbeddedAdSection = movieSkips.any { it.kind == "ads" }
+
+        val primaryUrl = signedDash.ifBlank { signedHls }
+        val fallbackUrl = if (signedDash.isNotBlank() && signedHls.isNotBlank()) signedHls else ""
+
+        return indexedVoices.map { (trackIdx, studio, warn) ->
+            val effectiveWarn = when {
+                warn.isNotEmpty() -> warn
+                hasEmbeddedAdSection -> "Возможна реклама (автопропуск)"
+                else -> ""
+            }
+            OnlineStreamOption(
+                id = "embed_movie_$trackIdx",
+                providerName = "Основной кинозал",
+                studioName = studio,
+                qualityLabel = "Full HD 1080p",
+                audioFormatLabel = if (effectiveWarn.isEmpty()) "Чистый звук · Без рекламы" else "Чистый звук",
+                streamUrl = primaryUrl,
+                dashUrl = signedDash,
+                fallbackUrl = fallbackUrl,
+                preferredAudioIndex = trackIdx,
+                allVoicesInStream = allSlotLabels,
+                subtitles = movieSubtitles.distinctBy { it.label },
+                embeddedSkips = movieSkips,
+                headers = headers,
+                hasAdsWarning = effectiveWarn.isNotEmpty(),
+                warningLabel = effectiveWarn
+            )
+        }
+    }
+
+    private fun buildStreamsFromVideoNode(
+        node: JSONObject,
+        headers: Map<String, String>,
+        sigToken: String,
+        tag: String
+    ): List<OnlineStreamOption> {
+        val signedHls = signStreamUrl(node.optString("hls"), sigToken)
+        val signedDash = signStreamUrl(node.optString("dash"), sigToken)
+        if (signedHls.isBlank() && signedDash.isBlank()) return emptyList()
+
+        val audioObj = node.optJSONObject("audio")
+        val namesArr = audioObj?.optJSONArray("names")
+        val indexedVoices = mutableListOf<Triple<Int, String, String>>()
+        val allSlotLabels = mutableListOf<String>()
+        if (namesArr != null) {
+            for (i in 0 until namesArr.length()) {
+                val raw = namesArr.optString(i)
+                val normalized = if (VoiceNormalizer.isJunkVoiceTrack(raw)) "" else VoiceNormalizer.normalizeStudioName(raw)
+                val warn = VoiceNormalizer.detectContentWarning(raw)
+                allSlotLabels.add(normalized.ifBlank { "Скрытая дорожка" })
+                if (normalized.isNotBlank() && normalized != "Украинская дорожка") {
+                    indexedVoices.add(Triple(i, normalized, warn))
+                }
+            }
+        }
+        if (indexedVoices.isEmpty()) {
+            indexedVoices.add(Triple(0, "Русская озвучка", ""))
+            if (allSlotLabels.isEmpty()) allSlotLabels.add("Русская озвучка")
+        }
+
+        // Parse subtitles (Russian forced & full subtitles)
+        val subtitles = parseSubtitlesJsonArray(node.optJSONArray("cc"), sigToken)
+
+        // Parse embedded sections (intro, recap, credits, or baked-in ads to auto-skip!)
+        val skips = parseCollapsSections(node.optJSONArray("sections"))
+        val hasEmbeddedAdSection = skips.any { it.kind == "ads" }
+
+        val primaryUrl = signedDash.ifBlank { signedHls }
+        val fallbackUrl = if (signedDash.isNotBlank() && signedHls.isNotBlank()) signedHls else ""
+
+        return indexedVoices.map { (trackIdx, studio, warn) ->
+            val effectiveWarn = when {
+                warn.isNotEmpty() -> warn
+                hasEmbeddedAdSection -> "Возможна реклама (автопропуск)"
+                else -> ""
+            }
+            OnlineStreamOption(
+                id = "embed_${tag}_$trackIdx",
+                providerName = "Основной кинозал",
+                studioName = studio,
+                qualityLabel = "Full HD 1080p",
+                audioFormatLabel = if (effectiveWarn.isEmpty()) "Чистый звук · Без рекламы" else "Чистый звук",
+                streamUrl = primaryUrl,
+                dashUrl = signedDash,
+                fallbackUrl = fallbackUrl,
+                preferredAudioIndex = trackIdx,
+                allVoicesInStream = allSlotLabels,
+                subtitles = subtitles.distinctBy { it.label },
+                embeddedSkips = skips,
+                headers = headers,
+                hasAdsWarning = effectiveWarn.isNotEmpty(),
+                warningLabel = effectiveWarn
+            )
+        }
+    }
+
+    private fun parseSubtitlesJsonArray(ccArr: JSONArray?, sigToken: String): List<SubtitleTrackOption> {
+        if (ccArr == null || ccArr.length() == 0) return emptyList()
+        val subtitles = mutableListOf<SubtitleTrackOption>()
+        for (i in 0 until ccArr.length()) {
+            val cc = ccArr.optJSONObject(i) ?: continue
+            val rawUrl = cc.optString("url")
+            val rawName = cc.optString("name")
+            if (rawUrl.isBlank() || rawName.contains("Укр", ignoreCase = true)) continue
+            val cleanLabel = when {
+                rawName.contains("форс", ignoreCase = true) -> "Русские надписи"
+                rawName.contains("Рус", ignoreCase = true) -> "Русские субтитры"
+                rawName.contains("Eng", ignoreCase = true) -> "Английские субтитры"
+                else -> rawName.substringBefore(" - ").trim()
+            }
+            val lang = if (rawName.contains("Eng", ignoreCase = true)) "en" else "ru"
+            subtitles.add(SubtitleTrackOption(label = cleanLabel, url = signStreamUrl(rawUrl, sigToken), language = lang))
+        }
+        return subtitles
+    }
+
+    private fun parseCollapsSections(sectionsArr: JSONArray?): List<SkipSegment> {
+        if (sectionsArr == null || sectionsArr.length() == 0) return emptyList()
+        val list = mutableListOf<SkipSegment>()
+        for (i in 0 until sectionsArr.length()) {
+            val s = sectionsArr.optJSONObject(i) ?: continue
+            val rawType = s.optString("type", s.optString("name", "")).lowercase(Locale.ROOT)
+            val kind = when {
+                rawType.contains("screen") || rawType.contains("intro") -> "intro"
+                rawType.contains("repeat") || rawType.contains("recap") -> "recap"
+                rawType.contains("titer") || rawType.contains("outro") || rawType.contains("credit") -> "outro"
+                rawType.contains("ads") || rawType.contains("adv") -> "ads"
+                else -> continue
+            }
+            val startSec = s.optDouble("start", s.optDouble("from", -1.0))
+            val endSec = s.optDouble("end", s.optDouble("to", -1.0))
+            if (startSec >= 0.0 && endSec > startSec + 2.0) {
+                list.add(SkipSegment(kind = kind, startMs = (startSec * 1000).toLong(), endMs = (endSec * 1000).toLong()))
+            }
+        }
+        return list
+    }
+
+    /**
+     * Secondary UHD/1080p online stream contour (filters out any ad-sponsored URLs).
+     */
+    private fun fetchBwaLiteStreams(
+        details: MediaDetails,
+        seasonNumber: Int,
+        episodeNumber: Int
+    ): List<OnlineStreamOption> {
+        val titleEnc = URLEncoder.encode(details.title, "UTF-8")
+        val origEnc = URLEncoder.encode(details.originalTitle.ifBlank { details.title }, "UTF-8")
+        val serialFlag = if (details.isSeries) 1 else 0
+        val bwaHost = LimioRemoteConfig.bwaBaseUrl.ifBlank { "https://api.bwa.ad" }
+        val eventsUrl =
+            "$bwaHost/lite/events?imdb_id=${details.imdbId}&title=$titleEnc&original_title=$origEnc&year=${details.year}&serial=$serialFlag"
+        val rawEvents = LimioNetwork.getString(eventsUrl) ?: return emptyList()
+        val arr = runCatching { JSONArray(rawEvents) }.getOrNull() ?: return emptyList()
+
+        val results = mutableListOf<OnlineStreamOption>()
+        for (i in 0 until minOf(arr.length(), 3)) {
+            val b = arr.optJSONObject(i) ?: continue
+            val balPath = b.optString("url")
+            val balName = b.optString("name", "Резервный поток")
+            val isUhd = b.optBoolean("uhd", false)
+            if (balPath.isBlank()) continue
+            val fullBase = if (balPath.startsWith("http")) balPath else "$bwaHost$balPath"
+            val sep = if (fullBase.contains("?")) "&" else "?"
+            val queryUrl = buildString {
+                append("${fullBase}${sep}imdb_id=${details.imdbId}&title=$titleEnc&original_title=$origEnc&year=${details.year}&rjson=true")
+                if (details.isSeries && seasonNumber > 0) {
+                    append("&s=$seasonNumber&e=${episodeNumber.coerceAtLeast(1)}")
+                }
+            }
+            val body = LimioNetwork.getString(queryUrl) ?: continue
+            val hlsMatches = Regex("""https?://[^\s"'<>\\]+(?:\.m3u8|\.mp4)[^\s"'<>\\]*""").findAll(body)
+                .map { it.value.replace("\\/", "/") }
+                .distinct()
+                .take(2)
+                .toList()
+            for ((idx, streamUrl) in hlsMatches.withIndex()) {
+                val warn = VoiceNormalizer.detectContentWarning("$balName $streamUrl")
+                val qLabel = when {
+                    streamUrl.contains("2160") || isUhd -> "Ультра 4K"
+                    streamUrl.contains("1080") -> "Full HD 1080p"
+                    else -> "Высокое HD"
+                }
+                results.add(
+                    OnlineStreamOption(
+                        id = "bwa_${balName}_$idx",
+                        providerName = "Дополнительный зал",
+                        studioName = "Дубляж (резерв)",
+                        qualityLabel = qLabel,
+                        audioFormatLabel = if (isUhd) "Объёмный звук" else "Чистый стереозвук",
+                        streamUrl = streamUrl,
+                        hasAdsWarning = warn.isNotEmpty(),
+                        warningLabel = warn
+                    )
+                )
+            }
+        }
+        return results
+    }
+
+    /**
+     * Direct AniLiberty 1080p ad-free HLS streams + exact opening/ending timestamps for Anime!
+     */
+    private fun fetchAniLibertyStreams(
+        details: MediaDetails,
+        episodeNumber: Int
+    ): List<OnlineStreamOption> {
+        val q = URLEncoder.encode(details.title, "UTF-8")
+        val raw = LimioNetwork.getString("https://aniliberty.top/api/v1/app/search/releases?query=$q")
+            ?: return emptyList()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        if (arr.length() == 0) return emptyList()
+        val releaseId = arr.optJSONObject(0)?.optInt("id", 0) ?: 0
+        if (releaseId <= 0) return emptyList()
+
+        val relRaw = LimioNetwork.getString("https://aniliberty.top/api/v1/anime/releases/$releaseId")
+            ?: return emptyList()
+        val relObj = runCatching { JSONObject(relRaw) }.getOrNull() ?: return emptyList()
+        val eps = relObj.optJSONArray("episodes") ?: return emptyList()
+        val targetEp = episodeNumber.coerceAtLeast(1)
+        for (i in 0 until eps.length()) {
+            val ep = eps.optJSONObject(i) ?: continue
+            val ord = ep.optDouble("ordinal", (i + 1).toDouble()).toInt()
+            if (ord == targetEp || (!details.isSeries && i == 0)) {
+                val hls1080 = ep.optString("hls_1080")
+                val hls720 = ep.optString("hls_720")
+                val best = hls1080.ifBlank { hls720 }
+                if (best.isNotBlank()) {
+                    val skips = mutableListOf<SkipSegment>()
+                    ep.optJSONObject("opening")?.let { op ->
+                        val st = op.optLong("start", -1L)
+                        val en = op.optLong("stop", -1L)
+                        if (st >= 0 && en > st + 3) skips.add(SkipSegment("intro", st * 1000L, en * 1000L))
+                    }
+                    ep.optJSONObject("ending")?.let { ed ->
+                        val st = ed.optLong("start", -1L)
+                        val en = ed.optLong("stop", -1L)
+                        if (st >= 0 && en > st + 3) skips.add(SkipSegment("outro", st * 1000L, en * 1000L))
+                    }
+                    return listOf(
+                        OnlineStreamOption(
+                            id = "aniliberty_${releaseId}_$ord",
+                            providerName = "Аниме-зал",
+                            studioName = "AniLibria",
+                            qualityLabel = if (hls1080.isNotBlank()) "Full HD 1080p" else "HD 720p",
+                            audioFormatLabel = "Студийный звук · Без рекламы",
+                            streamUrl = best,
+                            fallbackUrl = if (hls1080.isNotBlank()) hls720 else "",
+                            embeddedSkips = skips
+                        )
+                    )
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    /**
+     * Parallel 4K HDR / SDR / 1080p master release search with exact title+altname matching,
+     * infoHash deduplication, Ukrainian-only tracker exclusion, and smart studio/seed ranking.
+     */
+    private suspend fun resolveAllTorrents(
+        details: MediaDetails,
+        seasonNumber: Int,
+        preferredStudio: String
+    ): List<TorrentReleaseOption> = coroutineScope {
+        val primaryTitle = details.title.ifBlank { details.originalTitle }
+        val altTitle = details.originalTitle.takeIf {
+            it.isNotBlank() && !it.equals(primaryTitle, ignoreCase = true)
+        }.orEmpty()
+
+        val activeIndexers = (LimioRemoteConfig.torrentIndexers + TORRENT_INDEXERS).distinct()
+        val exactJobs = activeIndexers.map { baseUrl ->
+            async {
+                withTimeoutOrNull(3_800L) {
+                    querySingleIndexer(baseUrl, primaryTitle, altTitle, exact = true, details = details, seasonNumber = seasonNumber)
+                }.orEmpty()
+            }
+        }
+        var all = exactJobs.awaitAll().flatten()
+
+        // Fallback to non-exact search with strict word check only if exact search returned nothing
+        if (all.isEmpty() && primaryTitle.isNotBlank()) {
+            val broadJobs = activeIndexers.take(2).map { baseUrl ->
+                async {
+                    withTimeoutOrNull(3_200L) {
+                        querySingleIndexer(baseUrl, primaryTitle, altTitle, exact = false, details = details, seasonNumber = seasonNumber)
+                    }.orEmpty()
+                }
+            }
+            all = broadJobs.awaitAll().flatten()
+        }
+
+        val byHash = LinkedHashMap<String, TorrentReleaseOption>()
+        for (item in all) {
+            val hashKey = extractInfoHashKey(item.magnet).ifBlank { item.title }
+            val existing = byHash[hashKey]
+            if (existing == null || item.seeds > existing.seeds || item.studios.size > existing.studios.size) {
+                byHash[hashKey] = item
+            }
+        }
+
+        val candidates = byHash.values.toList()
+
+        // Clean studio releases ALWAYS rank first; ad/camrip versions remain available at the bottom with a clear warning!
+        candidates.sortedWith(
+            compareBy<TorrentReleaseOption> { item ->
+                if (item.hasAdsWarning) 1 else 0
+            }.thenByDescending { item ->
+                item.studios.any { VoiceNormalizer.studioMatchesPreference(it, preferredStudio) }
+            }.thenByDescending { item ->
+                if (item.seeds >= 5) 1 else 0
+            }.thenByDescending { item ->
+                item.qualityInt
+            }.thenByDescending { item ->
+                item.seeds
+            }
+        ).take(65)
+    }
+
+    internal fun querySingleIndexer(
+        baseUrl: String,
+        primaryQuery: String,
+        altQuery: String,
+        exact: Boolean,
+        details: MediaDetails,
+        seasonNumber: Int
+    ): List<TorrentReleaseOption> {
+        if (primaryQuery.isBlank()) return emptyList()
+        val encPrimary = URLEncoder.encode(primaryQuery, "UTF-8")
+        val url = buildString {
+            append("$baseUrl?search=$encPrimary")
+            if (altQuery.isNotBlank()) {
+                append("&altname=${URLEncoder.encode(altQuery, "UTF-8")}")
+            }
+            append("&exact=$exact")
+        }
+        val raw = LimioNetwork.getString(url) ?: return emptyList()
+        return parseTorrentIndexerJson(raw, details, seasonNumber, strictTitleCheck = !exact)
+    }
+
+    internal fun parseTorrentIndexerJson(
+        raw: String,
+        details: MediaDetails,
+        seasonNumber: Int,
+        strictTitleCheck: Boolean = false
+    ): List<TorrentReleaseOption> {
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+
+        val expectedYear = details.year.toIntOrNull()
+        val out = mutableListOf<TorrentReleaseOption>()
+
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val trackerName = o.optString("tracker", "").lowercase(Locale.ROOT)
+            if (trackerName in EXCLUDED_UKR_TRACKERS) continue
+
+            val magnet = o.optString("magnet")
+            if (!magnet.startsWith("magnet:?")) continue
+
+            val rawTitle = o.optString("title")
+            // Skip Ukrainian-only releases that have no Russian audio
+            if (Regex("""\bUkr(?:/Eng)?\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawTitle) &&
+                !Regex("""\b(?:Rus|Рус|Дубляж)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawTitle)
+            ) {
+                continue
+            }
+
+            if (strictTitleCheck) {
+                val tLow = rawTitle.lowercase(Locale.ROOT)
+                val matchRu = details.title.isNotBlank() && tLow.contains(details.title.lowercase(Locale.ROOT))
+                val matchOrig = details.originalTitle.isNotBlank() &&
+                    Regex("""\b${Regex.escape(details.originalTitle)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawTitle)
+                if (!matchRu && !matchOrig) continue
+            }
+
+            val relYear = o.optInt("relased", 0)
+            if (!details.isSeries && expectedYear != null && relYear > 1900 && kotlin.math.abs(relYear - expectedYear) > 2) {
+                continue
+            }
+
+            val seasons = mutableListOf<Int>()
+            val sArr = o.optJSONArray("seasons")
+            if (sArr != null) {
+                for (j in 0 until sArr.length()) {
+                    val sn = sArr.optInt(j, 0)
+                    if (sn > 0) seasons.add(sn)
+                }
+            }
+            if (details.isSeries && seasonNumber > 0 && seasons.isNotEmpty() && !seasons.contains(seasonNumber)) {
+                val rangeMatch = Regex("""(?:сезон|season|s)\s*0?(\d+)\s*[-–]\s*0?(\d+)""", RegexOption.IGNORE_CASE).find(rawTitle)
+                val inRange = if (rangeMatch != null) {
+                    val a = rangeMatch.groupValues[1].toIntOrNull() ?: 0
+                    val b = rangeMatch.groupValues[2].toIntOrNull() ?: 0
+                    seasonNumber in a..b
+                } else false
+                if (!inRange) continue
+            }
+
+            val rawVoices = mutableListOf<String>()
+            val vArr = o.optJSONArray("voices")
+            if (vArr != null) {
+                for (j in 0 until vArr.length()) {
+                    val v = vArr.optString(j)
+                    if (v.isNotBlank()) rawVoices.add(v)
+                }
+            }
+
+            val warnLabel = VoiceNormalizer.detectContentWarning(rawTitle, rawVoices)
+            val studios = VoiceNormalizer.extractStudiosFromRelease(rawVoices, rawTitle)
+            val qInt = o.optInt("quality", 1080)
+            val rawVType = o.optString("videotype", "sdr").lowercase(Locale.ROOT)
+            val normalizedVType = when {
+                rawVType.contains("dolby") || rawVType == "dv" ||
+                    rawTitle.contains("Dolby Vision", ignoreCase = true) ||
+                    Regex("""\bDV\b""").containsMatchIn(rawTitle) -> "dolbyvision"
+                rawVType.contains("hdr") || rawTitle.contains("HDR", ignoreCase = true) -> "hdr"
+                else -> "sdr"
+            }
+            val sizeBytes = o.optDouble("size", 0.0).toLong()
+            val sizeLabel = formatBytesHuman(sizeBytes, o.optString("sizeName"))
+            val seeds = o.optInt("sid", 0)
+            val peers = o.optInt("pir", 0)
+            if (seeds <= 0) continue
+
+            out.add(
+                TorrentReleaseOption(
+                    id = "${trackerName}_$i",
+                    title = rawTitle,
+                    tracker = trackerPrettyName(trackerName),
+                    magnet = magnet,
+                    sizeLabel = sizeLabel,
+                    sizeBytes = sizeBytes,
+                    seeds = seeds,
+                    peers = peers,
+                    qualityInt = qInt,
+                    videoType = normalizedVType,
+                    videoBadge = VoiceNormalizer.extractVideoBadge(qInt, normalizedVType, rawTitle),
+                    audioFormatBadge = VoiceNormalizer.extractAudioFormatBadge(rawTitle),
+                    studios = studios,
+                    seasons = seasons,
+                    hasAdsWarning = warnLabel.isNotEmpty(),
+                    warningLabel = warnLabel
+                )
+            )
+        }
+        return out
+    }
+
+    private fun trackerPrettyName(raw: String): String = when (raw.lowercase(Locale.ROOT)) {
+        "rutracker" -> "RuTracker"
+        "rutor" -> "Rutor"
+        "kinozal" -> "Kinozal"
+        "nnmclub" -> "NNM-Club"
+        "selezen" -> "Selezen"
+        "megapeer" -> "MegaPeer"
+        "bitru" -> "BitRu"
+        "underverse" -> "Underverse"
+        else -> raw.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+    }
+
+    private fun extractInfoHashKey(magnet: String): String {
+        val m = Regex("btih:([a-zA-Z0-9]{32,40})", RegexOption.IGNORE_CASE).find(magnet)
+        return m?.groupValues?.get(1)?.lowercase(Locale.ROOT).orEmpty()
+    }
+
+    private fun formatBytesHuman(bytes: Long, fallback: String): String {
+        if (bytes <= 0L) return fallback.replace("GB", "ГБ").replace("MB", "МБ")
+        val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+        return if (gb >= 1.0) String.format(Locale.US, "%.1f ГБ", gb)
+        else String.format(Locale.US, "%.0f МБ", bytes / (1024.0 * 1024.0))
+    }
+
+    private fun extractBalancedJson(text: String, openIdx: Int, openChar: Char, closeChar: Char): String? {
+        if (openIdx < 0 || openIdx >= text.length || text[openIdx] != openChar) return null
+        var depth = 0
+        var inString = false
+        var stringQuote = '"'
+        var escaped = false
+        for (i in openIdx until text.length) {
+            val ch = text[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == stringQuote) {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"', '\'' -> {
+                        inString = true
+                        stringQuote = ch
+                    }
+                    openChar -> depth++
+                    closeChar -> {
+                        depth--
+                        if (depth == 0) {
+                            return text.substring(openIdx, i + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+}

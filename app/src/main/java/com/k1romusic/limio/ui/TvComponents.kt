@@ -1,0 +1,1213 @@
+package com.k1romusic.limio.ui
+
+import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.k1romusic.limio.model.AtmosphereTheme
+import com.k1romusic.limio.model.CastMember
+import com.k1romusic.limio.model.MediaCard
+import com.k1romusic.limio.model.TrailerItem
+import com.k1romusic.limio.model.WatchHistoryEntry
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Lightweight Apple tvOS-inspired Liquid Glass palette (Dark Obsidian & Daylight Pearl).
+ * Zero yellow, zero expensive GPU blur passes — uses optical specular gradients & frosted alpha layers.
+ */
+data class GlassPalette(
+    val isDark: Boolean,
+    val stageBg: Brush,
+    val drawerBgExpanded: Color,
+    val drawerBgCollapsed: Color,
+    val glassCardFill: Brush,
+    val glassModalFill: Color,
+    val glassScrim: Color,
+    val glassBorderBrush: Brush,
+    val glassSubtleBorder: Color,
+    val cardPlaceholder: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val textMuted: Color,
+    val focusFill: Color,
+    val focusText: Color,
+    val focusBorder: Color,
+    val accentSky: Color,
+    val accentFill: Color,
+    val seedGreen: Color,
+    val snowColor: Color,
+    val heroScrimH: List<Color>,
+    val heroScrimV: List<Color>
+)
+
+val DarkLiquidGlass = GlassPalette(
+    isDark = true,
+    stageBg = Brush.linearGradient(
+        colors = listOf(Color(0xFF080C14), Color(0xFF0E1624), Color(0xFF090D16))
+    ),
+    drawerBgExpanded = Color(0xFA0C121E),
+    drawerBgCollapsed = Color(0xCC0B101B),
+    glassCardFill = Brush.verticalGradient(
+        colors = listOf(Color(0x1DFFFFFF), Color(0x0BFFFFFF))
+    ),
+    glassModalFill = Color(0xF2101826),
+    glassScrim = Color(0xB804070D),
+    glassBorderBrush = Brush.linearGradient(
+        colors = listOf(Color(0x58FFFFFF), Color(0x14FFFFFF), Color(0x307DD3FC))
+    ),
+    glassSubtleBorder = Color(0x24FFFFFF),
+    cardPlaceholder = Color(0xFF151E2E),
+    textPrimary = Color(0xFFF4F7FC),
+    textSecondary = Color(0xFFAAB6CA),
+    textMuted = Color(0xFF728096),
+    focusFill = Color(0xFFF4F8FF),
+    focusText = Color(0xFF090E18),
+    focusBorder = Color(0xFFFFFFFF),
+    accentSky = Color(0xFF7DD3FC),
+    accentFill = Color(0x2938BDF8),
+    seedGreen = Color(0xFF4ADE80),
+    snowColor = Color(0x55E0F2FE),
+    heroScrimH = listOf(Color(0xF5090D16), Color(0xCC090D16), Color(0x44090D16)),
+    heroScrimV = listOf(Color(0x33090D16), Color(0xFF090D16))
+)
+
+val LightLiquidGlass = GlassPalette(
+    isDark = false,
+    stageBg = Brush.linearGradient(
+        colors = listOf(Color(0xFFEEF3FA), Color(0xFFE1E9F4), Color(0xFFD9E3F0))
+    ),
+    drawerBgExpanded = Color(0xFCFFFFFF),
+    drawerBgCollapsed = Color(0xE0EDF2F9),
+    glassCardFill = Brush.verticalGradient(
+        colors = listOf(Color(0xE6FFFFFF), Color(0xB8FFFFFF))
+    ),
+    glassModalFill = Color(0xF7F5F8FC),
+    glassScrim = Color(0x770F172A),
+    glassBorderBrush = Brush.linearGradient(
+        colors = listOf(Color(0xFFFFFFFF), Color(0x5594A3B8), Color(0x8838BDF8))
+    ),
+    glassSubtleBorder = Color(0x260F172A),
+    cardPlaceholder = Color(0xFFD5DFEC),
+    textPrimary = Color(0xFF0F172A),
+    textSecondary = Color(0xFF475569),
+    textMuted = Color(0xFF64748B),
+    focusFill = Color(0xFF0F172A),
+    focusText = Color(0xFFF8FAFC),
+    focusBorder = Color(0xFF0284C7),
+    accentSky = Color(0xFF0284C7),
+    accentFill = Color(0x240284C7),
+    seedGreen = Color(0xFF16A34A),
+    snowColor = Color(0x8864748B),
+    heroScrimH = listOf(Color(0xF5EEF3FA), Color(0xCCEEF3FA), Color(0x33EEF3FA)),
+    heroScrimV = listOf(Color(0x22EEF3FA), Color(0xFFEEF3FA))
+)
+
+val LocalGlassPalette = compositionLocalOf { DarkLiquidGlass }
+
+/**
+ * Replaces Android TV's default 30%-pivot TvBringIntoViewSpec, which otherwise shifts the screen
+ * vertically even when moving horizontally between already-visible buttons (e.g. "Продолжить" -> "Торренты")!
+ * Scrolls ONLY when the focused item is actually clipped outside the viewport edges.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+val CalmTvBringIntoViewSpec = object : BringIntoViewSpec {
+    override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
+        if (containerSize <= 0f) return 0f
+        val trailingEdge = offset + size
+        return when {
+            offset >= 0f && trailingEdge <= containerSize -> 0f
+            offset < 0f && trailingEdge > containerSize -> 0f
+            offset < 0f -> offset
+            else -> trailingEdge - containerSize
+        }
+    }
+}
+
+/**
+ * Single-FocusTarget TV click modifier:
+ * Places onKeyEvent ABOVE focusable() so D-Pad OK/Enter ALWAYS reaches this node first
+ * (consumes ACTION_DOWN so parent containers never steal it, fires cleanly once on ACTION_UP),
+ * and uses pointerInput for touch/mouse without adding a duplicate FocusTargetNode.
+ */
+fun Modifier.tvClickable(onClick: () -> Unit): Modifier = this
+    .semantics(mergeDescendants = true) {
+        role = Role.Button
+        onClick {
+            onClick()
+            true
+        }
+    }
+    .onKeyEvent { ev ->
+        val code = ev.nativeKeyEvent.keyCode
+        val isConfirm = code == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
+            code == AndroidKeyEvent.KEYCODE_ENTER ||
+            code == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER
+        if (!isConfirm) return@onKeyEvent false
+        when (ev.nativeKeyEvent.action) {
+            AndroidKeyEvent.ACTION_DOWN -> true
+            AndroidKeyEvent.ACTION_UP -> {
+                if (ev.nativeKeyEvent.repeatCount == 0) onClick()
+                true
+            }
+            else -> false
+        }
+    }
+    .pointerInput(onClick) {
+        detectTapGestures { onClick() }
+    }
+    .focusable()
+
+fun Modifier.liquidGlassPanel(
+    shape: Shape = RoundedCornerShape(18.dp),
+    palette: GlassPalette
+): Modifier = this
+    .clip(shape)
+    .background(palette.glassCardFill, shape)
+    .border(1.dp, palette.glassBorderBrush, shape)
+
+/**
+ * Ultra-lightweight 60 fps seasonal/ambient atmosphere overlay (single Canvas pass, zero GC allocations).
+ * Supports Winter Snow, Cosmos Starfield, Warm Autumn Embers, or Pure Clean mode.
+ */
+@Composable
+fun AmbientAtmosphereOverlay(
+    theme: AtmosphereTheme,
+    modifier: Modifier = Modifier
+) {
+    if (theme == AtmosphereTheme.NONE) return
+    val palette = LocalGlassPalette.current
+    var timeSec by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(theme) {
+        val startNs = withFrameNanos { it }
+        while (true) {
+            val nowNs = withFrameNanos { it }
+            timeSec = (nowNs - startNs) / 1_000_000_000f
+        }
+    }
+
+    val seeds = remember {
+        FloatArray(24 * 4).apply {
+            for (i in 0 until 24) {
+                this[i * 4] = ((i * 37 + 11) % 100) / 100f
+                this[i * 4 + 1] = ((i * 53 + 7) % 100) / 100f
+                this[i * 4 + 2] = 0.022f + (i % 5) * 0.008f
+                this[i * 4 + 3] = 4.2f + (i % 4) * 1.65f
+            }
+        }
+    }
+
+    // Pre-allocated vector paths (0 GC allocations per frame!)
+    val leafPath = remember {
+        Path().apply {
+            moveTo(0f, -1.08f)
+            cubicTo(0.78f, -0.45f, 0.86f, 0.42f, 0f, 0.86f)
+            cubicTo(-0.86f, 0.42f, -0.78f, -0.45f, 0f, -1.08f)
+            close()
+        }
+    }
+
+    val starPath = remember {
+        Path().apply {
+            moveTo(0f, -1.0f)
+            quadraticTo(0.14f, -0.14f, 1.0f, 0f)
+            quadraticTo(0.14f, 0.14f, 0f, 1.0f)
+            quadraticTo(-0.14f, 0.14f, -1.0f, 0f)
+            quadraticTo(-0.14f, -0.14f, 0f, -1.0f)
+            close()
+        }
+    }
+
+    Canvas(modifier = modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+
+        for (i in 0 until 24) {
+            val x0 = seeds[i * 4]
+            val y0 = seeds[i * 4 + 1]
+            val speed = seeds[i * 4 + 2]
+            val unitPx = seeds[i * 4 + 3] * density
+
+            when (theme) {
+                AtmosphereTheme.WINTER -> {
+                    // Delicate 6-ray crystalline snowflakes rotating smoothly as they drift down
+                    val yNorm = (y0 + timeSec * speed) % 1f
+                    val sway = sin(timeSec * 0.85f + i * 1.3f) * 22f * density
+                    val cx = (x0 * w + sway).coerceIn(0f, w)
+                    val cy = yNorm * h
+                    val baseAngle = timeSec * (if (i % 2 == 0) 0.42f else -0.36f) + i * 0.7f
+                    val flakeColor = palette.snowColor.copy(alpha = if (i % 3 == 0) 0.52f else 0.36f)
+                    val strokeW = (1.2f * density).coerceAtLeast(1f)
+                    val branchDist = unitPx * 0.56f
+                    val branchLen = unitPx * 0.36f
+
+                    for (arm in 0 until 6) {
+                        val a = baseAngle + arm * (PI.toFloat() / 3f)
+                        val cosA = cos(a)
+                        val sinA = sin(a)
+                        val tipX = cx + cosA * unitPx
+                        val tipY = cy + sinA * unitPx
+                        drawLine(
+                            color = flakeColor,
+                            start = Offset(cx, cy),
+                            end = Offset(tipX, tipY),
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                        // Crystal V-chevrons near each tip
+                        val bx = cx + cosA * branchDist
+                        val by = cy + sinA * branchDist
+                        val bAngle1 = a + 0.62f
+                        val bAngle2 = a - 0.62f
+                        drawLine(
+                            color = flakeColor,
+                            start = Offset(bx, by),
+                            end = Offset(bx + cos(bAngle1) * branchLen, by + sin(bAngle1) * branchLen),
+                            strokeWidth = strokeW * 0.85f,
+                            cap = StrokeCap.Round
+                        )
+                        drawLine(
+                            color = flakeColor,
+                            start = Offset(bx, by),
+                            end = Offset(bx + cos(bAngle2) * branchLen, by + sin(bAngle2) * branchLen),
+                            strokeWidth = strokeW * 0.85f,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+
+                AtmosphereTheme.AUTUMN -> {
+                    // Organic curved autumn leaves banking & tumbling gently in warm amber/terracotta/crimson
+                    val yNorm = (y0 + timeSec * (speed * 0.88f)) % 1f
+                    val sway = sin(timeSec * 1.05f + i * 1.7f) * 32f * density
+                    val cx = (x0 * w + sway).coerceIn(0f, w)
+                    val cy = yNorm * h
+                    val tiltDeg = sin(timeSec * 1.35f + i * 1.9f) * 42f + (i * 29f)
+                    val leafScale = unitPx * 1.25f
+                    val leafColor = when (i % 3) {
+                        0 -> Color(0x70F59E0B) // Golden amber
+                        1 -> Color(0x66EA580C) // Burnt autumn orange
+                        else -> Color(0x5CE11D48) // Soft maple crimson
+                    }
+                    val veinColor = Color(0x55FFFBEB)
+
+                    withTransform({
+                        translate(left = cx, top = cy)
+                        rotate(degrees = tiltDeg, pivot = Offset.Zero)
+                        scale(scaleX = leafScale, scaleY = leafScale, pivot = Offset.Zero)
+                    }) {
+                        drawPath(path = leafPath, color = leafColor)
+                        // Central midrib vein + short petiole stem
+                        drawLine(
+                            color = veinColor,
+                            start = Offset(0f, -0.72f),
+                            end = Offset(0f, 1.22f),
+                            strokeWidth = 0.11f,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+
+                AtmosphereTheme.COSMOS -> {
+                    // Crisp 4-pointed diffraction star glints twinkling gently
+                    val twinkle = 0.25f + 0.75f * ((sin(timeSec * 1.7f + i * 2.1f) + 1f) * 0.5f)
+                    val driftX = (x0 * w + sin(timeSec * 0.22f + i) * 6f * density).coerceIn(0f, w)
+                    val cy = y0 * h
+                    val starScale = unitPx * (0.65f + 0.35f * twinkle)
+                    val col = if (i % 3 == 0) palette.accentSky.copy(alpha = 0.52f * twinkle)
+                    else palette.snowColor.copy(alpha = 0.62f * twinkle)
+
+                    withTransform({
+                        translate(left = driftX, top = cy)
+                        scale(scaleX = starScale, scaleY = starScale, pivot = Offset.Zero)
+                    }) {
+                        drawPath(path = starPath, color = col)
+                    }
+                }
+
+                AtmosphereTheme.NONE -> Unit
+            }
+        }
+    }
+}
+
+/**
+ * Non-clipping Liquid Glass capsule button (zero scale overflow, crisp specular rim).
+ */
+@Composable
+fun LimioActionButton(
+    text: String,
+    modifier: Modifier = Modifier,
+    primary: Boolean = false,
+    selected: Boolean = false,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+
+    val targetBg = when {
+        focused -> palette.focusFill
+        primary || selected -> palette.accentFill
+        else -> if (palette.isDark) Color(0x18FFFFFF) else Color(0xCCFFFFFF)
+    }
+    val bg by animateColorAsState(targetBg, tween(130), label = "btnBg")
+
+    val fg = when {
+        focused -> palette.focusText
+        primary || selected -> palette.accentSky
+        else -> palette.textPrimary
+    }
+    val borderCol = when {
+        focused -> palette.focusBorder
+        primary || selected -> palette.accentSky.copy(alpha = 0.65f)
+        else -> palette.glassSubtleBorder
+    }
+
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(if (focused) 2.dp else 1.dp, borderCol),
+        modifier = modifier
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+        )
+    }
+}
+
+@Composable
+fun PosterMediaCard(
+    card: MediaCard,
+    modifier: Modifier = Modifier,
+    width: Dp = 148.dp,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = modifier
+            .width(width)
+            .padding(vertical = 2.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Surface(
+            color = palette.cardPlaceholder,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(
+                width = if (focused) 2.5.dp else 1.dp,
+                color = if (focused) palette.focusBorder else palette.glassSubtleBorder
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f)
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (card.posterUrl.isNotBlank()) {
+                    LimioRemoteImage(
+                        url = card.posterUrl,
+                        contentDescription = card.title,
+                        contentScale = ContentScale.Crop,
+                        maxPixelDim = 520,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = card.title.take(2).uppercase(Locale.ROOT),
+                            color = palette.accentSky,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                // Frosted rating pill top-left
+                if (card.rating > 0.1) {
+                    Surface(
+                        color = Color(0xBF090D16),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.5.dp, Color(0x38FFFFFF)),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(7.dp)
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "★ %.1f", card.rating),
+                            color = Color(0xFFF8FAFC),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                val topBadge = card.badge.ifBlank { if (card.mediaType == "tv") "СЕРИАЛ" else "" }
+                if (topBadge.isNotBlank()) {
+                    Surface(
+                        color = if (card.badge.isNotBlank()) Color(0xD90284C7) else Color(0xB80F172A),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(7.dp)
+                    ) {
+                        Text(
+                            text = topBadge,
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(7.dp))
+        Text(
+            text = card.title,
+            color = if (focused) palette.accentSky else palette.textPrimary,
+            fontSize = 13.sp,
+            fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (card.year.isNotBlank()) {
+            Text(
+                text = card.year,
+                color = palette.textMuted,
+                fontSize = 11.sp,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+fun ContinueWatchingCard(
+    entry: WatchHistoryEntry,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+
+    Surface(
+        color = palette.cardPlaceholder,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(
+            width = if (focused) 2.5.dp else 1.dp,
+            color = if (focused) palette.focusBorder else palette.glassSubtleBorder
+        ),
+        modifier = Modifier
+            .width(262.dp)
+            .height(148.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            val img = entry.backdropUrl.ifBlank { entry.posterUrl }
+            if (img.isNotBlank()) {
+                LimioRemoteImage(
+                    url = img,
+                    contentDescription = entry.title,
+                    contentScale = ContentScale.Crop,
+                    maxPixelDim = 640,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color(0x22090D16), Color(0xEB090D16))
+                        )
+                    )
+            )
+
+            if (entry.hasNewEpisode) {
+                Surface(
+                    color = Color(0xFF0284C7),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(9.dp)
+                ) {
+                    Text(
+                        text = "НОВАЯ СЕРИЯ",
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .padding(12.dp)
+            ) {
+                Text(
+                    text = entry.title,
+                    color = Color(0xFFF8FAFC),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val subParts = buildList {
+                    if (entry.mediaType == "tv" && entry.seasonNumber > 0) {
+                        add("С${entry.seasonNumber} · Е${entry.episodeNumber}")
+                    }
+                    if (entry.preferredStudio.isNotBlank()) {
+                        add(entry.preferredStudio)
+                    }
+                }
+                if (subParts.isNotEmpty()) {
+                    Text(
+                        text = subParts.joinToString(" · "),
+                        color = Color(0xFF7DD3FC),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                val progress = if (entry.durationMs > 0L) {
+                    (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0.04f, 1f)
+                } else 0.15f
+                LinearProgressIndicator(
+                    progress = { progress },
+                    color = Color(0xFF7DD3FC),
+                    trackColor = Color(0x44FFFFFF),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.5.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ActorChipCard(
+    actor: CastMember,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+
+    Surface(
+        color = if (focused) palette.focusFill else Color.Transparent,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(
+            width = if (focused) 2.dp else 1.dp,
+            color = if (focused) palette.focusBorder else palette.glassSubtleBorder
+        ),
+        modifier = Modifier
+            .width(192.dp)
+            .then(
+                if (!focused) Modifier.liquidGlassPanel(RoundedCornerShape(16.dp), palette)
+                else Modifier
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(palette.cardPlaceholder),
+                contentAlignment = Alignment.Center
+            ) {
+                if (actor.photoUrl.isNotBlank()) {
+                    LimioRemoteImage(
+                        url = actor.photoUrl,
+                        contentDescription = actor.name,
+                        contentScale = ContentScale.Crop,
+                        maxPixelDim = 240,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Text(
+                        text = actor.name.take(1),
+                        color = palette.accentSky,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = actor.name,
+                    color = if (focused) palette.focusText else palette.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = actor.role,
+                    color = if (focused) palette.focusText.copy(alpha = 0.72f) else palette.textSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun TrailerThumbCard(
+    trailer: TrailerItem,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(16.dp)
+
+    Surface(
+        color = if (focused) palette.focusFill else palette.cardPlaceholder,
+        shape = shape,
+        border = BorderStroke(
+            width = if (focused) 2.5.dp else 1.dp,
+            color = if (focused) palette.focusBorder else palette.glassSubtleBorder
+        ),
+        modifier = Modifier
+            .width(248.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(132.dp)
+                    .background(palette.cardPlaceholder)
+            ) {
+                if (trailer.thumbnailUrl.isNotBlank()) {
+                    LimioRemoteImage(
+                        url = trailer.thumbnailUrl,
+                        contentDescription = trailer.title,
+                        contentScale = ContentScale.Crop,
+                        maxPixelDim = 560,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, Color(0xB8090D16))
+                            )
+                        )
+                )
+                Surface(
+                    color = Color(0xD90284C7),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = "🎬 ТРЕЙЛЕР",
+                        color = Color.White,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+                if (trailer.durationText.isNotBlank()) {
+                    Surface(
+                        color = Color(0xCC090D16),
+                        shape = RoundedCornerShape(7.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = trailer.durationText,
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Text(
+                    text = trailer.title,
+                    color = if (focused) palette.focusText else palette.textPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun WidescreenTrailerMediaCard(
+    card: MediaCard,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+
+    Surface(
+        color = palette.cardPlaceholder,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(
+            width = if (focused) 2.5.dp else 1.dp,
+            color = if (focused) palette.focusBorder else palette.glassSubtleBorder
+        ),
+        modifier = modifier
+            .width(268.dp)
+            .height(152.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            val img = card.backdropUrl.ifBlank { card.posterUrl }
+            if (img.isNotBlank()) {
+                LimioRemoteImage(
+                    url = img,
+                    contentDescription = card.title,
+                    contentScale = ContentScale.Crop,
+                    maxPixelDim = 640,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color(0x18090D16), Color(0xEB090D16))
+                        )
+                    )
+            )
+            Surface(
+                color = if (focused) palette.focusFill else Color(0xD90284C7),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(9.dp)
+            ) {
+                Text(
+                    text = "▶ ТРЕЙЛЕР",
+                    color = if (focused) palette.focusText else Color.White,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+            if (card.rating > 0.1) {
+                Surface(
+                    color = Color(0xBF090D16),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(9.dp)
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "★ %.1f", card.rating),
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .padding(12.dp)
+            ) {
+                Text(
+                    text = card.title,
+                    color = Color(0xFFF8FAFC),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = listOfNotNull(
+                    card.year.takeIf { it.isNotBlank() },
+                    if (card.mediaType == "tv") "Сериал" else "Фильм"
+                ).joinToString(" · ")
+                Text(
+                    text = meta,
+                    color = Color(0xFF7DD3FC),
+                    fontSize = 11.sp,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Apple Titanium Sculptural [L + Play Prism] Emblem — used on Startup Splash, Curtain Header, and Loading Modals.
+ */
+@Composable
+fun LimioBrandEmblem(
+    size: Dp = 44.dp,
+    withTitaniumTile: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val tileShape = RoundedCornerShape(size * 0.26f)
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(size)
+            .then(
+                if (withTitaniumTile) {
+                    Modifier
+                        .clip(tileShape)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color(0xFF263346),
+                                    Color(0xFF161F2C),
+                                    Color(0xFF0D121A)
+                                )
+                            ),
+                            tileShape
+                        )
+                        .border(
+                            1.dp,
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0x52FFFFFF), Color(0x18FFFFFF))
+                            ),
+                            tileShape
+                        )
+                } else Modifier
+            )
+    ) {
+        val glyphSize = if (withTitaniumTile) size * 0.56f else size
+        Canvas(modifier = Modifier.size(glyphSize)) {
+            val s = this.size.minDimension
+            val t = s * 0.24f
+            val r = s * 0.09f
+
+            // Rounded architectural 'L' path (Brushed Platinum)
+            val lPath = Path().apply {
+                moveTo(0f, r)
+                quadraticTo(0f, 0f, r, 0f)
+                lineTo(t - r, 0f)
+                quadraticTo(t, 0f, t, r)
+                lineTo(t, s - t)
+                lineTo(s - r, s - t)
+                quadraticTo(s, s - t, s, s - t + r)
+                lineTo(s, s - r)
+                quadraticTo(s, s, s - r, s)
+                lineTo(r, s)
+                quadraticTo(0f, s, 0f, s - r)
+                close()
+            }
+            drawPath(
+                path = lPath,
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFFFFFFFF), Color(0xFFCBD5E1)),
+                    startY = 0f,
+                    endY = s
+                )
+            )
+
+            // Floating Play Prism nestled inside the 'L' cradle (Glacial Sky-Ice)
+            val gap = s * 0.13f
+            val px0 = t + gap
+            val px1 = s * 0.97f
+            val py0 = s * 0.04f
+            val py1 = s - t - gap
+            val pyMid = (py0 + py1) * 0.5f
+            val tr = s * 0.065f
+
+            val prismPath = Path().apply {
+                moveTo(px0, py0 + tr)
+                quadraticTo(px0, py0, px0 + tr, py0 + tr * 0.45f)
+                lineTo(px1 - tr, pyMid - tr * 0.55f)
+                quadraticTo(px1, pyMid, px1 - tr, pyMid + tr * 0.55f)
+                lineTo(px0 + tr, py1 - tr * 0.45f)
+                quadraticTo(px0, py1, px0, py1 - tr)
+                close()
+            }
+            drawPath(
+                path = prismPath,
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFFE0F2FE), Color(0xFF38BDF8)),
+                    start = Offset(px0, py0),
+                    end = Offset(px1, py1)
+                )
+            )
+        }
+    }
+}
+
+/**
+ * Apple tvOS-style ultra-thin gliding light-beam progress indicator (test-clock safe, zero CircularProgressIndicator clutter).
+ */
+@Composable
+fun LimioAppleProgressPill(
+    width: Dp = 168.dp,
+    modifier: Modifier = Modifier
+) {
+    var phase by remember { mutableFloatStateOf(0.18f) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(32L)
+            phase = (phase + 0.026f) % 1f
+        }
+    }
+
+    Canvas(
+        modifier = modifier
+            .width(width)
+            .height(3.5.dp)
+            .clip(RoundedCornerShape(2.dp))
+    ) {
+        val w = size.width
+        val h = size.height
+        drawRect(color = Color(0x29FFFFFF))
+
+        // Ping-pong smooth ease across the frosted pill
+        val sym = if (phase < 0.5f) phase * 2f else (1f - phase) * 2f
+        val eased = sym * sym * (3f - 2f * sym)
+        val beamW = w * 0.42f
+        val beamStart = (w - beamW) * eased
+        drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color(0x007DD3FC),
+                    Color(0xFFBAE6FD),
+                    Color(0xFFFFFFFF),
+                    Color(0xFF38BDF8),
+                    Color(0x0038BDF8)
+                ),
+                startX = beamStart,
+                endX = beamStart + beamW
+            ),
+            topLeft = Offset(beamStart, 0f),
+            size = androidx.compose.ui.geometry.Size(beamW, h)
+        )
+    }
+}
+
+/**
+ * Full-screen Apple TV+ Style Cinema Startup & Section Loading Stage.
+ */
+@Composable
+fun LimioCinemaLoadingStage(
+    statusText: String,
+    subHint: String = "",
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalGlassPalette.current
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .fillMaxSize()
+            .background(palette.stageBg)
+    ) {
+        // Subtle radial studio halo behind emblem
+        Canvas(modifier = Modifier.size(340.dp)) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        palette.accentSky.copy(alpha = if (palette.isDark) 0.11f else 0.08f),
+                        Color.Transparent
+                    )
+                )
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            LimioBrandEmblem(size = 64.dp, withTitaniumTile = true)
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = "LIMIO",
+                color = palette.textPrimary,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 4.5.sp
+            )
+            Spacer(Modifier.height(18.dp))
+            LimioAppleProgressPill(width = 172.dp)
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = statusText,
+                color = palette.textSecondary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            if (subHint.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = subHint,
+                    color = palette.textMuted,
+                    fontSize = 11.5.sp
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Centered Liquid Glass Apple Modal shown instantly when launching a movie, episode, or trailer.
+ */
+@Composable
+fun LimioGlassLaunchOverlay(
+    title: String,
+    statusText: String,
+    subDetail: String = ""
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0x9906090F))
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .width(360.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color(0xF0172030), Color(0xF20E141F))
+                    ),
+                    RoundedCornerShape(24.dp)
+                )
+                .border(
+                    1.dp,
+                    Brush.verticalGradient(
+                        colors = listOf(Color(0x48FFFFFF), Color(0x18FFFFFF))
+                    ),
+                    RoundedCornerShape(24.dp)
+                )
+                .padding(horizontal = 28.dp, vertical = 24.dp)
+        ) {
+            LimioBrandEmblem(size = 46.dp, withTitaniumTile = true)
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = title,
+                color = Color(0xFFF8FAFC),
+                fontSize = 16.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (subDetail.isNotBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = subDetail,
+                    color = Color(0xFF7DD3FC),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+            LimioAppleProgressPill(width = 164.dp)
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = statusText,
+                color = Color(0xFFCBD5E1),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}

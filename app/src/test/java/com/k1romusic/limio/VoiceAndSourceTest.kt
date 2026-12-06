@@ -1,0 +1,240 @@
+package com.k1romusic.limio
+
+import com.k1romusic.limio.data.SourceAggregator
+import com.k1romusic.limio.data.VoiceNormalizer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class VoiceAndSourceTest {
+
+    @Test
+    fun normalizesVoiceoverStudiosAndFriendlyBadges() {
+        val studios = VoiceNormalizer.extractStudiosFromRelease(
+            rawVoices = listOf("RHS", "delete"),
+            releaseTitle = "Разделение / Severance [S02] (2025) WEB-DL 2160p Dolby Vision E-AC-3 5.1 | RedHeadSound, Кубик в Кубе, LostFilm"
+        )
+        assertTrue(studios.contains("Red Head Sound"))
+        assertTrue(studios.contains("Кубик в Кубе"))
+        assertTrue(studios.contains("LostFilm"))
+        assertFalse(studios.any { it.equals("delete", ignoreCase = true) })
+
+        val audioBadge = VoiceNormalizer.extractAudioFormatBadge(
+            "Severance 2160p Dolby Atmos E-AC-3 5.1 768 kbps"
+        )
+        assertEquals("Объёмный звук Dolby Atmos", audioBadge)
+
+        val videoBadge = VoiceNormalizer.extractVideoBadge(
+            qualityInt = 2160,
+            videoType = "dolbyvision",
+            releaseTitle = "Severance 2025 2160p WEB-DL Dolby Vision HDR"
+        )
+        assertEquals("Ультра 4K HDR", videoBadge)
+
+        assertEquals("Запись из зала · Возможна реклама", VoiceNormalizer.detectContentWarning("Movie 2026 CAMRip 1XBET Звук с TS"))
+        assertEquals("Возможна реклама", VoiceNormalizer.detectContentWarning("Dragon Money Studio"))
+        assertEquals("", VoiceNormalizer.detectContentWarning("Movie 2026 WEB-DL 2160p Дубляж Без рекламы"))
+    }
+
+    @Test
+    fun parsesSignedFullHdStreamsAndSkipSections() {
+        val sampleHtml = """
+            <script>
+            var lol = ', ab8470b3="decoy000"';
+            var lok = 1, ab8470b3= "1fbb40b8";
+            makePlayer({
+                poster: 'x',
+                playlist: {
+                    seasons: [{"season":2,"blocked":false,"episodes":[{"episode":"1","id":826472,"dash":"https://cdn.example.com/1.mpd?t=1","hls":"https://cdn.example.com/master.m3u8?t=1","audio":{"names":["HDRezka Studio","Red Head Sound","delete","Кубик в Кубе"],"order":[0,1,2,3]},"sections":[{"type":"screen","start":12,"end":88},{"type":"ads","start":600,"end":625}]}]}]
+                }
+            });
+            function add(o,k){o[k]+='&'+ab8470b3;}
+            </script>
+        """.trimIndent()
+
+        val agg = SourceAggregator()
+        val streams = agg.parseMakePlayerHtml(
+            html = sampleHtml,
+            origin = "https://api.kinogram.best",
+            isSeries = true,
+            targetSeason = 2,
+            targetEpisode = 1
+        )
+        // "delete" track is filtered out while keeping exact underlying audio track indices!
+        assertEquals(3, streams.size)
+        assertEquals("HDRezka Studio", streams[0].studioName)
+        assertEquals(0, streams[0].preferredAudioIndex)
+        assertEquals("Red Head Sound", streams[1].studioName)
+        assertEquals(1, streams[1].preferredAudioIndex)
+        assertEquals("Кубик в Кубе", streams[2].studioName)
+        assertEquals(3, streams[2].preferredAudioIndex)
+
+        // Primary stream is signed Full HD DASH (.mpd), fallback is signed HLS (.m3u8)
+        assertEquals("https://cdn.example.com/1.mpd?t=1&1fbb40b8", streams[0].streamUrl)
+        assertEquals("https://cdn.example.com/master.m3u8?t=1&1fbb40b8", streams[0].fallbackUrl)
+
+        // Embedded intro & ad segments are extracted + polite warning label attached
+        assertEquals(2, streams[0].embeddedSkips.size)
+        assertEquals("intro", streams[0].embeddedSkips[0].kind)
+        assertEquals(12_000L, streams[0].embeddedSkips[0].startMs)
+        assertEquals(88_000L, streams[0].embeddedSkips[0].endMs)
+        assertEquals("ads", streams[0].embeddedSkips[1].kind)
+        assertTrue(streams[0].hasAdsWarning)
+        assertTrue(streams[0].warningLabel.contains("Возможна реклама"))
+    }
+
+    @Test
+    fun parsesMovieSubtitlesAndVoicesWithSignature() {
+        val movieHtml = """
+            <script>
+            var lok = 1, sig99 = "tok777";
+            makePlayer({
+                dash: "https://cdn.example.com/movie.mpd?x=1",
+                hls: "https://cdn.example.com/movie.m3u8?x=1",
+                audio: {"names": ["Дубляж", "Red Head Sound"]},
+                cc: [{"url": "https://cdn.example.com/ru_forced.vtt?x=1", "name": "Русские форс. - Studio"}, {"url": "https://cdn.example.com/ru_full.vtt?x=1", "name": "Русские - Full"}],
+                sections: [{"type": "titer", "start": 5400, "end": 5700}]
+            });
+            function sign(o,k){o[k]+='&'+sig99;}
+            </script>
+        """.trimIndent()
+
+        val agg = SourceAggregator()
+        val streams = agg.parseMakePlayerHtml(
+            html = movieHtml,
+            origin = "https://api.kinogram.best",
+            isSeries = false,
+            targetSeason = 1,
+            targetEpisode = 1
+        )
+        assertEquals(2, streams.size)
+        assertEquals("Дубляж", streams[0].studioName)
+        assertEquals("Red Head Sound", streams[1].studioName)
+        assertEquals(2, streams[0].subtitles.size)
+        assertEquals("Русские надписи", streams[0].subtitles[0].label)
+        assertEquals("https://cdn.example.com/ru_forced.vtt?x=1&tok777", streams[0].subtitles[0].url)
+        assertEquals("Русские субтитры", streams[0].subtitles[1].label)
+        assertEquals(1, streams[0].embeddedSkips.size)
+        assertEquals("outro", streams[0].embeddedSkips[0].kind)
+    }
+
+    @Test
+    fun parsesExactRussianTorrentsWithHdrAndEpisodeSelection() {
+        val sampleIndexerJson = """
+            [
+              {"tracker":"mazepa","title":"Поділ / Severance (Сезон 2) (2025) WEB-DL 2160p HDR Ukr/Eng","magnet":"magnet:?xt=urn:btih:1111111111111111111111111111111111111111","size":40000000000,"sizeName":"38 GB","sid":25,"pir":2,"quality":2160,"videotype":"hdr","seasons":[2],"voices":[]},
+              {"tracker":"rutracker","title":"Разделение / Severance / Сезон: 2 / Серии: 1-10 из 10 [2025, WEB-DL 2160p Dolby Vision HDR] Dolby Atmos","magnet":"magnet:?xt=urn:btih:2222222222222222222222222222222222222222","size":84000000000,"sizeName":"78.2 GB","sid":142,"pir":18,"quality":2160,"videotype":"hdr","seasons":[2],"voices":["Дубляж","Red Head Sound","HDRezka"]},
+              {"tracker":"rutor","title":"Разделение / Severance [S02] (2025) WEB-DL 1080p | LostFilm, Кубик в Кубе","magnet":"magnet:?xt=urn:btih:3333333333333333333333333333333333333333","size":22000000000,"sizeName":"20.5 GB","sid":64,"pir":5,"quality":1080,"videotype":"sdr","seasons":[2],"voices":["LostFilm","Кубик в Кубе"]}
+            ]
+        """.trimIndent()
+
+        val details = com.k1romusic.limio.model.MediaDetails(
+            id = 95396,
+            mediaType = "tv",
+            title = "Разделение",
+            originalTitle = "Severance",
+            year = "2022",
+            releaseDate = "2022-02-17",
+            rating = 8.4,
+            runtimeText = "50 мин",
+            countries = "США",
+            genres = listOf("Фантастика", "Триллер"),
+            tagline = "",
+            overview = "",
+            posterUrl = "",
+            backdropUrl = "",
+            imdbId = "tt11280740",
+            statusText = "",
+            seasons = emptyList(),
+            franchiseTitle = "",
+            franchiseParts = emptyList(),
+            cast = emptyList(),
+            similar = emptyList()
+        )
+
+        val agg = SourceAggregator()
+        val parsed = agg.parseTorrentIndexerJson(sampleIndexerJson, details, seasonNumber = 2)
+        // Ukrainian-only mazepa tracker excluded; both Russian 4K DV/HDR and 1080p SDR releases retained!
+        assertEquals(2, parsed.size)
+        assertEquals("RuTracker", parsed[0].tracker)
+        assertEquals("dolbyvision", parsed[0].videoType)
+        assertTrue(parsed[0].studios.contains("Red Head Sound"))
+        assertEquals("Rutor", parsed[1].tracker)
+        assertEquals("sdr", parsed[1].videoType)
+
+        // Verify episode selector inside multi-episode torrent pack
+        val packFiles = listOf(
+            Triple(1, "Severance.S02/Severance.S02E01.2160p.mkv", 8_000_000_000L),
+            Triple(2, "Severance.S02/Severance.S02E02.2160p.mkv", 8_100_000_000L),
+            Triple(3, "Severance.S02/Severance.S02E03.2160p.mkv", 8_200_000_000L)
+        )
+        assertEquals(3, com.k1romusic.limio.player.LimioTorrentStreamer.selectBestCandidateId(packFiles, 2, 3))
+    }
+
+    @Test
+    fun adaptsCapabilitiesAcrossDolbyVisionSamsungHdr10AndMobileDevices() {
+        val dvSmartTv = com.k1romusic.limio.util.TvCapabilities(
+            deviceModel = "Flagship OLED 4K",
+            socPlatform = "mt9653",
+            isTvDevice = true,
+            displayWidth = 3840,
+            displayHeight = 2160,
+            maxRefreshRateHz = 120f,
+            supportedRefreshRatesHz = listOf(24, 60, 120),
+            supports120Hz = true,
+            supportsSeamless24pOrAfr = true,
+            supportsDolbyVision = true,
+            supportsHdr10Plus = true,
+            supportsHdr10 = true,
+            supportsHlg = true,
+            supportsWideColorGamut = true,
+            maxLuminanceNits = 1000,
+            memcSupport = com.k1romusic.limio.util.MemcSupportKind.BUILTIN_TV_CHIP,
+            tvSystemMemcLevel = 2,
+            hasAiUpscaler = true,
+            hwAv1 = true,
+            hwHevc10Bit = true,
+            hwVp9Hdr = true,
+            hwDolbyVisionDecoder = true,
+            supportsDolbyAtmos = true,
+            supportsDolbyDigitalPlus = true,
+            supportsDts = true,
+            hasSpatializer = true,
+            hasHdmiAudioSink = true
+        )
+        assertTrue(dvSmartTv.is4kDisplay)
+        assertTrue(dvSmartTv.supports120Hz)
+        assertTrue(dvSmartTv.showMemcControls)
+        assertFalse(dvSmartTv.shouldFallbackDolbyVisionToHevc)
+        assertTrue(dvSmartTv.hdrSummary.contains("Dolby Vision"))
+        assertTrue(dvSmartTv.memcSummary.contains("MEMC"))
+
+        // Samsung QLED (HDR10+ supported, Dolby Vision NOT supported -> must auto-fallback DV to HEVC HDR10!)
+        val samsungHdr10PlusTv = dvSmartTv.copy(
+            deviceModel = "Samsung QN90",
+            supportsDolbyVision = false,
+            memcSupport = com.k1romusic.limio.util.MemcSupportKind.HDMI_BOX_TO_TV,
+            tvSystemMemcLevel = -1
+        )
+        assertTrue(samsungHdr10PlusTv.anyHdrSupported)
+        assertTrue(samsungHdr10PlusTv.shouldFallbackDolbyVisionToHevc)
+        assertTrue(samsungHdr10PlusTv.showMemcControls)
+
+        // Mobile / Tablet -> hides TV MEMC clutter
+        val tablet = dvSmartTv.copy(
+            deviceModel = "Pixel Tablet",
+            isTvDevice = false,
+            displayWidth = 2560,
+            displayHeight = 1600,
+            supportsDolbyVision = false,
+            supportsHdr10Plus = false,
+            supportsHdr10 = false,
+            supportsHlg = false,
+            memcSupport = com.k1romusic.limio.util.MemcSupportKind.NONE_MOBILE
+        )
+        assertFalse(tablet.showMemcControls)
+        assertFalse(tablet.anyHdrSupported)
+        assertTrue(tablet.shouldFallbackDolbyVisionToHevc)
+    }
+}

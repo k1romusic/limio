@@ -1,0 +1,153 @@
+package com.k1romusic.limio
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.viewModels
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import com.k1romusic.limio.player.LimioPlayerScreen
+import com.k1romusic.limio.ui.CalmTvBringIntoViewSpec
+import com.k1romusic.limio.ui.DarkLiquidGlass
+import com.k1romusic.limio.ui.DetailsScreen
+import com.k1romusic.limio.ui.LightLiquidGlass
+import com.k1romusic.limio.ui.LimioBrowseRoot
+import com.k1romusic.limio.ui.LimioViewModel
+import com.k1romusic.limio.ui.LocalGlassPalette
+import com.k1romusic.limio.ui.PersonFilmographyScreen
+import com.k1romusic.limio.ui.ScreenRoute
+
+class MainActivity : ComponentActivity() {
+
+    private val vm: LimioViewModel by viewModels()
+
+    @OptIn(ExperimentalFoundationApi::class)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableImmersiveCinemaWindow()
+        vm.refreshTvCapabilities(this)
+        handleIncomingIntent(intent)
+
+        setContent {
+            val isDark by vm.storage.isDarkTheme.collectAsState()
+            val motionMode by vm.storage.motionMode.collectAsState()
+            val tvCaps by vm.tvCapabilities.collectAsState()
+            val palette = if (isDark) DarkLiquidGlass else LightLiquidGlass
+
+            val scheme = if (isDark) {
+                darkColorScheme(
+                    primary = palette.accentSky,
+                    onPrimary = palette.focusText,
+                    onBackground = palette.textPrimary,
+                    onSurface = palette.textPrimary
+                )
+            } else {
+                lightColorScheme(
+                    primary = palette.accentSky,
+                    onPrimary = palette.focusText,
+                    onBackground = palette.textPrimary,
+                    onSurface = palette.textPrimary
+                )
+            }
+
+            CompositionLocalProvider(
+                LocalGlassPalette provides palette,
+                LocalBringIntoViewSpec provides CalmTvBringIntoViewSpec
+            ) {
+                MaterialTheme(colorScheme = scheme) {
+                    val route by vm.currentRoute.collectAsState()
+                    val person by vm.personDetails.collectAsState()
+                    val loadingPerson by vm.isLoadingPerson.collectAsState()
+
+                    BackHandler(enabled = route !is ScreenRoute.Browse) {
+                        vm.navigateBack()
+                    }
+
+                    when (val r = route) {
+                        ScreenRoute.Browse -> {
+                            LimioBrowseRoot(vm = vm)
+                        }
+
+                        is ScreenRoute.Details -> {
+                            DetailsScreen(vm = vm)
+                        }
+
+                        is ScreenRoute.Person -> {
+                            PersonFilmographyScreen(
+                                person = person,
+                                isLoading = loadingPerson,
+                                onSelectMedia = { card -> vm.openDetails(card.mediaType, card.id) },
+                                onBack = { vm.navigateBack() }
+                            )
+                        }
+
+                        is ScreenRoute.Player -> {
+                            LimioPlayerScreen(
+                                request = r.request,
+                                motionMode = motionMode,
+                                tvCapabilities = tvCaps,
+                                onCycleMotionMode = { vm.storage.cycleMotionMode() },
+                                onSelectMotionMode = { mode -> vm.storage.setMotionMode(mode) },
+                                onOpenMediaDetails = if (r.request.isTrailer && r.request.mediaId > 0) {
+                                    { vm.openDetailsFromTrailer(r.request) }
+                                } else null,
+                                onSaveProgress = { pos, dur, studio, fmt ->
+                                    vm.savePlaybackProgress(r.request, pos, dur, studio, fmt)
+                                },
+                                onSwitchEpisode = { nextEp, studio ->
+                                    vm.switchEpisodeInPlayer(nextEp, studio)
+                                },
+                                onClose = {
+                                    vm.navigateBack()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.updateManager.onActivityResumed(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enableImmersiveCinemaWindow()
+    }
+
+    private fun enableImmersiveCinemaWindow() {
+        runCatching {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            WindowInsetsControllerCompat(window, window.decorView).apply {
+                hide(WindowInsetsCompat.Type.systemBars())
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val dataStr = intent?.dataString.orEmpty()
+        if (dataStr.startsWith("magnet:?")) {
+            vm.playExternalMagnet(dataStr)
+        }
+    }
+}

@@ -1,0 +1,1402 @@
+package com.k1romusic.limio.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.k1romusic.limio.data.AggregatedSources
+import com.k1romusic.limio.data.VoiceNormalizer
+import com.k1romusic.limio.model.EpisodeItem
+import com.k1romusic.limio.model.MediaCard
+import com.k1romusic.limio.model.MediaDetails
+import com.k1romusic.limio.model.OnlineStreamOption
+import com.k1romusic.limio.model.PersonDetails
+import com.k1romusic.limio.model.TorrentReleaseOption
+import com.k1romusic.limio.model.TrailerItem
+import com.k1romusic.limio.util.TvCapabilities
+import kotlinx.coroutines.delay
+import java.util.Locale
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun DetailsScreen(vm: LimioViewModel) {
+    val palette = LocalGlassPalette.current
+    val details by vm.activeDetails.collectAsState()
+    val isLoading by vm.isLoadingDetails.collectAsState()
+    val selectedSeason by vm.selectedSeason.collectAsState()
+    val episodes by vm.seasonEpisodes.collectAsState()
+    val isLoadingEpisodes by vm.isLoadingEpisodes.collectAsState()
+    val sourceTarget by vm.sourceSheetTarget.collectAsState()
+    val sourceInitialTab by vm.sourcePickerInitialTab.collectAsState()
+    val sources by vm.sources.collectAsState()
+    val isLoadingSources by vm.isLoadingSources.collectAsState()
+    val isQuickStarting by vm.isQuickStarting.collectAsState()
+    val quickStartNotice by vm.quickStartNotice.collectAsState()
+    val trailers by vm.trailers.collectAsState()
+    val isLaunchingTrailer by vm.isLaunchingTrailer.collectAsState()
+    val history by vm.storage.history.collectAsState()
+    val favorites by vm.storage.favorites.collectAsState()
+    val tvCaps by vm.tvCapabilities.collectAsState()
+
+    val listState = rememberLazyListState()
+    val primaryBtnFocus = remember { FocusRequester() }
+    val torrentBtnFocus = remember { FocusRequester() }
+    var openedPickerViaTorrents by remember { mutableStateOf(false) }
+    var heroHasFocus by remember { mutableStateOf(true) }
+    var heroChildFocusTick by remember { mutableIntStateOf(0) }
+
+    if (isLoading || details == null) {
+        if (isLoading) {
+            LimioCinemaLoadingStage(statusText = "Открываем карточку и список озвучек…")
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.stageBg),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Не удалось загрузить карточку", color = palette.textPrimary, fontSize = 18.sp)
+                    Spacer(Modifier.height(14.dp))
+                    LimioActionButton(text = "← Назад", primary = true, onClick = { vm.navigateBack() })
+                }
+            }
+        }
+        return
+    }
+
+    val det = details!!
+    val savedEntry = history.firstOrNull { it.mediaKey == det.mediaKey }
+    val isFav = favorites.any { it.mediaKey == det.mediaKey }
+
+    // Strict scroll-top lock: the top of the poster & series title NEVER get cropped or pushed off-screen!
+    LaunchedEffect(det.mediaKey) {
+        listState.scrollToItem(0, 0)
+        delay(80)
+        runCatching { primaryBtnFocus.requestFocus() }
+        listState.scrollToItem(0, 0)
+    }
+
+    LaunchedEffect(heroHasFocus, heroChildFocusTick, isLoadingEpisodes, episodes.size) {
+        if (heroHasFocus && (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0)) {
+            listState.scrollToItem(0, 0)
+        }
+    }
+
+    CompositionLocalProvider(LocalBringIntoViewSpec provides CalmTvBringIntoViewSpec) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.stageBg)
+    ) {
+        // Full-bleed atmospheric backdrop with smooth Liquid Glass vignette
+        if (det.backdropUrl.isNotBlank()) {
+            LimioRemoteImage(
+                url = det.backdropUrl,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                maxPixelDim = 1280,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(360.dp)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(360.dp)
+                    .background(Brush.horizontalGradient(colors = palette.heroScrimH))
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(360.dp)
+                    .background(Brush.verticalGradient(colors = palette.heroScrimV))
+            )
+        }
+
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(start = 42.dp, end = 42.dp, top = 0.dp, bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .focusProperties { canFocus = sourceTarget == null }
+        ) {
+            // Compact, uncropped Hero Card (top=0 scrollOffset lock -> ZERO vertical shift between buttons!)
+            item {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(22.dp),
+                    verticalAlignment = Alignment.Top,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 28.dp)
+                        .onFocusChanged {
+                            heroHasFocus = it.hasFocus
+                            if (it.hasFocus) heroChildFocusTick++
+                        }
+                ) {
+                    Surface(
+                        color = palette.cardPlaceholder,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, palette.glassSubtleBorder),
+                        modifier = Modifier
+                            .width(120.dp)
+                            .aspectRatio(2f / 3f)
+                    ) {
+                        if (det.posterUrl.isNotBlank()) {
+                            LimioRemoteImage(
+                                url = det.posterUrl,
+                                contentDescription = det.title,
+                                contentScale = ContentScale.Crop,
+                                maxPixelDim = 520,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = det.title,
+                            color = palette.textPrimary,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (det.originalTitle.isNotBlank() && !det.originalTitle.equals(det.title, ignoreCase = true)) {
+                            Text(
+                                text = det.originalTitle,
+                                color = palette.textSecondary,
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+
+                        val metaBadges = buildList {
+                            if (det.rating > 0.1) add(String.format(Locale.US, "★ %.1f", det.rating))
+                            if (det.year.isNotBlank()) add(det.year)
+                            if (det.runtimeText.isNotBlank()) add(det.runtimeText)
+                            if (det.countries.isNotBlank()) add(det.countries)
+                            if (det.statusText.isNotBlank()) add(det.statusText)
+                        }
+                        Text(
+                            text = metaBadges.joinToString("  ·  "),
+                            color = palette.accentSky,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        if (det.genres.isNotEmpty()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = det.genres.joinToString(" · "),
+                                color = palette.textSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (det.overview.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = det.overview,
+                                color = palette.textPrimary.copy(alpha = 0.88f),
+                                fontSize = 12.5.sp,
+                                lineHeight = 17.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+
+                        // Clean 4-button action bar: Смотреть/Продолжить · Торренты · Трейлер · В Избранное
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (savedEntry != null) {
+                                val resumeLabel = if (isQuickStarting) {
+                                    "⏳ Запускаем..."
+                                } else {
+                                    buildString {
+                                        append("▶ Продолжить")
+                                        if (det.isSeries && savedEntry.seasonNumber > 0) {
+                                            append(" · С${savedEntry.seasonNumber} Е${savedEntry.episodeNumber}")
+                                        }
+                                        val mins = savedEntry.positionMs / 60_000L
+                                        if (mins > 0) append(" (${mins} мин)")
+                                    }
+                                }
+                                LimioActionButton(
+                                    text = resumeLabel,
+                                    primary = true,
+                                    modifier = Modifier.focusRequester(primaryBtnFocus),
+                                    onClick = {
+                                        val s = if (det.isSeries) savedEntry.seasonNumber.coerceAtLeast(1) else 0
+                                        val e = if (det.isSeries) savedEntry.episodeNumber.coerceAtLeast(1) else 0
+                                        vm.playQuickBest(det, s, e, savedEntry.positionMs)
+                                    }
+                                )
+                            } else {
+                                val watchText = when {
+                                    isQuickStarting -> "⏳ Запускаем..."
+                                    det.isSeries -> "▶ Смотреть · С$selectedSeason Е1"
+                                    else -> "▶ Смотреть"
+                                }
+                                LimioActionButton(
+                                    text = watchText,
+                                    primary = true,
+                                    modifier = Modifier.focusRequester(primaryBtnFocus),
+                                    onClick = {
+                                        if (det.isSeries) {
+                                            val firstReleased = episodes.firstOrNull { it.isReleased }?.episodeNumber ?: 1
+                                            vm.playQuickBest(det, selectedSeason, firstReleased, 0L)
+                                        } else {
+                                            vm.playQuickBest(det, 0, 0, 0L)
+                                        }
+                                    }
+                                )
+                            }
+
+                            LimioActionButton(
+                                text = "⚡ Торренты",
+                                modifier = Modifier
+                                    .focusRequester(torrentBtnFocus)
+                                    .onFocusChanged { if (it.isFocused) heroChildFocusTick++ },
+                                onClick = {
+                                    openedPickerViaTorrents = true
+                                    if (det.isSeries) {
+                                        val s = savedEntry?.seasonNumber?.takeIf { it == selectedSeason } ?: selectedSeason
+                                        val e = savedEntry?.episodeNumber?.takeIf { savedEntry.seasonNumber == s }
+                                            ?: episodes.firstOrNull { it.isReleased }?.episodeNumber
+                                            ?: 1
+                                        vm.openTorrentPicker(s, e)
+                                    } else {
+                                        vm.openTorrentPicker(0, 0)
+                                    }
+                                }
+                            )
+
+                            LimioActionButton(
+                                text = if (isLaunchingTrailer) "⏳ Трейлер..." else "🎬 Трейлер",
+                                onClick = { vm.playBestTrailerForDetails(det) }
+                            )
+
+                            LimioActionButton(
+                                text = if (isFav) "★ В Избранном" else "☆ В Избранное",
+                                selected = isFav,
+                                onClick = {
+                                    vm.storage.toggleFavorite(
+                                        MediaCard(
+                                            id = det.id,
+                                            mediaType = det.mediaType,
+                                            title = det.title,
+                                            originalTitle = det.originalTitle,
+                                            posterUrl = det.posterUrl,
+                                            backdropUrl = det.backdropUrl,
+                                            year = det.year,
+                                            rating = det.rating,
+                                            releaseDate = det.releaseDate,
+                                            overview = det.overview
+                                        )
+                                    )
+                                }
+                            )
+                        }
+
+                        if (quickStartNotice.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = quickStartNotice,
+                                color = palette.accentSky,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ALL Seasons 1..N + Episode Strip (clicking any episode immediately plays it online!)
+            if (det.isSeries && det.seasons.isNotEmpty()) {
+                item {
+                    Column {
+                        Text(
+                            text = "Все сезоны и серии (${det.seasons.count { it.seasonNumber > 0 }} сез.)",
+                            color = palette.textPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(det.seasons) { s ->
+                                val yearSuffix = s.airDate.take(4).let { if (it.isNotBlank()) " ($it)" else "" }
+                                LimioActionButton(
+                                    text = "${s.name}$yearSuffix · ${s.episodeCount} сер.",
+                                    selected = s.seasonNumber == selectedSeason,
+                                    onClick = { vm.selectSeason(det.id, s.seasonNumber) }
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+
+                        if (isLoadingEpisodes) {
+                            CircularProgressIndicator(color = palette.accentSky, modifier = Modifier.size(26.dp))
+                        } else {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(episodes, key = { "${it.seasonNumber}_${it.episodeNumber}" }) { ep ->
+                                    EpisodeCardItem(
+                                        episode = ep,
+                                        isLastWatched = savedEntry?.seasonNumber == ep.seasonNumber &&
+                                            savedEntry.episodeNumber == ep.episodeNumber,
+                                        onClick = {
+                                            if (ep.isReleased) {
+                                                val epResume = if (savedEntry != null &&
+                                                    savedEntry.seasonNumber == ep.seasonNumber &&
+                                                    savedEntry.episodeNumber == ep.episodeNumber
+                                                ) savedEntry.positionMs else 0L
+                                                vm.playQuickBest(det, ep.seasonNumber, ep.episodeNumber, epResume)
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Chronological Franchise / Collection Parts
+            if (det.franchiseParts.size > 1) {
+                item {
+                    Column {
+                        Text(
+                            text = det.franchiseTitle.ifBlank { "Все части по порядку" },
+                            color = palette.textPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            items(det.franchiseParts, key = { it.mediaKey }) { part ->
+                                PosterMediaCard(
+                                    card = if (part.id == det.id) part.copy(badge = "ТЕКУЩИЙ") else part,
+                                    onClick = {
+                                        if (part.id != det.id) {
+                                            vm.openDetails(part.mediaType, part.id)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Clickable Actors -> Full Filmography
+            if (det.cast.isNotEmpty()) {
+                item {
+                    Column {
+                        Text(
+                            text = "Актёры и создатели",
+                            color = palette.textPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(det.cast, key = { it.id }) { actor ->
+                                ActorChipCard(
+                                    actor = actor,
+                                    onClick = { vm.openPerson(actor.id) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Similar Movies & Series
+            if (det.similar.isNotEmpty()) {
+                item {
+                    Column {
+                        Text(
+                            text = if (det.isSeries) "Похожие сериалы" else "Похожие фильмы",
+                            color = palette.textPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            items(det.similar, key = { it.mediaKey }) { sim ->
+                                PosterMediaCard(
+                                    card = sim,
+                                    onClick = { vm.openDetails(sim.mediaType, sim.id) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Instant Apple Liquid Glass Launch Modal when user presses Смотреть / Продолжить / Трейлер!
+        if ((isQuickStarting || isLaunchingTrailer) && sourceTarget == null) {
+            val statusCaption = when {
+                isLaunchingTrailer -> "Запускаем трейлер Full HD…"
+                quickStartNotice.isNotBlank() -> quickStartNotice
+                else -> "Подбираем лучший поток без рекламы…"
+            }
+            val subInfo = buildList {
+                if (det.year.isNotBlank()) add(det.year)
+                if (det.isSeries) add("Сезон $selectedSeason")
+            }.joinToString(" · ")
+            LimioGlassLaunchOverlay(
+                title = det.title,
+                statusText = statusCaption,
+                subDetail = subInfo
+            )
+        }
+
+        // INLINE FOCUS-LOCKED TORRENT & VOICE PICKER OVERLAY (zero OS Dialog flicker, 100% deterministic TV D-Pad!)
+        if (sourceTarget != null) {
+            val (targetS, targetE) = sourceTarget!!
+            val resumeMs = if (savedEntry != null &&
+                savedEntry.seasonNumber == targetS &&
+                savedEntry.episodeNumber == targetE
+            ) savedEntry.positionMs else 0L
+
+            val closeOverlay = {
+                vm.closeSourcePicker()
+            }
+
+            BackHandler(onBack = closeOverlay)
+
+            SourceAndVoicePickerOverlay(
+                details = det,
+                initialTab = sourceInitialTab,
+                seasonNumber = targetS,
+                episodeNumber = targetE,
+                episodes = episodes.filter { it.isReleased },
+                onChangeEpisode = { epNum -> vm.updateSourcePickerEpisode(epNum) },
+                preferredStudio = vm.storage.getPreferredStudio(det.mediaKey),
+                tvCaps = tvCaps,
+                sources = sources,
+                trailers = trailers,
+                isLoading = isLoadingSources,
+                onSelectOnline = { opt ->
+                    vm.playOnlineStream(det, opt, targetS, targetE, resumeMs)
+                },
+                onSelectTorrent = { tor ->
+                    vm.playTorrentRelease(det, tor, targetS, targetE, resumeMs)
+                },
+                onSelectTrailer = { tr ->
+                    vm.playSpecificTrailer(det, tr)
+                },
+                onClose = closeOverlay
+            )
+        }
+
+        LaunchedEffect(sourceTarget) {
+            if (sourceTarget == null && openedPickerViaTorrents) {
+                openedPickerViaTorrents = false
+                withFrameNanos { }
+                runCatching { torrentBtnFocus.requestFocus() }
+            }
+        }
+    }
+    }
+}
+
+@Composable
+private fun EpisodeCardItem(
+    episode: EpisodeItem,
+    isLastWatched: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(16.dp)
+
+    Surface(
+        color = if (focused) palette.focusFill else Color.Transparent,
+        shape = shape,
+        border = BorderStroke(
+            width = if (focused) 2.dp else 1.dp,
+            color = when {
+                focused -> palette.focusBorder
+                isLastWatched -> palette.accentSky
+                else -> palette.glassSubtleBorder
+            }
+        ),
+        modifier = Modifier
+            .width(232.dp)
+            .then(if (!focused) Modifier.liquidGlassPanel(shape, palette) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(122.dp)
+                    .background(palette.cardPlaceholder)
+            ) {
+                if (episode.stillUrl.isNotBlank()) {
+                    LimioRemoteImage(
+                        url = episode.stillUrl,
+                        contentDescription = episode.name,
+                        contentScale = ContentScale.Crop,
+                        maxPixelDim = 500,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Surface(
+                    color = if (episode.isReleased) Color(0xBF090D16) else Color(0xD90284C7),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                ) {
+                    Text(
+                        text = if (episode.isReleased) "${episode.episodeNumber} серия" else "АНОНС · ${episode.airDate}",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+                if (isLastWatched) {
+                    Surface(
+                        color = Color(0xD90284C7),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(7.dp)
+                    ) {
+                        Text(
+                            text = "ОСТАНОВИЛИСЬ ЗДЕСЬ",
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            Column(modifier = Modifier.padding(11.dp)) {
+                Text(
+                    text = episode.name,
+                    color = if (focused) palette.focusText else palette.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = listOfNotNull(
+                    episode.airDate.takeIf { it.isNotBlank() },
+                    episode.runtimeMinutes.takeIf { it > 0 }?.let { "$it мин" }
+                ).joinToString(" · ")
+                if (meta.isNotBlank()) {
+                    Text(
+                        text = meta,
+                        color = if (focused) palette.focusText.copy(alpha = 0.7f) else palette.textMuted,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceAndVoicePickerOverlay(
+    details: MediaDetails,
+    initialTab: Int,
+    seasonNumber: Int,
+    episodeNumber: Int,
+    episodes: List<EpisodeItem>,
+    onChangeEpisode: (Int) -> Unit,
+    preferredStudio: String,
+    tvCaps: TvCapabilities,
+    sources: AggregatedSources?,
+    trailers: List<TrailerItem>,
+    isLoading: Boolean,
+    onSelectOnline: (OnlineStreamOption) -> Unit,
+    onSelectTorrent: (TorrentReleaseOption) -> Unit,
+    onSelectTrailer: (TrailerItem) -> Unit,
+    onClose: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var activeTab by remember(initialTab) { mutableIntStateOf(initialTab) } // 1 = Торренты, 0 = Онлайн, 2 = Трейлеры
+    var selectedStudioFilter by remember { mutableStateOf("Все озвучки") }
+    // Default quality cap automatically adapts to TV screen (0 = all up to 4K on 4K TVs, 1080 on 1080p-only TVs!)
+    var qualityCapFilter by remember(tvCaps.is4kDisplay) {
+        mutableIntStateOf(if (tvCaps.is4kDisplay) 0 else 1080)
+    }
+    // AUTO_TV adapts automatically: DV+HDR+SDR on DV TVs, HDR10+SDR on Samsung/HDR10 TVs, SDR on SDR TVs!
+    var dynamicRangeFilter by remember { mutableStateOf("AUTO_TV") } // "AUTO_TV", "SDR", "HDR", "ANY"
+    var unlimitedNetworkMode by remember { mutableStateOf(false) }
+
+    val torrentTabFocus = remember { FocusRequester() }
+    val onlineTabFocus = remember { FocusRequester() }
+    val firstRowFocus = remember { FocusRequester() }
+    var autoFocusedListOnce by remember { mutableStateOf(false) }
+
+    val onlineList = sources?.onlineStreams.orEmpty()
+    val torrentList = sources?.torrents.orEmpty()
+
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching {
+            if (activeTab == 1) torrentTabFocus.requestFocus() else onlineTabFocus.requestFocus()
+        }
+    }
+
+    LaunchedEffect(isLoading, onlineList.size, torrentList.size, activeTab) {
+        if (!autoFocusedListOnce) {
+            val activeHasRows = (activeTab == 1 && torrentList.isNotEmpty()) || (activeTab == 0 && onlineList.isNotEmpty())
+            if (activeHasRows) {
+                autoFocusedListOnce = true
+                delay(60)
+                runCatching { firstRowFocus.requestFocus() }
+            }
+        }
+    }
+
+    val allStudios = remember(onlineList, torrentList) {
+        val set = linkedSetOf("Все озвучки")
+        torrentList.flatMap { it.studios }.forEach { if (it.isNotBlank()) set.add(it) }
+        onlineList.forEach { if (it.studioName.isNotBlank()) set.add(it.studioName) }
+        set.take(14).toList()
+    }
+
+    val filteredOnline = remember(onlineList, selectedStudioFilter) {
+        if (selectedStudioFilter == "Все озвучки") onlineList
+        else onlineList.filter { VoiceNormalizer.studioMatchesPreference(it.studioName, selectedStudioFilter) }
+    }
+
+    val filteredTorrents = remember(torrentList, selectedStudioFilter, qualityCapFilter, dynamicRangeFilter, unlimitedNetworkMode, tvCaps) {
+        fun matchesRange(t: TorrentReleaseOption): Boolean = when (dynamicRangeFilter) {
+            "AUTO_TV" -> when {
+                tvCaps.supportsDolbyVision -> true
+                tvCaps.anyHdrSupported -> t.videoType != "dolbyvision" || t.title.contains("HDR", ignoreCase = true)
+                else -> t.videoType == "sdr"
+            }
+            "SDR" -> t.videoType == "sdr"
+            "HDR" -> t.videoType == "hdr" || t.videoType == "dolbyvision"
+            else -> true
+        }
+
+        val base = torrentList.filter { t ->
+            val studioOk = selectedStudioFilter == "Все озвучки" ||
+                t.studios.any { VoiceNormalizer.studioMatchesPreference(it, selectedStudioFilter) }
+            val qualityOk = when (qualityCapFilter) {
+                2160 -> t.qualityInt >= 2000
+                1080 -> t.qualityInt in 1000..1999
+                720 -> t.qualityInt in 600..999
+                else -> true
+            }
+            val rangeOk = matchesRange(t)
+            val netOk = if (unlimitedNetworkMode) {
+                true
+            } else {
+                val maxComfortBytes = if (details.isSeries) 145L * 1024 * 1024 * 1024 else 55L * 1024 * 1024 * 1024
+                t.seeds >= 2 && (t.sizeBytes <= 0L || t.sizeBytes <= maxComfortBytes)
+            }
+            studioOk && qualityOk && rangeOk && netOk
+        }
+        // Graceful fallback if strict auto filter left 0 items on a niche release
+        if (base.isEmpty() && (!unlimitedNetworkMode || dynamicRangeFilter == "AUTO_TV" || (!tvCaps.is4kDisplay && qualityCapFilter == 1080))) {
+            torrentList.filter { t ->
+                selectedStudioFilter == "Все озвучки" ||
+                    t.studios.any { VoiceNormalizer.studioMatchesPreference(it, selectedStudioFilter) }
+            }
+        } else {
+            base
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.glassScrim)
+            .pointerInput(Unit) { detectTapGestures { onClose() } },
+        contentAlignment = Alignment.Center
+    ) {
+        val modalShape = RoundedCornerShape(24.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.90f)
+                .fillMaxHeight(0.88f)
+                .clip(modalShape)
+                .background(palette.glassModalFill, modalShape)
+                .border(1.dp, palette.accentSky.copy(alpha = 0.45f), modalShape)
+                .pointerInput(Unit) { detectTapGestures { } }
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 26.dp, vertical = 20.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        val headerSub = if (details.isSeries && seasonNumber > 0) {
+                            "${details.title} · Сезон $seasonNumber, Серия $episodeNumber"
+                        } else {
+                            "${details.title} (${details.year})"
+                        }
+                        Text(
+                            text = headerSub,
+                            color = palette.textPrimary,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val tvBadgesLine = tvCaps.featureBadges.joinToString(" · ")
+                        val prefInfo = if (preferredStudio.isNotBlank()) {
+                            "Ваш ТВ: $tvBadgesLine   ·   Любимая озвучка: $preferredStudio"
+                        } else {
+                            "Ваш ТВ: $tvBadgesLine   ·   Автоподбор лучших раздач под ваш экран"
+                        }
+                        Text(
+                            text = prefInfo,
+                            color = palette.accentSky,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    LimioActionButton(text = "✕ Закрыть", onClick = onClose)
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                // Top contour tabs + quick filter toggles (Quality, SDR/HDR, Smart/Unlimited speed)
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        LimioActionButton(
+                            text = "⚡ Торренты (${filteredTorrents.size})",
+                            primary = activeTab == 1,
+                            selected = activeTab == 1,
+                            modifier = Modifier.focusRequester(torrentTabFocus),
+                            onClick = { activeTab = 1 }
+                        )
+                    }
+                    item {
+                        LimioActionButton(
+                            text = "☁ Онлайн (${filteredOnline.size})",
+                            primary = activeTab == 0,
+                            selected = activeTab == 0,
+                            modifier = Modifier.focusRequester(onlineTabFocus),
+                            onClick = { activeTab = 0 }
+                        )
+                    }
+                    if (trailers.isNotEmpty()) {
+                        item {
+                            LimioActionButton(
+                                text = "🎬 Трейлеры (${trailers.size})",
+                                primary = activeTab == 2,
+                                selected = activeTab == 2,
+                                onClick = { activeTab = 2 }
+                            )
+                        }
+                    }
+
+                    if (activeTab == 1) {
+                        item {
+                            val qLabel = when (qualityCapFilter) {
+                                2160 -> "Качество: 4K UHD"
+                                1080 -> "Качество: 1080p"
+                                720 -> "Качество: 720p"
+                                else -> "Качество: Все"
+                            }
+                            LimioActionButton(
+                                text = qLabel,
+                                selected = qualityCapFilter != 0,
+                                onClick = {
+                                    qualityCapFilter = when (qualityCapFilter) {
+                                        0 -> 2160
+                                        2160 -> 1080
+                                        1080 -> 720
+                                        else -> 0
+                                    }
+                                }
+                            )
+                        }
+                        item {
+                            val drLabel = when (dynamicRangeFilter) {
+                                "AUTO_TV" -> when {
+                                    tvCaps.supportsDolbyVision -> "Цвет: Авто (DV + HDR)"
+                                    tvCaps.anyHdrSupported -> "Цвет: Авто (HDR10)"
+                                    else -> "Цвет: Авто (SDR)"
+                                }
+                                "SDR" -> "Цвет: SDR"
+                                "HDR" -> "Цвет: HDR / DV"
+                                else -> "Цвет: Все"
+                            }
+                            LimioActionButton(
+                                text = drLabel,
+                                selected = dynamicRangeFilter != "AUTO_TV",
+                                onClick = {
+                                    dynamicRangeFilter = when (dynamicRangeFilter) {
+                                        "AUTO_TV" -> "SDR"
+                                        "SDR" -> "HDR"
+                                        "HDR" -> "ANY"
+                                        else -> "AUTO_TV"
+                                    }
+                                }
+                            )
+                        }
+                        item {
+                            LimioActionButton(
+                                text = if (unlimitedNetworkMode) "Сеть: Все раздачи" else "Сеть: Быстрые",
+                                selected = unlimitedNetworkMode,
+                                onClick = { unlimitedNetworkMode = !unlimitedNetworkMode }
+                            )
+                        }
+                    }
+                }
+
+                // Episode quick-selector row for TV Series inside Torrent picker!
+                if (activeTab == 1 && details.isSeries && episodes.size > 1) {
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(episodes, key = { "ep_pick_${it.episodeNumber}" }) { ep ->
+                            LimioActionButton(
+                                text = "${ep.episodeNumber} серия",
+                                selected = ep.episodeNumber == episodeNumber,
+                                onClick = { onChangeEpisode(ep.episodeNumber) }
+                            )
+                        }
+                    }
+                }
+
+                if (activeTab != 2 && allStudios.size > 2) {
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(allStudios) { studio ->
+                            LimioActionButton(
+                                text = studio,
+                                selected = selectedStudioFilter == studio,
+                                onClick = { selectedStudioFilter = studio }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                if (isLoading && filteredOnline.isEmpty() && filteredTorrents.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = palette.accentSky)
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "Ищем раздачи 4K / 1080p со всеми русскими озвучками...",
+                                color = palette.textSecondary,
+                                fontSize = 14.sp
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) {
+                        if (activeTab == 0) {
+                            if (filteredOnline.isEmpty()) {
+                                item {
+                                    Text(
+                                        text = "Для выбранного фильтра переключитесь на «⚡ Торренты» выше или выберите «Все озвучки».",
+                                        color = palette.textSecondary,
+                                        fontSize = 14.sp,
+                                        modifier = Modifier.padding(vertical = 20.dp)
+                                    )
+                                }
+                            } else {
+                                itemsIndexed(filteredOnline, key = { _, it -> it.id }) { index, stream ->
+                                    OnlineStreamRowItem(
+                                        option = stream,
+                                        isPreferred = VoiceNormalizer.studioMatchesPreference(stream.studioName, preferredStudio),
+                                        modifier = if (index == 0) Modifier.focusRequester(firstRowFocus) else Modifier,
+                                        onClick = { onSelectOnline(stream) }
+                                    )
+                                }
+                            }
+                        } else if (activeTab == 1) {
+                            if (filteredTorrents.isEmpty()) {
+                                item {
+                                    Column(modifier = Modifier.padding(vertical = 18.dp)) {
+                                        Text(
+                                            text = "По выбранным фильтрам подходящих раздач не найдено.",
+                                            color = palette.textSecondary,
+                                            fontSize = 14.sp
+                                        )
+                                        if (qualityCapFilter != 0 || dynamicRangeFilter != "ANY" || selectedStudioFilter != "Все озвучки" || !unlimitedNetworkMode) {
+                                            Spacer(Modifier.height(10.dp))
+                                            LimioActionButton(
+                                                text = "Показать все раздачи (${torrentList.size})",
+                                                primary = true,
+                                                onClick = {
+                                                    qualityCapFilter = 0
+                                                    dynamicRangeFilter = "ANY"
+                                                    selectedStudioFilter = "Все озвучки"
+                                                    unlimitedNetworkMode = true
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                itemsIndexed(filteredTorrents, key = { _, it -> it.id }) { index, tor ->
+                                    TorrentRowItem(
+                                        torrent = tor,
+                                        isPreferred = tor.studios.any { VoiceNormalizer.studioMatchesPreference(it, preferredStudio) },
+                                        modifier = if (index == 0) Modifier.focusRequester(firstRowFocus) else Modifier,
+                                        onClick = { onSelectTorrent(tor) }
+                                    )
+                                }
+                            }
+                        } else {
+                            if (trailers.isEmpty()) {
+                                item {
+                                    Text(
+                                        text = "Для этого проекта русских трейлеров пока не найдено.",
+                                        color = palette.textSecondary,
+                                        fontSize = 14.sp,
+                                        modifier = Modifier.padding(vertical = 20.dp)
+                                    )
+                                }
+                            } else {
+                                itemsIndexed(trailers, key = { _, it -> it.videoId }) { index, tr ->
+                                    OnlineStreamRowItem(
+                                        option = OnlineStreamOption(
+                                            id = tr.videoId,
+                                            providerName = tr.channelName.ifBlank { "Русский трейлер" },
+                                            studioName = tr.title,
+                                            qualityLabel = tr.durationText.ifBlank { "HD" },
+                                            audioFormatLabel = "Официальный видеоролик",
+                                            streamUrl = ""
+                                        ),
+                                        isPreferred = index == 0,
+                                        modifier = if (index == 0) Modifier.focusRequester(firstRowFocus) else Modifier,
+                                        onClick = { onSelectTrailer(tr) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnlineStreamRowItem(
+    option: OnlineStreamOption,
+    isPreferred: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+
+    Surface(
+        color = when {
+            focused -> palette.focusFill
+            isPreferred -> palette.accentFill
+            else -> Color.Transparent
+        },
+        shape = shape,
+        border = BorderStroke(
+            width = if (focused) 2.dp else 1.dp,
+            color = if (focused) palette.focusBorder
+            else if (isPreferred) palette.accentSky
+            else palette.glassSubtleBorder
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (!focused && !isPreferred) Modifier.liquidGlassPanel(shape, palette) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 13.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "🎙 ${option.studioName}",
+                        color = if (focused) palette.focusText else palette.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (option.warningLabel.isNotBlank()) {
+                        WarningPillBadge(text = option.warningLabel, parentFocused = focused)
+                    }
+                }
+                Text(
+                    text = "${option.audioFormatLabel}  ·  ${option.providerName}",
+                    color = if (focused) palette.focusText.copy(alpha = 0.75f) else palette.textSecondary,
+                    fontSize = 12.sp
+                )
+            }
+            Surface(
+                color = if (focused) palette.focusText.copy(alpha = 0.12f) else palette.accentFill,
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = option.qualityLabel,
+                    color = if (focused) palette.focusText else palette.accentSky,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TorrentRowItem(
+    torrent: TorrentReleaseOption,
+    isPreferred: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+
+    Surface(
+        color = when {
+            focused -> palette.focusFill
+            isPreferred -> palette.accentFill
+            else -> Color.Transparent
+        },
+        shape = shape,
+        border = BorderStroke(
+            width = if (focused) 2.dp else 1.dp,
+            color = if (focused) palette.focusBorder
+            else if (isPreferred) palette.accentSky
+            else palette.glassSubtleBorder
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (!focused && !isPreferred) Modifier.liquidGlassPanel(shape, palette) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                val studiosLabel = if (torrent.studios.isNotEmpty()) {
+                    "🎙 " + torrent.studios.joinToString(", ")
+                } else {
+                    "🎙 Дубляж / Оригинальная озвучка"
+                }
+                Text(
+                    text = studiosLabel,
+                    color = if (focused) palette.focusText else palette.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(3.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val sizeInfo = torrent.sizeLabel.takeIf { it.isNotBlank() }?.let { "   ·   $it" }.orEmpty()
+                    val trackerInfo = torrent.tracker.takeIf { it.isNotBlank() }?.let { "   ·   $it" }.orEmpty()
+                    Text(
+                        text = "🔊 ${torrent.audioFormatBadge}$sizeInfo$trackerInfo",
+                        color = if (focused) palette.focusText.copy(alpha = 0.8f) else palette.accentSky,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (torrent.warningLabel.isNotBlank()) {
+                        WarningPillBadge(text = torrent.warningLabel, parentFocused = focused)
+                    }
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                Surface(
+                    color = if (focused) palette.focusText.copy(alpha = 0.12f) else palette.accentFill,
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = torrent.videoBadge,
+                        color = if (focused) palette.focusText else palette.accentSky,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+                Spacer(Modifier.height(5.dp))
+                val speedText = when {
+                    torrent.seeds >= 20 -> "▲ ${torrent.seeds} · Мгновенный старт"
+                    torrent.seeds >= 5 -> "▲ ${torrent.seeds} · Хорошая скорость"
+                    else -> "▲ ${torrent.seeds} · Мало раздающих"
+                }
+                Text(
+                    text = speedText,
+                    color = if (focused) palette.focusText else if (torrent.seeds >= 5) palette.seedGreen else palette.textSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WarningPillBadge(
+    text: String,
+    parentFocused: Boolean
+) {
+    Surface(
+        color = if (parentFocused) Color(0x26DC2626) else Color(0x29FB7185),
+        shape = RoundedCornerShape(7.dp),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (parentFocused) Color(0x99DC2626) else Color(0x77FB7185)
+        )
+    ) {
+        Text(
+            text = "⚠ $text",
+            color = if (parentFocused) Color(0xFFB91C1C) else Color(0xFFFDA4AF),
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
+fun PersonFilmographyScreen(
+    person: PersonDetails?,
+    isLoading: Boolean,
+    onSelectMedia: (MediaCard) -> Unit,
+    onBack: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.stageBg)
+            .padding(horizontal = 36.dp, vertical = 24.dp)
+    ) {
+        if (isLoading || person == null) {
+            CircularProgressIndicator(
+                color = palette.accentSky,
+                modifier = Modifier.align(Alignment.Center)
+            )
+            return
+        }
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(22.dp)) {
+            item {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(22.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(104.dp)
+                            .clip(CircleShape)
+                            .background(palette.cardPlaceholder)
+                            .border(1.dp, palette.glassSubtleBorder, CircleShape)
+                    ) {
+                        if (person.photoUrl.isNotBlank()) {
+                            LimioRemoteImage(
+                                url = person.photoUrl,
+                                contentDescription = person.name,
+                                contentScale = ContentScale.Crop,
+                                maxPixelDim = 360,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = person.name,
+                            color = palette.textPrimary,
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        val sub = listOfNotNull(
+                            person.birthYear.takeIf { it.isNotBlank() }?.let { "Род. $it" },
+                            "${person.credits.size} проектов в каталоге"
+                        ).joinToString(" · ")
+                        Text(text = sub, color = palette.accentSky, fontSize = 13.sp)
+                        if (person.biography.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = person.biography,
+                                color = palette.textSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    LimioActionButton(text = "← Назад", primary = true, onClick = onBack)
+                }
+            }
+
+            val movies = person.credits.filter { it.mediaType == "movie" }
+            val series = person.credits.filter { it.mediaType == "tv" }
+
+            if (series.isNotEmpty()) {
+                item {
+                    Column {
+                        Text(
+                            text = "Сериалы и ТВ-проекты (${series.size})",
+                            color = palette.textPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            items(series, key = { it.mediaKey }) { card ->
+                                PosterMediaCard(card = card, onClick = { onSelectMedia(card) })
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (movies.isNotEmpty()) {
+                item {
+                    Column {
+                        Text(
+                            text = "Фильмы с участием (${movies.size})",
+                            color = palette.textPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            items(movies, key = { it.mediaKey }) { card ->
+                                PosterMediaCard(card = card, onClick = { onSelectMedia(card) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

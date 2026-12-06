@@ -1,0 +1,18 @@
+{
+  "catalogMirrors": [
+    "http://nmtmdb.duckdns.org/3",
+    "http://nmapi.duckdns.org/3",
+    "https://nmtmdb.duckdns.org/3",
+    "https://nmapi.duckdns.org/3"
+  ],
+  "embedMirrors": [
+    "https://api.kinogram.best",
+    "https://api.nextembed.ws"
+  ],
+  "bwaBaseUrl": "https://api.bwa.ad",
+  "torrentIndexers": [
+    "http://crab.rip/api/v1.0/torrents",
+    "https://jr.maxvol.pro/api/v1.0/torrents",
+    "http://jacred.freebie.tom.ru/api/v1.0/torrents"
+  ]
+}
