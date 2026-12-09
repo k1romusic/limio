@@ -226,6 +226,36 @@ class DeviceMatrixStabilityTest {
 
         val bwaEp12 = agg.parseBwaBalancerResponse(bwaJson, "VeoVeo", isUhd = false, isSeries = true, targetEpisode = 12)
         assertTrue(bwaEp12.isEmpty())
+
+        // Torrent episode matcher: handles Russian "2 сезон" + TNT through-numbered files (21..36) AND rejects out-of-range episodes (-2)
+        val multiSeasonCandidates = listOf(
+            Triple(0, "Нейровася/1 сезон/09. Нейровася.mkv", 500_000_000L),
+            Triple(1, "Нейровася/1 сезон/10. Нейровася.mkv", 510_000_000L),
+            Triple(2, "Нейровася/2 сезон/21.НейроВася.s02.E01.(2026).ts", 1_100_000_000L),
+            Triple(3, "Нейровася/2 сезон/29.НейроВася.s02.E09.(2026).ts", 1_150_000_000L)
+        )
+        assertEquals(
+            3,
+            com.k1romusic.limio.player.LimioTorrentStreamer.selectBestCandidateId(multiSeasonCandidates, targetSeason = 2, targetEpisode = 9)
+        )
+
+        // Incomplete 8-episode torrent pack: requesting Episode 10 MUST return -2 instead of replaying largest file!
+        val partial8Pack = (1..8).map { ep ->
+            Triple(ep, "Нейровася (2 сезон)/Нейровася.S02E0$ep.1080p.mkv", 900_000_000L + ep * 10_000_000L)
+        }
+        assertEquals(
+            8,
+            com.k1romusic.limio.player.LimioTorrentStreamer.selectBestCandidateId(partial8Pack, targetSeason = 2, targetEpisode = 8)
+        )
+        assertEquals(
+            -2,
+            com.k1romusic.limio.player.LimioTorrentStreamer.selectBestCandidateId(partial8Pack, targetSeason = 2, targetEpisode = 10)
+        )
+
+        // Partial title parser flags "[+9 серия]" and "(1-8 серии из 16)", while leaving "(1-16 из 16)" as complete (null)
+        assertEquals(9, com.k1romusic.limio.ui.extractPartialTorrentMaxEpisode("Нейровася (2 сезон) [+9 серия] [Оригинал] [1080p]", 16))
+        assertEquals(6, com.k1romusic.limio.ui.extractPartialTorrentMaxEpisode("Нейровася (2 сезон: 1-6 серии из 16) / 2026 / HDTV", 16))
+        assertEquals(null, com.k1romusic.limio.ui.extractPartialTorrentMaxEpisode("Нейровася 2 сезон (1-16 из 16) (2026) WEB-DL", 16))
     }
 }
 

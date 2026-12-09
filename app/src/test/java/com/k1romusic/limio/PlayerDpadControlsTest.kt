@@ -68,10 +68,12 @@ class PlayerDpadControlsTest {
         rule.onRoot().performKeyPress(
             KeyEvent(AndroidKeyEvent(now, now, AndroidKeyEvent.ACTION_DOWN, keyCode, 0))
         )
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
         rule.mainClock.advanceTimeBy(30L)
         rule.onRoot().performKeyPress(
             KeyEvent(AndroidKeyEvent(now, now + 25, AndroidKeyEvent.ACTION_UP, keyCode, 0))
         )
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
         rule.mainClock.advanceTimeBy(advanceMs)
     }
 
@@ -510,11 +512,13 @@ class PlayerDpadControlsTest {
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 350L)
 
         // 2. Navigate to Details screen with 4 buttons ("▶ Смотреть · С1 Е1", "⚡ Торренты", "🎬 Трейлер", "☆ В Избранное")
-        setVmState("_currentRoute", ScreenRoute.Details("tv", 95396))
-        setVmState("_isLoadingDetails", false)
-        setVmState("_activeDetails", sampleDetails)
-        setVmState("_isLoadingEpisodes", false)
-        setVmState("_seasonEpisodes", sampleEpisodes)
+        composeRule.runOnIdle {
+            setVmState("_currentRoute", ScreenRoute.Details("tv", 95396))
+            setVmState("_isLoadingDetails", false)
+            setVmState("_activeDetails", sampleDetails)
+            setVmState("_isLoadingEpisodes", false)
+            setVmState("_seasonEpisodes", sampleEpisodes)
+        }
         composeRule.mainClock.advanceTimeBy(350L)
 
         composeRule.onNodeWithText("▶ Смотреть · С1 Е1").assertIsDisplayed()
@@ -539,10 +543,14 @@ class PlayerDpadControlsTest {
         // 4. Move left twice -> "⚡ Торренты" -> open Torrent Picker!
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT) // 🎬 Трейлер
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT) // ⚡ Торренты
-        setVmState("_sourcePickerInitialTab", 1)
-        setVmState("_sourceSheetTarget", 1 to 1)
-        setVmState("_isLoadingSources", false)
-        setVmState("_sources", AggregatedSources(emptyList(), sampleTorrents))
+        composeRule.runOnIdle {
+            setVmState("_sourcePickerInitialTab", 1)
+            setVmState("_sourceSheetTarget", 1 to 1)
+            setVmState("_isLoadingTorrents", false)
+            setVmState("_isLoadingOnlineSources", false)
+            setVmState("_isLoadingSources", false)
+            setVmState("_sources", AggregatedSources(emptyList(), sampleTorrents))
+        }
         composeRule.mainClock.advanceTimeBy(300L)
 
         // Verify Kinotrek-style Torrent Picker tabs, Auto TV HDR/Quality/Speed filters, Episode chips, and 4K releases!
@@ -554,11 +562,19 @@ class PlayerDpadControlsTest {
         composeRule.onNodeWithText("▲ 172 · Мгновенный старт").assertIsDisplayed()
         captureRootPng(activityRef, "limio_v16_torrents.png")
 
-        // Focus auto-landed on first 4K Dolby Vision torrent row -> test navigating up to filters & back down, then press OK!
+        // Focus auto-landed on first 4K Dolby Vision torrent row -> press OK to open the immediate Series Episode Picker,
+        // verify "Выберите серию для запуска · Сезон 1" appears, navigate down to Episode 2 and back up to Episode 1, then press OK to start torrent playback!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
+        composeRule.onNodeWithText("Выберите серию для запуска · Сезон 1").assertIsDisplayed()
+        composeRule.onNodeWithText("1 серия — Хорошие новости об аде").assertIsDisplayed()
+        composeRule.onNodeWithText("2 серия — Половина петли").assertIsDisplayed()
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 120L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 120L)
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 300L)
         assertTrue(vm.currentRoute.value is ScreenRoute.Player)
         val playerReq = (vm.currentRoute.value as ScreenRoute.Player).request
         assertEquals("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", playerReq.magnetUri)
+        assertEquals(1, playerReq.episodeNumber)
         captureRootPng(activityRef, "limio_v16_torrent_prebuffer.png")
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP)
         assertTrue(composeRule.onAllNodesWithText("Разделение").fetchSemanticsNodes().isNotEmpty())
@@ -817,12 +833,14 @@ class PlayerDpadControlsTest {
 
         composeRule.runOnIdle {
             cancelVmJob("sectionLoadJob")
+            cancelVmJob("prefetchJob")
             val cacheField = LimioViewModel::class.java.getDeclaredField("sectionRowsCache")
             cacheField.isAccessible = true
             @Suppress("UNCHECKED_CAST")
             val cache = cacheField.get(vm) as HashMap<com.k1romusic.limio.model.NavSection, List<com.k1romusic.limio.model.CatalogRow>>
             cache[com.k1romusic.limio.model.NavSection.HOME] = homeRows
             vm.selectSection(com.k1romusic.limio.model.NavSection.HOME)
+            setVmState("_rows", homeRows)
             setVmState("_isLoadingSection", false)
         }
         composeRule.mainClock.advanceTimeBy(400L)

@@ -2295,7 +2295,23 @@ fun LimioPlayerScreen(
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier.verticalScroll(scrollState)
                                 ) {
-                                    if (relEps.isNotEmpty()) {
+                                    if (request.magnetUri.isNotBlank() && torFiles.isNotEmpty()) {
+                                        val selFileIdx = torFiles.indexOfFirst { it.streamUrl == activeStreamUrl }.coerceAtLeast(0)
+                                        torFiles.forEachIndexed { idx, tf ->
+                                            SheetOptionRow(
+                                                primary = tf.displayTitle,
+                                                secondary = "${tf.fileName} · ${tf.sizeLabel}",
+                                                selected = tf.streamUrl == activeStreamUrl,
+                                                modifier = if (idx == selFileIdx) Modifier.focusRequester(sheetFocus) else Modifier,
+                                                onClick = {
+                                                    activeSheet = PlayerSheet.NONE
+                                                    currentPosMs = 0L
+                                                    LimioTorrentStreamer.switchEmbeddedFilePriority(tf.fileIndex)
+                                                    activeStreamUrl = tf.streamUrl
+                                                }
+                                            )
+                                        }
+                                    } else if (relEps.isNotEmpty()) {
                                         val selEpIdx = relEps.indexOfFirst { it.episodeNumber == request.episodeNumber }.coerceAtLeast(0)
                                         relEps.forEachIndexed { idx, ep ->
                                             SheetOptionRow(

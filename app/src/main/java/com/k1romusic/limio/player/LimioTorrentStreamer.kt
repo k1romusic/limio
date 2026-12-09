@@ -211,6 +211,16 @@ object LimioTorrentStreamer {
                 val fName = URLEncoder.encode(path.substringAfterLast('/').ifBlank { "video.mkv" }, "UTF-8")
                 "$LOCAL_TORRSERVE_BASE/stream/$fName?link=$hash&index=$id&play"
             }
+            if (chosenId == -2) {
+                onStatus(
+                    TorrentStreamStatus(
+                        stageText = "",
+                        files = allVideoFiles,
+                        error = "В выбранной раздаче только ${rawCandidates.size} сер. — серии $targetEpisode в ней нет. Выберите полную раздачу во вкладке «Торренты» или файл в «Меню → Список файлов»."
+                    )
+                )
+                return null
+            }
             val chosenEntry = allVideoFiles.firstOrNull { it.fileIndex == chosenId } ?: allVideoFiles.first()
 
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -322,7 +332,30 @@ object LimioTorrentStreamer {
             val ti = TorrentInfo(metadataBytes)
             activeInfo = ti
 
-            val chosenIdx = selectBestVideoFileIndex(ti, targetSeason, targetEpisode)
+            val fs = ti.files()
+            val rawCandidates = mutableListOf<Triple<Int, String, Long>>()
+            for (i in 0 until ti.numFiles()) {
+                val p = fs.filePath(i)
+                val ext = p.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                val sz = fs.fileSize(i)
+                if (ext in VIDEO_EXTENSIONS && sz > 15L * 1024 * 1024 &&
+                    !p.contains("sample", ignoreCase = true) && !p.contains("trailer", ignoreCase = true)
+                ) {
+                    rawCandidates.add(Triple(i, p, sz))
+                }
+            }
+
+            val chosenIdx = selectBestCandidateId(rawCandidates, targetSeason, targetEpisode)
+            if (chosenIdx == -2) {
+                onStatus(
+                    TorrentStreamStatus(
+                        stageText = "",
+                        error = "В выбранной раздаче только ${rawCandidates.size} сер. — серии $targetEpisode в ней нет. Откройте полную раздачу во вкладке «Торренты»."
+                    )
+                )
+                stopStream()
+                return null
+            }
             if (chosenIdx < 0) {
                 onStatus(TorrentStreamStatus(stageText = "", error = "В этой раздаче не найден видеофайл нужной серии."))
                 stopStream()
@@ -342,7 +375,6 @@ object LimioTorrentStreamer {
             }
             activeHandle = handle
 
-            val fs = ti.files()
             val fileName = fs.fileName(chosenIdx)
             val fileSize = fs.fileSize(chosenIdx)
 
@@ -352,17 +384,6 @@ object LimioTorrentStreamer {
             serverSocket = srv
             val localPort = srv.localPort
 
-            val rawCandidates = mutableListOf<Triple<Int, String, Long>>()
-            for (i in 0 until ti.numFiles()) {
-                val p = fs.filePath(i)
-                val ext = p.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                val sz = fs.fileSize(i)
-                if (ext in VIDEO_EXTENSIONS && sz > 15L * 1024 * 1024 &&
-                    !p.contains("sample", ignoreCase = true) && !p.contains("trailer", ignoreCase = true)
-                ) {
-                    rawCandidates.add(Triple(i, p, sz))
-                }
-            }
             val allVideoFiles = buildCleanVideoFileList(rawCandidates) { idx, p ->
                 val ext = p.substringAfterLast('.', "mkv").lowercase(Locale.ROOT)
                 "http://127.0.0.1:$localPort/file/$idx/stream.$ext"
@@ -643,40 +664,81 @@ object LimioTorrentStreamer {
         return selectBestCandidateId(candidates, targetSeason, targetEpisode)
     }
 
+    /**
+     * Selects the exact video file for (targetSeason, targetEpisode).
+     * Returns -2 when a multi-episode torrent pack genuinely does NOT contain [targetEpisode]
+     * (e.g. partial pack with 8 files when user requested Episode 10) — NEVER silently replays Episode 1 or 8!
+     */
     internal fun selectBestCandidateId(
         candidates: List<Triple<Int, String, Long>>,
         targetSeason: Int,
         targetEpisode: Int
     ): Int {
         if (candidates.isEmpty()) return -1
-        if (candidates.size == 1 || targetEpisode <= 0) {
+        if (targetEpisode <= 0) {
             return candidates.maxByOrNull { it.third }?.first ?: candidates.first().first
         }
+        if (candidates.size == 1) {
+            return if (targetEpisode == 1) candidates.first().first else {
+                // Single-file torrent: allow if filename explicitly matches targetEpisode, else reject if episode > 1 on series
+                val onlyPath = candidates.first().second
+                val epExplicit = Regex("""(?:s0?\d+[._\s-]*e0?${targetEpisode}\b|\b0?\d+x0?${targetEpisode}\b|(?:ep?|серия|выпуск)[._\s-]*0?${targetEpisode}\b)""", RegexOption.IGNORE_CASE)
+                if (targetSeason <= 0 || epExplicit.containsMatchIn(onlyPath)) candidates.first().first else -2
+            }
+        }
 
-        val sPad = String.format(Locale.US, "%02d", targetSeason.coerceAtLeast(1))
+        val sNum = targetSeason.coerceAtLeast(1)
         val ePad = String.format(Locale.US, "%02d", targetEpisode)
-        val exactPatterns = listOf(
-            Regex("""s0?${targetSeason}[._\s-]*e0?${targetEpisode}\b""", RegexOption.IGNORE_CASE),
-            Regex("""\b0?${targetSeason}x0?${targetEpisode}\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:ep?|серия|выпуск)[._\s-]*0?${targetEpisode}\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[/\\._\s-])${ePad}(?:[._\s-]|$)""")
+
+        // Match both Western ("Season 2", "S02", "02x") and Russian ("2 сезон", "02 сезон", "2-й сезон", "Сезон 2") folders/names!
+        val seasonFolderRegex = Regex(
+            """(?:\bs0?${sNum}(?:[._\s/\-\]]|e\d)|\[s0?${sNum}\]|\b0?${sNum}x\d|\bseason[._\s-]*0?${sNum}\b|\bсезон[._\s-]*0?${sNum}\b|\b0?${sNum}(?:-?й)?[._\s-]*сезон\b)""",
+            RegexOption.IGNORE_CASE
         )
+        val matchedSeasonPool = if (targetSeason > 0) {
+            candidates.filter { (_, path, _) -> seasonFolderRegex.containsMatchIn(path) }
+        } else emptyList()
 
-        val seasonFiltered = candidates.filter { (_, path, _) ->
-            val l = path.lowercase(Locale.ROOT)
-            l.contains("s$sPad") || l.contains("season $targetSeason") || l.contains("сезон $targetSeason")
-        }.ifEmpty { candidates }
+        val seasonFiltered = matchedSeasonPool.ifEmpty { candidates }
 
-        for (pat in exactPatterns) {
+        // 1. High-confidence season+episode patterns first (e.g. S02E09, s02.E09, 02x09)
+        val strictSeasonEpPatterns = listOf(
+            Regex("""s0?${sNum}[._\s-]*e0?${targetEpisode}\b""", RegexOption.IGNORE_CASE),
+            Regex("""\b0?${sNum}x0?${targetEpisode}\b""", RegexOption.IGNORE_CASE)
+        )
+        for (pat in strictSeasonEpPatterns) {
             val hit = seasonFiltered.firstOrNull { pat.containsMatchIn(it.second) }
             if (hit != null) return hit.first
         }
 
-        val sorted = seasonFiltered.sortedBy { it.second.lowercase(Locale.ROOT) }
+        // 2. Episode-number patterns inside the isolated season folder (avoiding false matches against S01 when S02 wasn't isolated!)
+        val otherSeasonRegex = if (targetSeason > 0) {
+            Regex("""(?:\bs0?(?!${sNum}\b)\d+(?:[._\s/\-\]]|e\d)|\b0?(?!${sNum}\b)\d+x\d|\bсезон[._\s-]*0?(?!${sNum}\b)\d+\b|\b0?(?!${sNum}\b)\d+(?:-?й)?[._\s-]*сезон\b)""", RegexOption.IGNORE_CASE)
+        } else null
+
+        val safeEpisodePool = if (otherSeasonRegex != null && matchedSeasonPool.isEmpty()) {
+            seasonFiltered.filterNot { otherSeasonRegex.containsMatchIn(it.second) }
+        } else {
+            seasonFiltered
+        }
+
+        val episodeOnlyPatterns = listOf(
+            Regex("""(?:ep?|серия|эпизод|выпуск)[._\s-]*0?${targetEpisode}\b""", RegexOption.IGNORE_CASE),
+            Regex("""(?:^|[/\\._\s\-\[])${ePad}(?:[._\s\-\]]|$)""")
+        )
+        for (pat in episodeOnlyPatterns) {
+            val hit = safeEpisodePool.firstOrNull { pat.containsMatchIn(it.second.substringAfterLast('/')) }
+                ?: safeEpisodePool.firstOrNull { pat.containsMatchIn(it.second) }
+            if (hit != null) return hit.first
+        }
+
+        // 3. Ordered positional match within isolated season folder (handles TNT through-numbered files like 21..36 inside Season 2!)
+        val sorted = safeEpisodePool.sortedBy { it.second.lowercase(Locale.ROOT) }
         return if (targetEpisode - 1 in sorted.indices) {
             sorted[targetEpisode - 1].first
         } else {
-            sorted.maxByOrNull { it.third }?.first ?: sorted.first().first
+            // Requested episode exceeds the files present in this torrent pack — NEVER replay an old episode!
+            -2
         }
     }
 

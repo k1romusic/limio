@@ -584,8 +584,15 @@ fun DetailsScreen(vm: LimioViewModel) {
                 onSelectOnline = { opt ->
                     vm.playOnlineStream(det, opt, targetS, targetE, resumeMs)
                 },
-                onSelectTorrent = { tor ->
-                    vm.playTorrentRelease(det, tor, targetS, targetE, resumeMs)
+                onSelectTorrent = { tor, chosenEp ->
+                    val epResume = if (savedEntry != null &&
+                        savedEntry.seasonNumber == targetS &&
+                        savedEntry.episodeNumber == chosenEp
+                    ) savedEntry.positionMs else 0L
+                    if (det.isSeries && chosenEp > 0 && chosenEp != targetE) {
+                        vm.updateSourcePickerEpisode(chosenEp)
+                    }
+                    vm.playTorrentRelease(det, tor, targetS, chosenEp, epResume)
                 },
                 onSelectTrailer = { tr ->
                     vm.playSpecificTrailer(det, tr)
@@ -723,12 +730,14 @@ private fun SourceAndVoicePickerOverlay(
     isLoadingOnline: Boolean = false,
     isLoadingTrailers: Boolean = false,
     onSelectOnline: (OnlineStreamOption) -> Unit,
-    onSelectTorrent: (TorrentReleaseOption) -> Unit,
+    onSelectTorrent: (TorrentReleaseOption, Int) -> Unit,
     onSelectTrailer: (TrailerItem) -> Unit,
     onClose: () -> Unit
 ) {
     val palette = LocalGlassPalette.current
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab) } // 1 = Торренты, 0 = Онлайн, 2 = Трейлеры
+    var pendingSeriesTorrent by remember { mutableStateOf<TorrentReleaseOption?>(null) }
+    var hadOpenedEpisodePicker by remember { mutableStateOf(false) }
     var selectedStudioFilter by remember { mutableStateOf("Все озвучки") }
     // Always show ALL available qualities by default on every TV (4K, Full HD, HD, budget TVs & boxes),
     // and use smart sorting below so 1080p/720p SDR sits at the top on Full HD TVs while 4K sits at the top on 4K TVs!
@@ -819,31 +828,59 @@ private fun SourceAndVoicePickerOverlay(
             base
         }
 
-        // On Full HD / HD / SDR TVs (when user hasn't forced 4K filter), prioritize crisp 1080p/720p SDR releases at the top
-        // while still keeping 4K & HDR releases freely accessible right below!
+        // On Full HD / HD / SDR TVs (when user hasn't forced 4K filter), prioritize complete, well-seeded
+        // 1080p/720p SDR releases at the top so 1-seed partial "[+9 серия]" uploads never bury full 200-seed packs!
+        val totalReleasedCount = episodes.size
         if (!tvCaps.is4kDisplay && qualityCapFilter == 0) {
             candidatePool.sortedWith(
                 compareBy<TorrentReleaseOption> { if (it.hasAdsWarning) 1 else 0 }
+                    .thenBy { item ->
+                        val cap = extractPartialTorrentMaxEpisode(item.title, totalReleasedCount)
+                        if (details.isSeries && cap != null && cap < totalReleasedCount) 1 else 0
+                    }
                     .thenByDescending { item ->
                         preferredStudio.isNotBlank() && item.studios.any { VoiceNormalizer.studioMatchesPreference(it, preferredStudio) }
                     }
+                    .thenByDescending { if (it.seeds >= 5) 1 else 0 }
                     .thenBy { item ->
                         if (!tvCaps.anyHdrSupported && item.videoType != "sdr") 1 else 0
                     }
                     .thenBy { item ->
                         when {
                             item.qualityInt in 1000..1999 -> 0 // 1080p first on Full HD TV!
-                            item.qualityInt in 600..999 -> 1   // 720p / BDRip / HDRip second
+                            item.qualityInt in 600..999 -> 1   // 720p / BDRip / HDRip / WEB-DL second
                             item.qualityInt < 600 -> 2         // SD / DVDRip third
                             else -> 3                          // Heavy 4K still available right below
                         }
                     }
+                    .thenByDescending { it.seeds }
+            )
+        } else if (details.isSeries && totalReleasedCount > 1) {
+            candidatePool.sortedWith(
+                compareBy<TorrentReleaseOption> { if (it.hasAdsWarning) 1 else 0 }
+                    .thenBy { item ->
+                        val cap = extractPartialTorrentMaxEpisode(item.title, totalReleasedCount)
+                        if (cap != null && cap < totalReleasedCount) 1 else 0
+                    }
                     .thenByDescending { if (it.seeds >= 5) 1 else 0 }
+                    .thenByDescending { it.qualityInt }
                     .thenByDescending { it.seeds }
             )
         } else {
             candidatePool
         }
+    }
+
+    LaunchedEffect(pendingSeriesTorrent) {
+        if (pendingSeriesTorrent == null && hadOpenedEpisodePicker) {
+            hadOpenedEpisodePicker = false
+            withFrameNanos { }
+            runCatching { firstRowFocus.requestFocus() }
+        }
+    }
+
+    BackHandler(enabled = pendingSeriesTorrent != null) {
+        pendingSeriesTorrent = null
     }
 
     Box(
@@ -863,7 +900,11 @@ private fun SourceAndVoicePickerOverlay(
                 .border(1.dp, palette.accentSky.copy(alpha = 0.45f), modalShape)
                 .pointerInput(Unit) { detectTapGestures { } }
         ) {
-            Column(modifier = Modifier.padding(horizontal = 26.dp, vertical = 20.dp)) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 26.dp, vertical = 20.dp)
+                    .focusProperties { canFocus = pendingSeriesTorrent == null }
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1128,11 +1169,26 @@ private fun SourceAndVoicePickerOverlay(
                                 }
                             } else {
                                 itemsIndexed(filteredTorrents, key = { _, it -> it.id }) { index, tor ->
+                                    val partialCap = if (details.isSeries && episodes.size > 1) {
+                                        extractPartialTorrentMaxEpisode(tor.title, episodes.size)
+                                    } else null
+                                    val displayTor = if (partialCap != null && partialCap < episodes.size && tor.warningLabel.isBlank()) {
+                                        tor.copy(warningLabel = "Только 1–$partialCap сер.")
+                                    } else {
+                                        tor
+                                    }
                                     TorrentRowItem(
-                                        torrent = tor,
+                                        torrent = displayTor,
                                         isPreferred = tor.studios.any { VoiceNormalizer.studioMatchesPreference(it, preferredStudio) },
                                         modifier = if (index == 0) Modifier.focusRequester(firstRowFocus) else Modifier,
-                                        onClick = { onSelectTorrent(tor) }
+                                        onClick = {
+                                            if (details.isSeries && episodes.size > 1) {
+                                                hadOpenedEpisodePicker = true
+                                                pendingSeriesTorrent = tor
+                                            } else {
+                                                onSelectTorrent(tor, episodeNumber)
+                                            }
+                                        }
                                     )
                                 }
                             }
@@ -1158,6 +1214,7 @@ private fun SourceAndVoicePickerOverlay(
                                             streamUrl = ""
                                         ),
                                         isPreferred = index == 0,
+                                        leadingPrefix = "🎬 ",
                                         modifier = if (index == 0) Modifier.focusRequester(firstRowFocus) else Modifier,
                                         onClick = { onSelectTrailer(tr) }
                                     )
@@ -1168,13 +1225,161 @@ private fun SourceAndVoicePickerOverlay(
                 }
             }
         }
+
+        // IMMEDIATE EPISODE SELECTOR STEP WHEN LAUNCHING A SERIES TORRENT PACK!
+        if (pendingSeriesTorrent != null) {
+            val chosenTor = pendingSeriesTorrent!!
+            val partialCap = remember(chosenTor.title, episodes.size) {
+                extractPartialTorrentMaxEpisode(chosenTor.title, episodes.size)
+            }
+            val targetEpFocus = remember { FocusRequester() }
+            val epListState = rememberLazyListState()
+            val selEpIndex = remember(episodes, episodeNumber) {
+                episodes.indexOfFirst { it.episodeNumber == episodeNumber }.coerceAtLeast(0)
+            }
+
+            LaunchedEffect(chosenTor.id) {
+                if (selEpIndex > 2) {
+                    runCatching { epListState.scrollToItem((selEpIndex - 1).coerceAtLeast(0)) }
+                }
+                withFrameNanos { }
+                runCatching { targetEpFocus.requestFocus() }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xD9050811))
+                    .pointerInput(Unit) { detectTapGestures { pendingSeriesTorrent = null } },
+                contentAlignment = Alignment.Center
+            ) {
+                val epModalShape = RoundedCornerShape(24.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth(0.76f)
+                        .fillMaxHeight(0.82f)
+                        .clip(epModalShape)
+                        .background(palette.glassModalFill, epModalShape)
+                        .border(1.dp, palette.accentSky.copy(alpha = 0.5f), epModalShape)
+                        .pointerInput(Unit) { detectTapGestures { } }
+                        .padding(horizontal = 26.dp, vertical = 20.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Выберите серию для запуска · Сезон $seasonNumber",
+                                color = palette.textPrimary,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${chosenTor.videoBadge}  ·  ${chosenTor.sizeLabel}  ·  ▲ ${chosenTor.seeds} сидов  ·  ${chosenTor.title}",
+                                color = palette.accentSky,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        LimioActionButton(
+                            text = "← Назад к раздачам",
+                            onClick = { pendingSeriesTorrent = null }
+                        )
+                    }
+
+                    if (partialCap != null && partialCap < episodes.size) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "⚠ В этой раздаче залиты только серии 1–$partialCap из ${episodes.size}. Для более поздних серий выберите полную раздачу.",
+                            color = Color(0xFFFBBF24),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    LazyColumn(
+                        state = epListState,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) {
+                        itemsIndexed(episodes, key = { _, ep -> "tor_ep_${ep.seasonNumber}_${ep.episodeNumber}" }) { idx, ep ->
+                            val outOfPack = partialCap != null && ep.episodeNumber > partialCap
+                            val epTitleText = buildString {
+                                append("${ep.episodeNumber} серия")
+                                val cleanName = ep.name.trim()
+                                if (cleanName.isNotBlank() &&
+                                    !cleanName.equals("Эпизод ${ep.episodeNumber}", ignoreCase = true) &&
+                                    !cleanName.equals("Серия ${ep.episodeNumber}", ignoreCase = true)
+                                ) {
+                                    append(" — $cleanName")
+                                }
+                            }
+                            val subMeta = buildList {
+                                if (ep.airDate.isNotBlank()) add(ep.airDate)
+                                if (ep.runtimeMinutes > 0) add("${ep.runtimeMinutes} мин")
+                                if (outOfPack) add("⚠ нет в этой раздаче (только 1–$partialCap)")
+                            }.joinToString("  ·  ")
+
+                            OnlineStreamRowItem(
+                                option = OnlineStreamOption(
+                                    id = "pick_ep_${ep.episodeNumber}",
+                                    providerName = subMeta.ifBlank { "Сезон $seasonNumber" },
+                                    studioName = epTitleText,
+                                    qualityLabel = if (outOfPack) "Нет в паке" else "▶ Запустить",
+                                    audioFormatLabel = if (ep.episodeNumber == episodeNumber) "Выбранная серия" else "Сезон $seasonNumber",
+                                    streamUrl = "",
+                                    warningLabel = if (outOfPack) "1–$partialCap сер." else ""
+                                ),
+                                isPreferred = ep.episodeNumber == episodeNumber,
+                                leadingPrefix = "",
+                                modifier = if (idx == selEpIndex) Modifier.focusRequester(targetEpFocus) else Modifier,
+                                onClick = {
+                                    pendingSeriesTorrent = null
+                                    onSelectTorrent(chosenTor, ep.episodeNumber)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+internal fun extractPartialTorrentMaxEpisode(rawTitle: String, totalReleasedInSeason: Int): Int? {
+    if (rawTitle.isBlank()) return null
+    val plusMatch = Regex("""\[\+\s*(\d{1,3})\s*сер""", RegexOption.IGNORE_CASE).find(rawTitle)
+    if (plusMatch != null) {
+        val cap = plusMatch.groupValues[1].toIntOrNull()
+        if (cap != null && cap > 0 && (totalReleasedInSeason <= 0 || cap < totalReleasedInSeason)) {
+            return cap
+        }
+    }
+    val rangeOfTotal = Regex("""(?:0?\d+x|\b)0?1\s*[-–—]\s*0?(\d{1,3})\s*(?:сер[а-я.]*\s*)?из\s*(\d{1,3})\b""", RegexOption.IGNORE_CASE)
+        .find(rawTitle)
+    if (rangeOfTotal != null) {
+        val endEp = rangeOfTotal.groupValues[1].toIntOrNull()
+        val totalEp = rangeOfTotal.groupValues[2].toIntOrNull()
+        if (endEp != null && totalEp != null && endEp in 1 until totalEp) {
+            return endEp
+        }
+    }
+    return null
 }
 
 @Composable
 private fun OnlineStreamRowItem(
     option: OnlineStreamOption,
     isPreferred: Boolean,
+    leadingPrefix: String = "🎙 ",
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -1197,9 +1402,9 @@ private fun OnlineStreamRowItem(
         ),
         modifier = modifier
             .fillMaxWidth()
-            .then(if (!focused && !isPreferred) Modifier.liquidGlassPanel(shape, palette) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
+            .then(if (!focused && !isPreferred) Modifier.liquidGlassPanel(shape, palette) else Modifier)
     ) {
         Row(
             modifier = Modifier
@@ -1214,7 +1419,7 @@ private fun OnlineStreamRowItem(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "🎙 ${option.studioName}",
+                        text = "$leadingPrefix${option.studioName}",
                         color = if (focused) palette.focusText else palette.textPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
@@ -1271,9 +1476,9 @@ private fun TorrentRowItem(
         ),
         modifier = modifier
             .fillMaxWidth()
-            .then(if (!focused && !isPreferred) Modifier.liquidGlassPanel(shape, palette) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
+            .then(if (!focused && !isPreferred) Modifier.liquidGlassPanel(shape, palette) else Modifier)
     ) {
         Row(
             modifier = Modifier
