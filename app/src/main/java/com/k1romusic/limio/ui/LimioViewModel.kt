@@ -928,7 +928,11 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 LimioLogger.warn("QUICK_PLAY", "No online streams yet for ${resolvedDetails.mediaKey} S${seasonNumber}E${episodeNumber}")
-                _quickStartNotice.value = "Онлайн-озвучка для этого релиза ещё не вышла."
+                _quickStartNotice.value = if (resolvedDetails.isSeries && episodeNumber > 0) {
+                    "Серия $episodeNumber ещё не загружена в онлайн-озвучках — проверьте полные раздачи во вкладке «⚡ Торренты»."
+                } else {
+                    "Онлайн-озвучка для этого релиза ещё не вышла."
+                }
             } finally {
                 _isQuickStarting.value = false
             }
@@ -1182,10 +1186,14 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         // Fast path: if the next episode stream was already pre-fetched into memory cache, switch in 0 ms!
+        val prevStreamKey = if (nextEpisode.episodeNumber != currentReq.episodeNumber || nextEpisode.seasonNumber != currentReq.seasonNumber) {
+            SourceAggregator.streamIdentityKey(currentReq.streamUrl)
+        } else ""
         val cachedDet = det?.takeIf { it.id == currentReq.mediaId && it.mediaType == currentReq.mediaType && it.imdbId.isNotBlank() }
             ?: catalogRepo.getCachedDetails(currentReq.mediaType, currentReq.mediaId)
         val prewarmedStreams = if (cachedDet != null) {
             sourceAggregator.getCachedOnlineStreams(cachedDet, nextEpisode.seasonNumber, nextEpisode.episodeNumber, studioPref)
+                ?.filterNot { prevStreamKey.isNotBlank() && SourceAggregator.streamIdentityKey(it.streamUrl) == prevStreamKey }
         } else null
         val prewarmedBest = prewarmedStreams?.firstOrNull()
         if (cachedDet != null && prewarmedBest != null) {
@@ -1233,20 +1241,23 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
             val detResolved = cachedDet
                 ?: if (currentReq.mediaId > 0) catalogRepo.getMediaDetails(currentReq.mediaType, currentReq.mediaId) else null
             if (detResolved != null) {
-                val streams = sourceAggregator.loadOnlineOnly(
+                val rawStreams = sourceAggregator.loadOnlineOnly(
                     details = detResolved,
                     seasonNumber = nextEpisode.seasonNumber,
                     episodeNumber = nextEpisode.episodeNumber,
                     preferredStudio = studioPref
                 )
+                val streams = if (prevStreamKey.isNotBlank()) {
+                    rawStreams.filterNot { SourceAggregator.streamIdentityKey(it.streamUrl) == prevStreamKey }
+                } else rawStreams
                 val best = streams.firstOrNull()
+                val activePlayerReq = (_currentRoute.value as? ScreenRoute.Player)?.request
+                val stillWaitingForThisEpisode = activePlayerReq != null &&
+                    activePlayerReq.mediaKey == currentReq.mediaKey &&
+                    activePlayerReq.seasonNumber == nextEpisode.seasonNumber &&
+                    activePlayerReq.episodeNumber == nextEpisode.episodeNumber
                 if (best != null) {
-                    val activePlayerReq = (_currentRoute.value as? ScreenRoute.Player)?.request
-                    if (activePlayerReq != null &&
-                        activePlayerReq.mediaKey == currentReq.mediaKey &&
-                        activePlayerReq.seasonNumber == nextEpisode.seasonNumber &&
-                        activePlayerReq.episodeNumber == nextEpisode.episodeNumber
-                    ) {
+                    if (stillWaitingForThisEpisode && activePlayerReq != null) {
                         val resolvedReq = activePlayerReq.copy(
                             streamUrl = best.streamUrl,
                             dashUrl = best.dashUrl,
@@ -1259,13 +1270,21 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
                             externalSubtitles = best.subtitles,
                             embeddedSkips = best.embeddedSkips,
                             alternativeStreams = streams,
-                            headers = best.headers
+                            headers = best.headers,
+                            initialError = ""
                         )
                         _currentRoute.value = ScreenRoute.Player(resolvedReq)
                         ensurePlayerEpisodesAndPrefetchNext(detResolved, nextEpisode.seasonNumber, nextEpisode.episodeNumber, best.studioName, isOnline = true)
                     }
                 } else {
-                    LimioLogger.warn("NEXT_EP", "No online streams returned for ${detResolved.mediaKey} S${nextEpisode.seasonNumber}E${nextEpisode.episodeNumber}")
+                    LimioLogger.warn("NEXT_EP", "No unique online streams returned for ${detResolved.mediaKey} S${nextEpisode.seasonNumber}E${nextEpisode.episodeNumber}")
+                    if (stillWaitingForThisEpisode && activePlayerReq != null) {
+                        _currentRoute.value = ScreenRoute.Player(
+                            activePlayerReq.copy(
+                                initialError = "Серия ${nextEpisode.episodeNumber} ещё не загружена в онлайн-озвучках. Проверьте полные раздачи во вкладке «⚡ Торренты»."
+                            )
+                        )
+                    }
                 }
             }
         }

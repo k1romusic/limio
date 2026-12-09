@@ -43,6 +43,53 @@ class SourceAggregator {
         private val EXCLUDED_UKR_TRACKERS = setOf("mazepa", "toloka", "hurtom")
         private const val ONLINE_CACHE_TTL_MS = 5 * 60 * 1000L
         private const val TORRENT_CACHE_TTL_MS = 5 * 60 * 1000L
+
+        private val EPHEMERAL_QUERY_KEYS = setOf(
+            "token", "sig", "signature", "hash", "md5", "expires", "exp",
+            "ts", "t", "key", "secret", "ip", "uid", " rnd", "_"
+        )
+        private val SESSION_TOKEN_SEGMENT_REGEX = Regex("""/(s|sec|dl)/[A-Za-z0-9._-]{18,}/""")
+        private val EXPLICIT_URL_EPISODE_REGEX = Regex(
+            """(?:^|[/._-])s0?\d{1,2}[._-]*e0*(\d{1,3})(?=[/._-]|$)|(?:^|[/._-])\d{1,2}x0*(\d{1,3})(?=[/._-]|$)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Produces a canonical media-file identity key that strips ephemeral CDN signatures and per-request
+         * `/s/<session_token>/` segments while preserving semantic episode parameters (`episode=`, `id=`, `file=`).
+         * Used to detect pirate balancer placeholder clones where Episode 9 points to Episode 1 or 8's exact video file!
+         */
+        internal fun streamIdentityKey(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isBlank()) return ""
+            val withoutFrag = trimmed.substringBefore('#')
+            val basePart = withoutFrag.substringBefore('?')
+                .replace(SESSION_TOKEN_SEGMENT_REGEX, "/$1/_/")
+                .trimEnd('/')
+                .lowercase(Locale.ROOT)
+            val queryPart = withoutFrag.substringAfter('?', "")
+            if (queryPart.isBlank()) return basePart
+            val keptParams = queryPart.split('&')
+                .mapNotNull { kv ->
+                    if (kv.isBlank()) return@mapNotNull null
+                    val k = kv.substringBefore('=').trim().lowercase(Locale.ROOT)
+                    if (k.isBlank() || k in EPHEMERAL_QUERY_KEYS) null else kv.lowercase(Locale.ROOT)
+                }
+                .sorted()
+            return if (keptParams.isEmpty()) basePart else "$basePart?${keptParams.joinToString("&")}"
+        }
+
+        /**
+         * Returns true if the stream URL path explicitly encodes a different episode number (e.g. `s02e01.mp4`)
+         * than [targetEpisode] (e.g. `9`), catching sub-balancers that ignore `&episode=9` and return Episode 1!
+         */
+        internal fun urlContradictsTargetEpisode(rawUrl: String, targetEpisode: Int): Boolean {
+            if (targetEpisode <= 0 || rawUrl.isBlank()) return false
+            val cleanPath = rawUrl.substringBefore('?').substringBefore('#')
+            val match = EXPLICIT_URL_EPISODE_REGEX.find(cleanPath) ?: return false
+            val urlEp = match.groupValues[1].toIntOrNull() ?: match.groupValues[2].toIntOrNull() ?: return false
+            return urlEp > 0 && urlEp != targetEpisode
+        }
     }
 
     private val onlineEpisodeCache = LinkedHashMap<String, Pair<Long, List<OnlineStreamOption>>>(24, 0.75f, true)
@@ -270,20 +317,33 @@ class SourceAggregator {
                     val seasonsArr = runCatching { JSONArray(seasonsJsonStr) }.getOrNull()
                     if (seasonsArr != null) {
                         var chosenEpObj: JSONObject? = null
+                        val earlierEpisodeKeys = HashSet<String>()
                         for (i in 0 until seasonsArr.length()) {
                             val sObj = seasonsArr.optJSONObject(i) ?: continue
                             if (sObj.optInt("season", -1) == targetSeason) {
                                 val eps = sObj.optJSONArray("episodes") ?: continue
                                 for (j in 0 until eps.length()) {
                                     val ep = eps.optJSONObject(j) ?: continue
-                                    if (ep.optString("episode").toIntOrNull() == targetEpisode) {
+                                    val epNum = ep.optString("episode").toIntOrNull() ?: ep.optInt("episode", -1)
+                                    if (epNum == targetEpisode) {
                                         chosenEpObj = ep
-                                        break
+                                    } else if (epNum in 1 until targetEpisode) {
+                                        streamIdentityKey(ep.optString("hls")).takeIf { it.isNotBlank() }?.let(earlierEpisodeKeys::add)
+                                        streamIdentityKey(ep.optString("dash")).takeIf { it.isNotBlank() }?.let(earlierEpisodeKeys::add)
                                     }
                                 }
                             }
                         }
                         if (chosenEpObj != null) {
+                            val candHlsKey = streamIdentityKey(chosenEpObj.optString("hls"))
+                            val candDashKey = streamIdentityKey(chosenEpObj.optString("dash"))
+                            val isClonedPlaceholder =
+                                (candHlsKey.isNotBlank() && candHlsKey in earlierEpisodeKeys) ||
+                                (candDashKey.isNotBlank() && candDashKey in earlierEpisodeKeys)
+                            if (isClonedPlaceholder) {
+                                LimioLogger.warn("AGGREGATOR", "Rejected cloned placeholder stream for S${targetSeason}E${targetEpisode}")
+                                return emptyList()
+                            }
                             return buildStreamsFromVideoNode(chosenEpObj, headers, sigToken, "S${targetSeason}E${targetEpisode}")
                         }
                     }
@@ -577,6 +637,7 @@ class SourceAggregator {
                         val st = streamsArr.optJSONObject(i) ?: continue
                         val streamUrl = st.optString("url").replace("\\/", "/").trim()
                         if (!streamUrl.startsWith("http")) continue
+                        if (isSeries && urlContradictsTargetEpisode(streamUrl, targetEpisode)) continue
                         val rawQuality = st.optString("quality", "")
                         val qNum = Regex("""(\d{3,4})""").find(rawQuality)?.groupValues?.get(1)?.toIntOrNull()
                             ?: when {

@@ -266,7 +266,7 @@ fun LimioPlayerScreen(
             } else null
         )
     }
-    var playerError by remember(episodeSessionKey) { mutableStateOf("") }
+    var playerError by remember(episodeSessionKey) { mutableStateOf(request.initialError) }
     var sendingPlayerLog by remember(episodeSessionKey) { mutableStateOf(false) }
     var sentPlayerTicket by remember(episodeSessionKey) { mutableStateOf("") }
 
@@ -327,8 +327,8 @@ fun LimioPlayerScreen(
     }
     var lastAutoSkippedAdStart by remember(episodeSessionKey) { mutableLongStateOf(-1L) }
 
-    // When ViewModel finishes resolving an async next-episode stream within the same episodeSessionKey, adopt it cleanly!
-    LaunchedEffect(episodeSessionKey, request.streamUrl) {
+    // When ViewModel finishes resolving an async next-episode stream (or missing-episode error) within the same episodeSessionKey, adopt it cleanly!
+    LaunchedEffect(episodeSessionKey, request.streamUrl, request.initialError) {
         if (request.streamUrl.isNotBlank() && activeStreamUrl.isBlank()) {
             activeHeaders = request.headers
             activeFallbackUrl = request.fallbackUrl
@@ -338,7 +338,10 @@ fun LimioPlayerScreen(
             preferredAudioIdx = request.preferredAudioTrackIndex
             if (request.selectedStudio.isNotBlank()) chosenStudio = request.selectedStudio
             if (request.selectedAudioFormat.isNotBlank()) chosenAudioFormat = request.selectedAudioFormat
+            playerError = ""
             activeStreamUrl = request.streamUrl
+        } else if (request.initialError.isNotBlank() && activeStreamUrl.isBlank()) {
+            playerError = request.initialError
         }
     }
 
@@ -1476,6 +1479,11 @@ fun LimioPlayerScreen(
         }
 
         if (playerError.isNotBlank()) {
+            val errorBackBtnFocus = remember { FocusRequester() }
+            LaunchedEffect(playerError) {
+                withFrameNanos { }
+                runCatching { errorBackBtnFocus.requestFocus() }
+            }
             Surface(
                 color = Color(0xEE101726),
                 shape = RoundedCornerShape(18.dp),
@@ -1493,7 +1501,15 @@ fun LimioPlayerScreen(
                         color = Color.White,
                         fontSize = 15.sp
                     )
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(14.dp))
+                    SheetOptionRow(
+                        primary = "← Вернуться к карточке и раздачам",
+                        secondary = "Выбрать другую озвучку или полную торрент-раздачу",
+                        selected = true,
+                        modifier = Modifier.focusRequester(errorBackBtnFocus),
+                        onClick = onClose
+                    )
+                    Spacer(Modifier.height(8.dp))
                     SheetOptionRow(
                         primary = when {
                             sentPlayerTicket.isNotBlank() -> "✓ Лог #$sentPlayerTicket отправлен!"

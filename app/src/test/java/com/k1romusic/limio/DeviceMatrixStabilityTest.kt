@@ -256,6 +256,44 @@ class DeviceMatrixStabilityTest {
         assertEquals(9, com.k1romusic.limio.ui.extractPartialTorrentMaxEpisode("Нейровася (2 сезон) [+9 серия] [Оригинал] [1080p]", 16))
         assertEquals(6, com.k1romusic.limio.ui.extractPartialTorrentMaxEpisode("Нейровася (2 сезон: 1-6 серии из 16) / 2026 / HDTV", 16))
         assertEquals(null, com.k1romusic.limio.ui.extractPartialTorrentMaxEpisode("Нейровася 2 сезон (1-16 из 16) (2026) WEB-DL", 16))
+
+        // Cloned placeholder URLs inside online balancer JSON (where Episode 9 copies Episode 8's file with a fresh token) MUST be rejected!
+        val clonedPlaceholderHtml = """
+            <script>
+            makePlayer({
+                seasons: [
+                    {
+                        season: 2,
+                        episodes: [
+                            { episode: "1", hls: "https://cdn.example/vod/s02e01/master.m3u8?sig=aaa", audio: { names: ["Дубляж"] } },
+                            { episode: "8", hls: "https://cdn.example/vod/s02e08/master.m3u8?sig=bbb", audio: { names: ["Дубляж"] } },
+                            { episode: "9", hls: "https://cdn.example/vod/s02e08/master.m3u8?sig=ccc", audio: { names: ["Дубляж"] } }
+                        ]
+                    }
+                ]
+            });
+            </script>
+        """.trimIndent()
+        val clonedEp9 = agg.parseMakePlayerHtml(clonedPlaceholderHtml, "https://api.kinogram.best", isSeries = true, targetSeason = 2, targetEpisode = 9)
+        assertTrue("Cloned placeholder URL duplicating Episode 8 must be rejected!", clonedEp9.isEmpty())
+
+        // Filmix-style dynamic per-request /s/<session_token>/ URLs pointing to the same underlying MP4 share the exact same streamIdentityKey
+        val filmixEp8Key = SourceAggregator.streamIdentityKey("https://nl101.cdnsqu.com/s/FHf829aBcDeFgHiJkLmNoPqR12345/uploads/2026/neiro_hash_480.mp4")
+        val filmixEp9CloneKey = SourceAggregator.streamIdentityKey("https://nl101.cdnsqu.com/s/Zz9981xYzAbCdEfGhIjKlMnOp67890/uploads/2026/neiro_hash_480.mp4")
+        val filmixRealEp9Key = SourceAggregator.streamIdentityKey("https://nl101.cdnsqu.com/s/Zz9981xYzAbCdEfGhIjKlMnOp67890/uploads/2026/neiro_ep9_480.mp4")
+        assertEquals(filmixEp8Key, filmixEp9CloneKey)
+        assertTrue(filmixEp8Key != filmixRealEp9Key)
+
+        // BWA sub-balancer returning explicit s02e01 filename when targetEpisode=9 MUST be filtered out
+        val bwaWrongFileJson = """
+            {"streams":[
+              {"kind":"mp4","quality":"1080p","url":"https://bwa.example/neirovasya_s02e01_1080.mp4","voice":"Дубляж"},
+              {"kind":"mp4","quality":"1080p","url":"https://bwa.example/neirovasya_s02e09_1080.mp4","voice":"VeoVeo"}
+            ]}
+        """.trimIndent()
+        val bwaFiltered = agg.parseBwaBalancerResponse(bwaWrongFileJson, "VeoVeo", isUhd = false, isSeries = true, targetEpisode = 9)
+        assertEquals(1, bwaFiltered.size)
+        assertTrue(bwaFiltered.first().streamUrl.contains("s02e09"))
     }
 }
 

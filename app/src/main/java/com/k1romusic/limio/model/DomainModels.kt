@@ -399,5 +399,6 @@ data class PlaybackRequest(
     val alternativeStreams: List<OnlineStreamOption> = emptyList(),
     val headers: Map<String, String> = emptyMap(),
     val lastKnownSeason: Int = 0,
-    val lastKnownEpisode: Int = 0
+    val lastKnownEpisode: Int = 0,
+    val initialError: String = ""
 )
