@@ -82,6 +82,9 @@ fun DetailsScreen(vm: LimioViewModel) {
     val sourceInitialTab by vm.sourcePickerInitialTab.collectAsState()
     val sources by vm.sources.collectAsState()
     val isLoadingSources by vm.isLoadingSources.collectAsState()
+    val isLoadingTorrents by vm.isLoadingTorrents.collectAsState()
+    val isLoadingOnlineSources by vm.isLoadingOnlineSources.collectAsState()
+    val isLoadingTrailers by vm.isLoadingTrailers.collectAsState()
     val isQuickStarting by vm.isQuickStarting.collectAsState()
     val quickStartNotice by vm.quickStartNotice.collectAsState()
     val trailers by vm.trailers.collectAsState()
@@ -565,6 +568,9 @@ fun DetailsScreen(vm: LimioViewModel) {
                 sources = sources,
                 trailers = trailers,
                 isLoading = isLoadingSources,
+                isLoadingTorrents = isLoadingTorrents,
+                isLoadingOnline = isLoadingOnlineSources,
+                isLoadingTrailers = isLoadingTrailers,
                 onSelectOnline = { opt ->
                     vm.playOnlineStream(det, opt, targetS, targetE, resumeMs)
                 },
@@ -703,6 +709,9 @@ private fun SourceAndVoicePickerOverlay(
     sources: AggregatedSources?,
     trailers: List<TrailerItem>,
     isLoading: Boolean,
+    isLoadingTorrents: Boolean = false,
+    isLoadingOnline: Boolean = false,
+    isLoadingTrailers: Boolean = false,
     onSelectOnline: (OnlineStreamOption) -> Unit,
     onSelectTorrent: (TorrentReleaseOption) -> Unit,
     onSelectTrailer: (TrailerItem) -> Unit,
@@ -724,6 +733,9 @@ private fun SourceAndVoicePickerOverlay(
 
     val onlineList = sources?.onlineStreams.orEmpty()
     val torrentList = sources?.torrents.orEmpty()
+    val waitingForTorrents = (isLoadingTorrents || (isLoading && onlineList.isEmpty())) && torrentList.isEmpty()
+    val waitingForOnline = (isLoadingOnline || (isLoading && torrentList.isEmpty())) && onlineList.isEmpty()
+    val waitingForTrailers = isLoadingTrailers && trailers.isEmpty()
 
     LaunchedEffect(Unit) {
         withFrameNanos { }
@@ -885,8 +897,9 @@ private fun SourceAndVoicePickerOverlay(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     item {
+                        val torrentTabCount = if (waitingForTorrents) "…" else filteredTorrents.size.toString()
                         LimioActionButton(
-                            text = "⚡ Торренты (${filteredTorrents.size})",
+                            text = "⚡ Торренты ($torrentTabCount)",
                             primary = activeTab == 1,
                             selected = activeTab == 1,
                             modifier = Modifier.focusRequester(torrentTabFocus),
@@ -894,8 +907,9 @@ private fun SourceAndVoicePickerOverlay(
                         )
                     }
                     item {
+                        val onlineTabCount = if (waitingForOnline) "…" else filteredOnline.size.toString()
                         LimioActionButton(
-                            text = "☁ Онлайн (${filteredOnline.size})",
+                            text = "☁ Онлайн ($onlineTabCount)",
                             primary = activeTab == 0,
                             selected = activeTab == 0,
                             modifier = Modifier.focusRequester(onlineTabFocus),
@@ -1003,20 +1017,50 @@ private fun SourceAndVoicePickerOverlay(
 
                 Spacer(Modifier.height(12.dp))
 
-                if (isLoading && filteredOnline.isEmpty() && filteredTorrents.isEmpty()) {
+                val activeTabLoadingTitle = when {
+                    activeTab == 1 && waitingForTorrents -> "Загружаем торрент-раздачи…"
+                    activeTab == 0 && waitingForOnline -> "Подключаем онлайн-озвучки Full HD…"
+                    activeTab == 2 && waitingForTrailers -> "Загружаем русские трейлеры…"
+                    else -> ""
+                }
+                val activeTabLoadingSub = when (activeTab) {
+                    1 -> "Ищем релизы 4K HDR и Full HD 1080p со всеми русскими озвучками"
+                    0 -> "Подбираем чистые потоки без рекламы с лучшим звуком"
+                    else -> "Проверяем официальные трейлеры в высоком качестве"
+                }
+
+                if (activeTabLoadingTitle.isNotBlank()) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
                         contentAlignment = Alignment.Center
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator(color = palette.accentSky)
-                            Spacer(Modifier.height(12.dp))
+                        val loaderCardShape = RoundedCornerShape(22.dp)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .width(420.dp)
+                                .clip(loaderCardShape)
+                                .liquidGlassPanel(loaderCardShape, palette)
+                                .border(1.dp, palette.accentSky.copy(alpha = 0.35f), loaderCardShape)
+                                .padding(horizontal = 28.dp, vertical = 24.dp)
+                        ) {
+                            LimioBrandEmblem(size = 44.dp, withTitaniumTile = true)
+                            Spacer(Modifier.height(14.dp))
                             Text(
-                                text = "Ищем раздачи 4K / 1080p со всеми русскими озвучками...",
+                                text = activeTabLoadingTitle,
+                                color = palette.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            LimioAppleProgressPill(width = 168.dp)
+                            Spacer(Modifier.height(11.dp))
+                            Text(
+                                text = activeTabLoadingSub,
                                 color = palette.textSecondary,
-                                fontSize = 14.sp
+                                fontSize = 12.5.sp
                             )
                         }
                     }

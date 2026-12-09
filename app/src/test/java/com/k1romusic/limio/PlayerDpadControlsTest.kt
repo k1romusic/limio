@@ -1352,4 +1352,122 @@ class PlayerDpadControlsTest {
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 200L)
         composeRule.onNodeWithContentDescription("Пауза").assertIsDisplayed()
     }
+
+    @Test
+    fun torrentTabShowsDedicatedLoadingWindowUntilTorrentsArriveEvenAfterOnlineFinishes() {
+        composeRule.mainClock.autoAdvance = false
+
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = LimioViewModel(app)
+
+        fun setVmField(fieldName: String, value: Any?) {
+            val f = LimioViewModel::class.java.getDeclaredField(fieldName)
+            f.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val flow = f.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<Any?>
+            flow.value = value
+        }
+
+        val details = MediaDetails(
+            id = 78,
+            mediaType = "movie",
+            title = "Бегущий по лезвию",
+            originalTitle = "Blade Runner",
+            year = "1982",
+            releaseDate = "1982-06-25",
+            rating = 8.1,
+            runtimeText = "1 ч 57 мин",
+            countries = "США",
+            genres = listOf("Фантастика"),
+            tagline = "",
+            overview = "",
+            posterUrl = "",
+            backdropUrl = "",
+            imdbId = "tt0083658",
+            statusText = "Вышел",
+            seasons = emptyList(),
+            franchiseTitle = "",
+            franchiseParts = emptyList(),
+            cast = emptyList(),
+            similar = emptyList()
+        )
+
+        val readyOnline = listOf(
+            OnlineStreamOption(
+                id = "on_1",
+                providerName = "Основной кинозал",
+                studioName = "Дубляж",
+                qualityLabel = "Full HD 1080p",
+                audioFormatLabel = "5.1",
+                streamUrl = "https://127.0.0.1:65530/movie.m3u8"
+            )
+        )
+
+        val arrivedTorrents = listOf(
+            TorrentReleaseOption(
+                id = "aa11",
+                title = "Бегущий по лезвию / Blade Runner (1982) BDRip 1080p | Дубляж",
+                tracker = "RuTracker",
+                magnet = "magnet:?xt=urn:btih:aa11111111111111111111111111111111111111",
+                sizeLabel = "10.7 ГБ",
+                sizeBytes = 11_500_000_000L,
+                seeds = 84,
+                peers = 5,
+                qualityInt = 1080,
+                videoType = "sdr",
+                videoBadge = "Full HD 1080p",
+                audioFormatBadge = "Чистый звук 5.1",
+                studios = listOf("Дубляж"),
+                seasons = emptyList()
+            )
+        )
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalGlassPalette provides DarkLiquidGlass) {
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                    DetailsScreen(vm = vm)
+                }
+            }
+        }
+
+        // Simulate exact race: Online streams already arrived (isLoadingOnlineSources = false),
+        // while Torrents are STILL loading from RuTracker/Rutor/Kinozal (isLoadingTorrents = true)!
+        composeRule.runOnIdle {
+            setVmField("_activeDetails", details)
+            setVmField("_isLoadingDetails", false)
+            setVmField("_sourcePickerInitialTab", 1)
+            setVmField("_sourceSheetTarget", 0 to 0)
+            setVmField("_sources", AggregatedSources(onlineStreams = readyOnline, torrents = emptyList()))
+            setVmField("_isLoadingOnlineSources", false)
+            setVmField("_isLoadingTorrents", true)
+            setVmField("_isLoadingSources", true)
+        }
+        composeRule.mainClock.advanceTimeBy(250L)
+
+        // 1. Must display dedicated loading card & "⚡ Торренты (…)" — NEVER an empty screen or "не найдено"!
+        composeRule.onNodeWithText("⚡ Торренты (…)").assertIsDisplayed()
+        composeRule.onNodeWithText("☁ Онлайн (1)").assertIsDisplayed()
+        composeRule.onNodeWithText("Загружаем торрент-раздачи…").assertIsDisplayed()
+        assertTrue(
+            composeRule.onAllNodesWithText("По выбранным фильтрам подходящих раздач не найдено.")
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
+
+        // 2. Now torrents finish arriving -> loader disappears and releases appear immediately!
+        composeRule.runOnIdle {
+            setVmField("_sources", AggregatedSources(onlineStreams = readyOnline, torrents = arrivedTorrents))
+            setVmField("_isLoadingTorrents", false)
+            setVmField("_isLoadingSources", false)
+        }
+        composeRule.mainClock.advanceTimeBy(250L)
+
+        assertTrue(
+            composeRule.onAllNodesWithText("Загружаем торрент-раздачи…")
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
+        composeRule.onNodeWithText("⚡ Торренты (1)").assertIsDisplayed()
+        composeRule.onNodeWithText("▲ 84 · Мгновенный старт").assertIsDisplayed()
+    }
 }

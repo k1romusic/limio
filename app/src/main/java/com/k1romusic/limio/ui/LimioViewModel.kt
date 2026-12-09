@@ -84,6 +84,9 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     private var seasonLoadJob: Job? = null
     private var episodeSwitchJob: Job? = null
     private var nextEpisodePrefetchJob: Job? = null
+    private var sourceTorrentsJob: Job? = null
+    private var sourceOnlineJob: Job? = null
+    private var detailsTorrentsWarmJob: Job? = null
     private val focusKeyEntityRegex = Regex("""(?:^|_)(movie|tv):(\d+)$""")
 
     private val _rows = MutableStateFlow<List<CatalogRow>>(emptyList())
@@ -149,6 +152,12 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _isLoadingSources = MutableStateFlow(false)
     val isLoadingSources: StateFlow<Boolean> = _isLoadingSources.asStateFlow()
+
+    private val _isLoadingTorrents = MutableStateFlow(false)
+    val isLoadingTorrents: StateFlow<Boolean> = _isLoadingTorrents.asStateFlow()
+
+    private val _isLoadingOnlineSources = MutableStateFlow(false)
+    val isLoadingOnlineSources: StateFlow<Boolean> = _isLoadingOnlineSources.asStateFlow()
 
     private val _isQuickStarting = MutableStateFlow(false)
     val isQuickStarting: StateFlow<Boolean> = _isQuickStarting.asStateFlow()
@@ -553,9 +562,11 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
                     else -> cachedFull.seasons.first().seasonNumber
                 }
                 selectSeason(cachedFull.id, initialSeason)
+                prewarmDetailsTorrentsQuietly(cachedFull, initialSeason)
             } else {
                 _seasonEpisodes.value = emptyList()
                 _isLoadingEpisodes.value = false
+                prewarmDetailsTorrentsQuietly(cachedFull, 0)
             }
             viewModelScope.launch {
                 _isLoadingTrailers.value = true
@@ -615,7 +626,21 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
                     else -> det.seasons.first().seasonNumber
                 }
                 selectSeason(det.id, initialSeason)
+                prewarmDetailsTorrentsQuietly(det, initialSeason)
+            } else if (finalDet != null && !finalDet.isSeries) {
+                prewarmDetailsTorrentsQuietly(finalDet, 0)
             }
+        }
+    }
+
+    private fun prewarmDetailsTorrentsQuietly(details: MediaDetails, seasonNumber: Int) {
+        val prefStudio = storage.getPreferredStudio(details.mediaKey)
+        if (!sourceAggregator.getCachedTorrents(details, seasonNumber, prefStudio).isNullOrEmpty()) return
+        detailsTorrentsWarmJob?.cancel()
+        detailsTorrentsWarmJob = viewModelScope.launch {
+            delay(420L)
+            if (_activeDetails.value?.mediaKey != details.mediaKey) return@launch
+            sourceAggregator.loadTorrentsOnly(details, seasonNumber, prefStudio)
         }
     }
 
@@ -643,45 +668,93 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openSourcePicker(seasonNumber: Int, episodeNumber: Int, defaultTab: Int = 1) {
         val initialDet = _activeDetails.value ?: return
+        val prefStudio = storage.getPreferredStudio(initialDet.mediaKey)
+        val cachedOnline = sourceAggregator.getCachedOnlineStreams(initialDet, seasonNumber, episodeNumber, prefStudio).orEmpty()
+        val cachedTorrents = sourceAggregator.getCachedTorrents(initialDet, seasonNumber, prefStudio).orEmpty()
+
         _sourcePickerInitialTab.value = defaultTab
         _sourceSheetTarget.value = seasonNumber to episodeNumber
-        _sources.value = AggregatedSources(emptyList(), emptyList())
-        _isLoadingSources.value = true
-        val prefStudio = storage.getPreferredStudio(initialDet.mediaKey)
+        _sources.value = AggregatedSources(cachedOnline, cachedTorrents)
 
-        // Stream results independently; unlock spinner as soon as active contour arrives!
-        var onlineFinished = false
-        var torrentFinished = false
-        viewModelScope.launch {
-            if (initialDet.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
-                withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
+        val needTorrents = cachedTorrents.isEmpty()
+        val needOnline = cachedOnline.isEmpty()
+        _isLoadingTorrents.value = needTorrents
+        _isLoadingOnlineSources.value = needOnline
+        _isLoadingSources.value = needTorrents || needOnline
+
+        sourceTorrentsJob?.cancel()
+        sourceOnlineJob?.cancel()
+
+        if (needTorrents) {
+            sourceTorrentsJob = viewModelScope.launch {
+                try {
+                    if (initialDet.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
+                        withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
+                    }
+                    val det = _activeDetails.value ?: initialDet
+                    val torr = sourceAggregator.loadTorrentsOnly(det, seasonNumber, prefStudio)
+                    val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
+                    _sources.value = cur.copy(torrents = torr)
+                } finally {
+                    _isLoadingTorrents.value = false
+                    _isLoadingSources.value = _isLoadingOnlineSources.value
+                }
             }
-            val det = _activeDetails.value ?: initialDet
-            val torr = sourceAggregator.loadTorrentsOnly(det, seasonNumber, prefStudio)
-            val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
-            _sources.value = cur.copy(torrents = torr)
-            torrentFinished = true
-            if (torr.isNotEmpty() || onlineFinished) _isLoadingSources.value = false
         }
-        viewModelScope.launch {
-            if (initialDet.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
-                withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
+
+        if (needOnline) {
+            sourceOnlineJob = viewModelScope.launch {
+                try {
+                    if (initialDet.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
+                        withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
+                    }
+                    val det = _activeDetails.value ?: initialDet
+                    val online = sourceAggregator.loadOnlineOnly(det, seasonNumber, episodeNumber, prefStudio)
+                    val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
+                    _sources.value = cur.copy(onlineStreams = online)
+                } finally {
+                    _isLoadingOnlineSources.value = false
+                    _isLoadingSources.value = _isLoadingTorrents.value
+                }
             }
-            val det = _activeDetails.value ?: initialDet
-            val online = sourceAggregator.loadOnlineOnly(det, seasonNumber, episodeNumber, prefStudio)
-            val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
-            _sources.value = cur.copy(onlineStreams = online)
-            onlineFinished = true
-            if (online.isNotEmpty() || torrentFinished) _isLoadingSources.value = false
         }
     }
 
     fun updateSourcePickerEpisode(episodeNumber: Int) {
         val curTarget = _sourceSheetTarget.value ?: return
-        _sourceSheetTarget.value = curTarget.first to episodeNumber
+        val seasonNum = curTarget.first
+        _sourceSheetTarget.value = seasonNum to episodeNumber
+        val det = _activeDetails.value ?: return
+        val prefStudio = storage.getPreferredStudio(det.mediaKey)
+        val cachedOnline = sourceAggregator.getCachedOnlineStreams(det, seasonNum, episodeNumber, prefStudio)
+        if (!cachedOnline.isNullOrEmpty()) {
+            val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
+            _sources.value = cur.copy(onlineStreams = cachedOnline)
+            _isLoadingOnlineSources.value = false
+            _isLoadingSources.value = _isLoadingTorrents.value
+            return
+        }
+        sourceOnlineJob?.cancel()
+        _isLoadingOnlineSources.value = true
+        _isLoadingSources.value = true
+        sourceOnlineJob = viewModelScope.launch {
+            try {
+                val online = sourceAggregator.loadOnlineOnly(det, seasonNum, episodeNumber, prefStudio)
+                val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
+                _sources.value = cur.copy(onlineStreams = online)
+            } finally {
+                _isLoadingOnlineSources.value = false
+                _isLoadingSources.value = _isLoadingTorrents.value
+            }
+        }
     }
 
     fun closeSourcePicker() {
+        sourceTorrentsJob?.cancel()
+        sourceOnlineJob?.cancel()
+        _isLoadingTorrents.value = false
+        _isLoadingOnlineSources.value = false
+        _isLoadingSources.value = false
         _sourceSheetTarget.value = null
     }
 

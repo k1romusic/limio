@@ -42,9 +42,25 @@ class SourceAggregator {
         )
         private val EXCLUDED_UKR_TRACKERS = setOf("mazepa", "toloka", "hurtom")
         private const val ONLINE_CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val TORRENT_CACHE_TTL_MS = 5 * 60 * 1000L
     }
 
     private val onlineEpisodeCache = LinkedHashMap<String, Pair<Long, List<OnlineStreamOption>>>(24, 0.75f, true)
+    private val torrentSeasonCache = LinkedHashMap<String, Pair<Long, List<TorrentReleaseOption>>>(16, 0.75f, true)
+
+    fun getCachedTorrents(
+        details: MediaDetails,
+        seasonNumber: Int,
+        preferredStudio: String
+    ): List<TorrentReleaseOption>? {
+        val key = "${details.mediaKey}|S$seasonNumber"
+        val now = System.currentTimeMillis()
+        val raw = synchronized(torrentSeasonCache) {
+            val hit = torrentSeasonCache[key]
+            if (hit != null && (now - hit.first) < TORRENT_CACHE_TTL_MS) hit.second else null
+        } ?: return null
+        return sortTorrentReleases(raw, preferredStudio)
+    }
 
     fun getCachedOnlineStreams(
         details: MediaDetails,
@@ -594,6 +610,10 @@ class SourceAggregator {
         seasonNumber: Int,
         preferredStudio: String
     ): List<TorrentReleaseOption> = coroutineScope {
+        getCachedTorrents(details, seasonNumber, preferredStudio)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { return@coroutineScope it }
+
         val primaryTitle = details.title.ifBlank { details.originalTitle }
         val altTitle = details.originalTitle.takeIf {
             it.isNotBlank() && !it.equals(primaryTitle, ignoreCase = true)
@@ -602,7 +622,7 @@ class SourceAggregator {
         val activeIndexers = (LimioRemoteConfig.torrentIndexers + TORRENT_INDEXERS).distinct()
         val exactJobs = activeIndexers.map { baseUrl ->
             async {
-                withTimeoutOrNull(3_800L) {
+                withTimeoutOrNull(2_600L) {
                     querySingleIndexer(baseUrl, primaryTitle, altTitle, exact = true, details = details, seasonNumber = seasonNumber)
                 }.orEmpty()
             }
@@ -613,7 +633,7 @@ class SourceAggregator {
         if (all.isEmpty() && primaryTitle.isNotBlank()) {
             val broadJobs = activeIndexers.take(2).map { baseUrl ->
                 async {
-                    withTimeoutOrNull(3_200L) {
+                    withTimeoutOrNull(2_400L) {
                         querySingleIndexer(baseUrl, primaryTitle, altTitle, exact = false, details = details, seasonNumber = seasonNumber)
                     }.orEmpty()
                 }
@@ -631,22 +651,36 @@ class SourceAggregator {
         }
 
         val candidates = byHash.values.toList()
-
-        // Clean studio releases ALWAYS rank first; ad/camrip versions remain available at the bottom with a clear warning!
-        candidates.sortedWith(
-            compareBy<TorrentReleaseOption> { item ->
-                if (item.hasAdsWarning) 1 else 0
-            }.thenByDescending { item ->
-                item.studios.any { VoiceNormalizer.studioMatchesPreference(it, preferredStudio) }
-            }.thenByDescending { item ->
-                if (item.seeds >= 5) 1 else 0
-            }.thenByDescending { item ->
-                item.qualityInt
-            }.thenByDescending { item ->
-                item.seeds
+        if (candidates.isNotEmpty()) {
+            val cacheKey = "${details.mediaKey}|S$seasonNumber"
+            synchronized(torrentSeasonCache) {
+                if (torrentSeasonCache.size >= 12 && !torrentSeasonCache.containsKey(cacheKey)) {
+                    torrentSeasonCache.keys.firstOrNull()?.let { torrentSeasonCache.remove(it) }
+                }
+                torrentSeasonCache[cacheKey] = System.currentTimeMillis() to candidates
             }
-        ).take(65)
+        }
+
+        sortTorrentReleases(candidates, preferredStudio)
     }
+
+    private fun sortTorrentReleases(
+        candidates: List<TorrentReleaseOption>,
+        preferredStudio: String
+    ): List<TorrentReleaseOption> = candidates.sortedWith(
+        // Clean studio releases ALWAYS rank first; ad/camrip versions remain available at the bottom with a clear warning!
+        compareBy<TorrentReleaseOption> { item ->
+            if (item.hasAdsWarning) 1 else 0
+        }.thenByDescending { item ->
+            item.studios.any { VoiceNormalizer.studioMatchesPreference(it, preferredStudio) }
+        }.thenByDescending { item ->
+            if (item.seeds >= 5) 1 else 0
+        }.thenByDescending { item ->
+            item.qualityInt
+        }.thenByDescending { item ->
+            item.seeds
+        }
+    ).take(65)
 
     internal fun querySingleIndexer(
         baseUrl: String,
@@ -765,7 +799,7 @@ class SourceAggregator {
 
             out.add(
                 TorrentReleaseOption(
-                    id = "${trackerName}_$i",
+                    id = extractInfoHashKey(magnet).ifBlank { "${trackerName}_$i" },
                     title = rawTitle,
                     tracker = trackerPrettyName(trackerName),
                     magnet = magnet,
