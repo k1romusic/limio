@@ -2015,7 +2015,7 @@ private fun LibraryPane(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Журнал диагностики и автоотчёты",
+                        text = "Журнал диагностики (помощь и исправление ошибок)",
                         color = palette.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
@@ -2024,7 +2024,7 @@ private fun LibraryPane(
                         text = if (reportBtnStatus.isNotBlank()) {
                             reportBtnStatus
                         } else {
-                            "Сбои и вылеты автоматически отправляются разработчику · Локальный журнал: ${logSizeKb} КБ (ID: ${LimioTelemetry.getAnonymousDeviceId()})"
+                            "Если что-то сработало не так — нажмите «Отправить лог», приложение ничего не шлёт само в фоне (${logSizeKb} КБ · ID: ${LimioTelemetry.getAnonymousDeviceId()})."
                         },
                         color = if (reportBtnStatus.startsWith("✓")) palette.accentSky else palette.textSecondary,
                         fontSize = 12.sp
@@ -2033,16 +2033,19 @@ private fun LibraryPane(
                 Spacer(Modifier.width(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     LimioActionButton(
-                        text = if (sendingReport) "⏳ Отправка…" else "Отправить отчёт",
+                        text = if (sendingReport) "⏳ Отправка…" else "📨 Отправить лог",
+                        primary = true,
                         onClick = {
                             if (!sendingReport) {
                                 sendingReport = true
-                                LimioTelemetry.sendManualUserReport { ok ->
+                                LimioTelemetry.sendUserLogOnDemand(
+                                    sourcePlace = "Раздел «Моё»"
+                                ) { ok, ticketCode ->
                                     sendingReport = false
                                     reportBtnStatus = if (ok) {
-                                        "✓ Отчёт успешно отправлен разработчику"
+                                        "✓ Лог #$ticketCode отправлен! Фотографировать экран не нужно."
                                     } else {
-                                        "Отчёт сохранён в очередь и отправится при появлении сети"
+                                        "Не удалось отправить лог — проверьте подключение к интернету."
                                     }
                                 }
                             }

@@ -137,7 +137,7 @@ class DeviceMatrixStabilityTest {
         LimioLogger.clearLogs()
         assertEquals("", LimioLogger.getLastCrashReport())
 
-        // Verify Zero-GMS LimioTelemetry anonymous ID, URL token redaction, and crash outbox persistence
+        // Verify On-Demand LimioTelemetry anonymous ID, URL token redaction, and user log bundle creation (zero background calls)
         LimioTelemetry.init(app)
         assertTrue(LimioTelemetry.getAnonymousDeviceId().startsWith("tv-"))
         val sanitizedStream = LimioTelemetry.sanitizeUrlForTelemetry(
@@ -151,17 +151,13 @@ class DeviceMatrixStabilityTest {
         )
 
         LimioLogger.setScreenBreadcrumb("Player:movie:78:S0E0")
-        val crashJson = LimioTelemetry.buildEventJson(
-            eventType = "CRASH",
-            area = "CRASH",
-            message = "Simulated outbox test",
-            stackTrace = "java.lang.IllegalStateException: test"
+        val bundleJson = LimioTelemetry.buildLogBundleJson(
+            sourcePlace = "Меню плеера",
+            lastMedia = "Бегущий по лезвию · Дубляж"
         )
-        val queuedFile = LimioTelemetry.enqueuePayloadSync(crashJson, prefix = "testcrash")
-        assertNotNull(queuedFile)
-        assertTrue(queuedFile!!.exists())
-        assertTrue(queuedFile.readText().contains("Player:movie:78:S0E0"))
-        queuedFile.delete()
+        assertEquals("USER_REPORT", bundleJson.getString("eventType"))
+        assertEquals("Меню плеера", bundleJson.getString("sourcePlace"))
+        assertEquals("Player:movie:78:S0E0", bundleJson.getString("screen"))
     }
 
     @Test

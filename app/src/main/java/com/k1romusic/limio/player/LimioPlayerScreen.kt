@@ -267,6 +267,8 @@ fun LimioPlayerScreen(
         )
     }
     var playerError by remember(episodeSessionKey) { mutableStateOf("") }
+    var sendingPlayerLog by remember(episodeSessionKey) { mutableStateOf(false) }
+    var sentPlayerTicket by remember(episodeSessionKey) { mutableStateOf("") }
 
     var controlsVisible by remember(episodeSessionKey) { mutableStateOf(false) }
     var userExplicitlyOpenedOsd by remember(episodeSessionKey) { mutableStateOf(false) }
@@ -773,13 +775,6 @@ fun LimioPlayerScreen(
                     LimioLogger.info("PLAYER", "Silently switching to backup stream URL")
                     activeStreamUrl = backup
                 } else {
-                    LimioTelemetry.reportPlayerFailure(
-                        errorCode = error.errorCodeName,
-                        streamUrl = activeStreamUrl,
-                        mediaKey = request.mediaKey,
-                        studio = chosenStudio,
-                        throwable = error
-                    )
                     playerError = "Не удалось воспроизвести поток. Выберите другую дорожку кнопкой с нотой."
                     controlsVisible = true
                 }
@@ -1482,19 +1477,47 @@ fun LimioPlayerScreen(
 
         if (playerError.isNotBlank()) {
             Surface(
-                color = Color(0xE6101726),
+                color = Color(0xEE101726),
                 shape = RoundedCornerShape(18.dp),
                 border = BorderStroke(1.dp, Color(0x55FFFFFF)),
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(32.dp)
             ) {
-                Text(
-                    text = playerError,
-                    color = Color.White,
-                    fontSize = 15.sp,
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 18.dp)
-                )
+                ) {
+                    Text(
+                        text = playerError,
+                        color = Color.White,
+                        fontSize = 15.sp
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    SheetOptionRow(
+                        primary = when {
+                            sentPlayerTicket.isNotBlank() -> "✓ Лог #$sentPlayerTicket отправлен!"
+                            sendingPlayerLog -> "⏳ Отправляем лог…"
+                            else -> "📨 Отправить лог о сбое"
+                        },
+                        secondary = if (sentPlayerTicket.isNotBlank()) "Номер обращения сохранён у разработчика" else "Отправит технический журнал без фото и описания",
+                        selected = sentPlayerTicket.isNotBlank(),
+                        onClick = {
+                            if (!sendingPlayerLog && sentPlayerTicket.isBlank()) {
+                                sendingPlayerLog = true
+                                val mediaLabel = "${request.title} S${request.seasonNumber}E${request.episodeNumber} · ${chosenStudio.ifBlank { "default" }}"
+                                LimioTelemetry.sendUserLogOnDemand(
+                                    sourcePlace = "Ошибка потока в плеере",
+                                    lastMedia = mediaLabel
+                                ) { ok, code ->
+                                    sendingPlayerLog = false
+                                    sentPlayerTicket = if (ok) code else ""
+                                    if (!ok) playerError = "$playerError (не удалось отправить лог — проверьте интернет)"
+                                }
+                            }
+                        }
+                    )
+                }
             }
         }
 
@@ -1950,6 +1973,27 @@ fun LimioPlayerScreen(
                                         title = "Информация о видео и ТВ",
                                         value = "",
                                         onClick = { activeSheet = PlayerSheet.VIDEO_INFO }
+                                    )
+                                    SheetMenuRow(
+                                        title = "Отправить лог о проблеме",
+                                        value = when {
+                                            sentPlayerTicket.isNotBlank() -> "✓ #$sentPlayerTicket"
+                                            sendingPlayerLog -> "Отправка…"
+                                            else -> ""
+                                        },
+                                        onClick = {
+                                            if (!sendingPlayerLog) {
+                                                sendingPlayerLog = true
+                                                val mediaLabel = "${request.title} S${request.seasonNumber}E${request.episodeNumber} · ${chosenStudio.ifBlank { "default" }}"
+                                                LimioTelemetry.sendUserLogOnDemand(
+                                                    sourcePlace = "Меню плеера",
+                                                    lastMedia = mediaLabel
+                                                ) { ok, code ->
+                                                    sendingPlayerLog = false
+                                                    sentPlayerTicket = if (ok) code else "Ошибка сети"
+                                                }
+                                            }
+                                        }
                                     )
                                 }
                             }

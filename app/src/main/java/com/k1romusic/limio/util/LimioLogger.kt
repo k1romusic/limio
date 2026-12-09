@@ -69,9 +69,6 @@ object LimioLogger {
                 }.getOrDefault("mem=unknown")
                 val header = "Uncaught exception on thread=${thread.name} | screen=$activeScreenBreadcrumb | $memInfo"
                 writeLastCrashBreadcrumb(header, throwable)
-                runCatching {
-                    LimioTelemetry.recordFatalCrashSync(header, throwable, getRecentLogTail(28))
-                }
                 error("CRASH", header, throwable)
                 previousHandler?.uncaughtException(thread, throwable)
             }
@@ -147,13 +144,6 @@ object LimioLogger {
                                 "ANR_WATCHDOG",
                                 "Main UI thread blocked >= ${ANR_THRESHOLD_MS}ms on screen=$activeScreenBreadcrumb:\n  at $trace"
                             )
-                            runCatching {
-                                LimioTelemetry.reportAnrFreeze(
-                                    screen = activeScreenBreadcrumb,
-                                    stackTrace = "at $trace",
-                                    recentLogs = getRecentLogTail(24)
-                                )
-                            }
                         }
                     } else {
                         alreadyLoggedCurrentStall = false
@@ -184,11 +174,6 @@ object LimioLogger {
     fun error(area: String, message: String, throwable: Throwable? = null) {
         runCatching { Log.e(TAG, "[$area] $message", throwable) }
         appendLine("ERROR", area, message, throwable)
-        if (area != "CRASH" && area != "PLAYER_ERR" && area != "TELEMETRY") {
-            runCatching {
-                LimioTelemetry.reportRuntimeError(area, message, throwable, getRecentLogTail(20))
-            }
-        }
     }
 
     fun getRecentLogTail(maxLines: Int = 30, maxBytes: Int = 4096): String {
