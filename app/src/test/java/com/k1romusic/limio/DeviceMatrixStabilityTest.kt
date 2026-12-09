@@ -183,6 +183,50 @@ class DeviceMatrixStabilityTest {
         val verCode = LimioUpdateManager.installedVersionCode(app)
         assertNotNull(verCode)
     }
+
+    @Test
+    fun seriesNeverFallsBackToEpisodeOneWhenLaterEpisodeIsNotUploadedYet() {
+        val agg = SourceAggregator()
+        val seriesHtmlOnly8Episodes = """
+            <script>
+            makePlayer({
+                seasons: [
+                    {
+                        season: 2,
+                        episodes: [
+                            { episode: "1", hls: "https://cdn.example/s02e01.m3u8", audio: { names: ["Дубляж"] } },
+                            { episode: "8", hls: "https://cdn.example/s02e08.m3u8", audio: { names: ["Дубляж"] } }
+                        ]
+                    }
+                ]
+            });
+            </script>
+        """.trimIndent()
+
+        // Episode 8 exists -> returns S2E8 stream
+        val ep8 = agg.parseMakePlayerHtml(seriesHtmlOnly8Episodes, "https://api.kinogram.best", isSeries = true, targetSeason = 2, targetEpisode = 8)
+        assertEquals(1, ep8.size)
+        assertTrue(ep8.first().streamUrl.contains("s02e08.m3u8"))
+
+        // Episode 9 is NOT uploaded in balancer yet -> MUST return emptyList() instead of replaying Episode 1!
+        val ep9 = agg.parseMakePlayerHtml(seriesHtmlOnly8Episodes, "https://api.kinogram.best", isSeries = true, targetSeason = 2, targetEpisode = 9)
+        assertTrue("Missing episode must NEVER replay Episode 1!", ep9.isEmpty())
+
+        // BWA balancer JSON with explicit episodes [1..8] also rejects out-of-range Episode 12 and picks 1080p for Episode 8
+        val bwaJson = """
+            {"episodes":[1,2,3,4,5,6,7,8],"streams":[
+              {"kind":"hls","quality":"720p","url":"https://bwa.example/ep8_720.m3u8","voice":"оригинальный"},
+              {"kind":"hls","quality":"1080p","url":"https://bwa.example/ep8_1080.m3u8","voice":"оригинальный"}
+            ]}
+        """.trimIndent()
+        val bwaEp8 = agg.parseBwaBalancerResponse(bwaJson, "VeoVeo", isUhd = false, isSeries = true, targetEpisode = 8)
+        assertEquals(1, bwaEp8.size)
+        assertEquals("Full HD 1080p", bwaEp8.first().qualityLabel)
+        assertTrue(bwaEp8.first().streamUrl.contains("ep8_1080.m3u8"))
+
+        val bwaEp12 = agg.parseBwaBalancerResponse(bwaJson, "VeoVeo", isUhd = false, isSeries = true, targetEpisode = 12)
+        assertTrue(bwaEp12.isEmpty())
+    }
 }
 
 private object MediaDetailsStub {

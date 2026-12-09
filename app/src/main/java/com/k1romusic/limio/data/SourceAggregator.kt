@@ -289,6 +289,9 @@ class SourceAggregator {
                     }
                 }
             }
+            // Series requested, but targetSeason/targetEpisode is not uploaded to this balancer yet:
+            // NEVER fall through to single-movie regex (which would mistakenly grab S1E1 / S2E1 over and over)!
+            return emptyList()
         }
 
         // Movie (or single-stream fallback)
@@ -483,65 +486,165 @@ class SourceAggregator {
     }
 
     /**
-     * Secondary UHD/1080p online stream contour (filters out any ad-sponsored URLs).
+     * Secondary UHD/1080p online stream contour (supports Russian TNT/Premier/START series via BWA protocol).
+     * Uses exact `&serial=1&season=S&episode=E` parameters and filters out stuck default-episode responses.
      */
-    private fun fetchBwaLiteStreams(
+    private suspend fun fetchBwaLiteStreams(
         details: MediaDetails,
         seasonNumber: Int,
         episodeNumber: Int
-    ): List<OnlineStreamOption> {
+    ): List<OnlineStreamOption> = coroutineScope {
         val titleEnc = URLEncoder.encode(details.title, "UTF-8")
         val origEnc = URLEncoder.encode(details.originalTitle.ifBlank { details.title }, "UTF-8")
         val serialFlag = if (details.isSeries) 1 else 0
         val bwaHost = LimioRemoteConfig.bwaBaseUrl.ifBlank { "https://api.bwa.ad" }
         val eventsUrl =
             "$bwaHost/lite/events?imdb_id=${details.imdbId}&title=$titleEnc&original_title=$origEnc&year=${details.year}&serial=$serialFlag"
-        val rawEvents = LimioNetwork.getString(eventsUrl) ?: return emptyList()
-        val arr = runCatching { JSONArray(rawEvents) }.getOrNull() ?: return emptyList()
+        val rawEvents = LimioNetwork.getString(eventsUrl) ?: return@coroutineScope emptyList()
+        val arr = runCatching { JSONArray(rawEvents) }.getOrNull() ?: return@coroutineScope emptyList()
 
-        val results = mutableListOf<OnlineStreamOption>()
-        for (i in 0 until minOf(arr.length(), 3)) {
+        val excludedBalancers = setOf("uakino", "anilibria", "animevost", "animedia")
+        val targetEp = episodeNumber.coerceAtLeast(1)
+        val candidateBalancers = mutableListOf<Triple<String, String, Boolean>>()
+        for (i in 0 until arr.length()) {
             val b = arr.optJSONObject(i) ?: continue
             val balPath = b.optString("url")
             val balName = b.optString("name", "Резервный поток")
             val isUhd = b.optBoolean("uhd", false)
             if (balPath.isBlank()) continue
-            val fullBase = if (balPath.startsWith("http")) balPath else "$bwaHost$balPath"
-            val sep = if (fullBase.contains("?")) "&" else "?"
-            val queryUrl = buildString {
-                append("${fullBase}${sep}imdb_id=${details.imdbId}&title=$titleEnc&original_title=$origEnc&year=${details.year}&rjson=true")
-                if (details.isSeries && seasonNumber > 0) {
-                    append("&s=$seasonNumber&e=${episodeNumber.coerceAtLeast(1)}")
-                }
+            val lowPath = balPath.lowercase(Locale.ROOT)
+            if (excludedBalancers.any { lowPath.contains(it) }) continue
+            // Kinogo single-step endpoint ignores season/episode on multi-season series and repeats Ep 1
+            if (details.isSeries && lowPath.contains("kinogo")) continue
+            candidateBalancers.add(Triple(balPath, balName, isUhd))
+            if (candidateBalancers.size >= 7) break
+        }
+
+        val perBalancerLists = candidateBalancers.map { (balPath, balName, isUhd) ->
+            async {
+                withTimeoutOrNull(3_400L) {
+                    val fullBase = if (balPath.startsWith("http")) balPath else "$bwaHost$balPath"
+                    val sep = if (fullBase.contains("?")) "&" else "?"
+                    val queryUrl = buildString {
+                        append("${fullBase}${sep}imdb_id=${details.imdbId}&title=$titleEnc&original_title=$origEnc&year=${details.year}&serial=$serialFlag&rjson=true")
+                        if (details.isSeries && seasonNumber > 0) {
+                            append("&season=$seasonNumber&episode=$targetEp&s=$seasonNumber&e=$targetEp")
+                        }
+                    }
+                    val body = LimioNetwork.getString(queryUrl) ?: return@withTimeoutOrNull emptyList()
+                    parseBwaBalancerResponse(body, balName, isUhd, details.isSeries, targetEp)
+                }.orEmpty()
             }
-            val body = LimioNetwork.getString(queryUrl) ?: continue
-            val hlsMatches = Regex("""https?://[^\s"'<>\\]+(?:\.m3u8|\.mp4)[^\s"'<>\\]*""").findAll(body)
-                .map { it.value.replace("\\/", "/") }
-                .distinct()
-                .take(2)
-                .toList()
-            for ((idx, streamUrl) in hlsMatches.withIndex()) {
-                val warn = VoiceNormalizer.detectContentWarning("$balName $streamUrl")
-                val qLabel = when {
-                    streamUrl.contains("2160") || isUhd -> "Ультра 4K"
-                    streamUrl.contains("1080") -> "Full HD 1080p"
-                    else -> "Высокое HD"
+        }.awaitAll()
+
+        perBalancerLists.flatten().distinctBy { it.streamUrl }
+    }
+
+    internal fun parseBwaBalancerResponse(
+        body: String,
+        balName: String,
+        isUhd: Boolean,
+        isSeries: Boolean,
+        targetEpisode: Int
+    ): List<OnlineStreamOption> {
+        val trimmed = body.trim()
+        val out = mutableListOf<OnlineStreamOption>()
+        if (trimmed.startsWith("{")) {
+            val obj = runCatching { JSONObject(trimmed) }.getOrNull()
+            if (obj != null) {
+                if (obj.has("error")) return emptyList()
+                // If balancer explicitly lists available episodes in this season, verify targetEpisode exists!
+                val epsArr = obj.optJSONArray("episodes")
+                if (isSeries && epsArr != null && epsArr.length() > 0) {
+                    var foundEp = false
+                    for (i in 0 until epsArr.length()) {
+                        val epVal = epsArr.optInt(i, -1)
+                        val epObjVal = epsArr.optJSONObject(i)?.optInt("episode", -1) ?: -1
+                        if (epVal == targetEpisode || epObjVal == targetEpisode) {
+                            foundEp = true
+                            break
+                        }
+                    }
+                    if (!foundEp) return emptyList()
                 }
-                results.add(
-                    OnlineStreamOption(
-                        id = "bwa_${balName}_$idx",
-                        providerName = "Дополнительный зал",
-                        studioName = "Дубляж (резерв)",
-                        qualityLabel = qLabel,
-                        audioFormatLabel = if (isUhd) "Объёмный звук" else "Чистый стереозвук",
-                        streamUrl = streamUrl,
-                        hasAdsWarning = warn.isNotEmpty(),
-                        warningLabel = warn
-                    )
-                )
+
+                val streamsArr = obj.optJSONArray("streams")
+                if (streamsArr != null) {
+                    if (streamsArr.length() == 0) return emptyList()
+                    // Group by voice and pick highest quality per voice
+                    val bestByVoice = LinkedHashMap<String, Pair<Int, OnlineStreamOption>>()
+                    for (i in 0 until streamsArr.length()) {
+                        val st = streamsArr.optJSONObject(i) ?: continue
+                        val streamUrl = st.optString("url").replace("\\/", "/").trim()
+                        if (!streamUrl.startsWith("http")) continue
+                        val rawQuality = st.optString("quality", "")
+                        val qNum = Regex("""(\d{3,4})""").find(rawQuality)?.groupValues?.get(1)?.toIntOrNull()
+                            ?: when {
+                                streamUrl.contains("2160") || isUhd -> 2160
+                                streamUrl.contains("1080") -> 1080
+                                streamUrl.contains("720") -> 720
+                                else -> 720
+                            }
+                        val qLabel = when {
+                            qNum >= 2000 -> "Ультра 4K"
+                            qNum >= 1000 -> "Full HD 1080p"
+                            qNum >= 700 -> "HD 720p"
+                            else -> "SD ${qNum}p"
+                        }
+                        val rawVoice = st.optString("voice", "").takeIf { it != "null" }.orEmpty()
+                        val cleanVoice = when {
+                            rawVoice.isBlank() || rawVoice.equals("оригинальный", ignoreCase = true) || rawVoice.equals("оригинал", ignoreCase = true) ->
+                                "Оригинал / Русская дорожка ($balName)"
+                            VoiceNormalizer.isJunkVoiceTrack(rawVoice) -> continue
+                            else -> "${VoiceNormalizer.normalizeStudioName(rawVoice)} ($balName)"
+                        }
+                        val warn = VoiceNormalizer.detectContentWarning("$balName $rawVoice $streamUrl")
+                        val opt = OnlineStreamOption(
+                            id = "bwa_${balName}_${cleanVoice.hashCode()}_$qNum",
+                            providerName = balName,
+                            studioName = cleanVoice,
+                            qualityLabel = qLabel,
+                            audioFormatLabel = if (qNum >= 1080) "Чистый звук · Full HD" else "Чистый стереозвук",
+                            streamUrl = streamUrl,
+                            hasAdsWarning = warn.isNotEmpty(),
+                            warningLabel = warn
+                        )
+                        val prev = bestByVoice[cleanVoice]
+                        if (prev == null || qNum > prev.first) {
+                            bestByVoice[cleanVoice] = qNum to opt
+                        }
+                    }
+                    return bestByVoice.values.map { it.second }
+                }
             }
         }
-        return results
+
+        val hlsMatches = Regex("""https?://[^\s"'<>\\]+(?:\.m3u8|\.mp4)[^\s"'<>\\]*""").findAll(body)
+            .map { it.value.replace("\\/", "/") }
+            .distinct()
+            .take(2)
+            .toList()
+        for ((idx, streamUrl) in hlsMatches.withIndex()) {
+            val warn = VoiceNormalizer.detectContentWarning("$balName $streamUrl")
+            val qLabel = when {
+                streamUrl.contains("2160") || isUhd -> "Ультра 4K"
+                streamUrl.contains("1080") -> "Full HD 1080p"
+                else -> "Высокое HD"
+            }
+            out.add(
+                OnlineStreamOption(
+                    id = "bwa_${balName}_$idx",
+                    providerName = balName,
+                    studioName = "Русская дорожка ($balName)",
+                    qualityLabel = qLabel,
+                    audioFormatLabel = if (isUhd) "Объёмный звук" else "Чистый стереозвук",
+                    streamUrl = streamUrl,
+                    hasAdsWarning = warn.isNotEmpty(),
+                    warningLabel = warn
+                )
+            )
+        }
+        return out
     }
 
     /**
