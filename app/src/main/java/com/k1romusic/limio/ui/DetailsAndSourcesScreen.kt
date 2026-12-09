@@ -373,6 +373,16 @@ fun DetailsScreen(vm: LimioViewModel) {
                                     )
                                 }
                             )
+
+                            if (savedEntry != null) {
+                                LimioActionButton(
+                                    text = "✕ Убрать из истории",
+                                    onClick = {
+                                        vm.storage.removeHistoryEntry(det.mediaKey)
+                                        runCatching { primaryBtnFocus.requestFocus() }
+                                    }
+                                )
+                            }
                         }
 
                         if (quickStartNotice.isNotBlank()) {

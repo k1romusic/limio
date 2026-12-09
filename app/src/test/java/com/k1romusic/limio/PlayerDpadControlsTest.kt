@@ -1470,4 +1470,202 @@ class PlayerDpadControlsTest {
         composeRule.onNodeWithText("⚡ Торренты (1)").assertIsDisplayed()
         composeRule.onNodeWithText("▲ 84 · Мгновенный старт").assertIsDisplayed()
     }
+
+    @Test
+    fun canRemoveSingleAndAllWatchedItemsViaLongPressMenuAndDetailsButton() {
+        composeRule.mainClock.autoAdvance = false
+
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = LimioViewModel(app)
+        vm.storage.clearWatchHistory()
+
+        fun setVmField(fieldName: String, value: Any?) {
+            val f = LimioViewModel::class.java.getDeclaredField(fieldName)
+            f.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val flow = f.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<Any?>
+            flow.value = value
+        }
+
+        // Seed 3 watched series (older -> newer so Тринити sits first)
+        vm.storage.upsertWatchHistory(
+            com.k1romusic.limio.model.WatchHistoryEntry(
+                mediaKey = "tv:300",
+                id = 300,
+                mediaType = "tv",
+                title = "Укрытие",
+                originalTitle = "Silo",
+                posterUrl = "",
+                backdropUrl = "",
+                year = "2024",
+                rating = 8.2,
+                positionMs = 120_000L,
+                durationMs = 2_800_000L,
+                seasonNumber = 1,
+                episodeNumber = 1,
+                episodeTitle = "Серия 1",
+                preferredStudio = "Дубляж",
+                preferredAudioFormat = "5.1",
+                lastKnownSeason = 1,
+                lastKnownEpisode = 1,
+                hasNewEpisode = false,
+                updatedAt = 1_000L
+            )
+        )
+        vm.storage.upsertWatchHistory(
+            com.k1romusic.limio.model.WatchHistoryEntry(
+                mediaKey = "tv:200",
+                id = 200,
+                mediaType = "tv",
+                title = "Разделение",
+                originalTitle = "Severance",
+                posterUrl = "",
+                backdropUrl = "",
+                year = "2025",
+                rating = 8.7,
+                positionMs = 340_000L,
+                durationMs = 3_000_000L,
+                seasonNumber = 1,
+                episodeNumber = 2,
+                episodeTitle = "Серия 2",
+                preferredStudio = "Red Head Sound",
+                preferredAudioFormat = "5.1",
+                lastKnownSeason = 1,
+                lastKnownEpisode = 2,
+                hasNewEpisode = false,
+                updatedAt = 2_000L
+            )
+        )
+        vm.storage.upsertWatchHistory(
+            com.k1romusic.limio.model.WatchHistoryEntry(
+                mediaKey = "tv:100",
+                id = 100,
+                mediaType = "tv",
+                title = "Тринити",
+                originalTitle = "Trinity",
+                posterUrl = "",
+                backdropUrl = "",
+                year = "2026",
+                rating = 8.4,
+                positionMs = 45_000L,
+                durationMs = 2_600_000L,
+                seasonNumber = 1,
+                episodeNumber = 1,
+                episodeTitle = "Серия 1",
+                preferredStudio = "Дубляж",
+                preferredAudioFormat = "5.1",
+                lastKnownSeason = 1,
+                lastKnownEpisode = 1,
+                hasNewEpisode = false,
+                updatedAt = 3_000L
+            )
+        )
+        assertEquals(3, vm.storage.history.value.size)
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalGlassPalette provides DarkLiquidGlass) {
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                    val route by vm.currentRoute.collectAsState()
+                    when (route) {
+                        ScreenRoute.Browse -> LimioBrowseRoot(vm = vm)
+                        is ScreenRoute.Details -> DetailsScreen(vm = vm)
+                        else -> {}
+                    }
+                }
+            }
+        }
+
+        composeRule.runOnIdle {
+            val cacheField = LimioViewModel::class.java.getDeclaredField("sectionRowsCache")
+            cacheField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val cache = cacheField.get(vm) as HashMap<com.k1romusic.limio.model.NavSection, List<com.k1romusic.limio.model.CatalogRow>>
+            cache[com.k1romusic.limio.model.NavSection.HOME] = listOf(
+                com.k1romusic.limio.model.CatalogRow(
+                    id = "popular",
+                    title = "Сейчас смотрят",
+                    items = listOf(MediaCard(500, "movie", "Фильм дня", "", "", "", "2026", 8.0, "2026", ""))
+                )
+            )
+            vm.selectSection(com.k1romusic.limio.model.NavSection.HOME)
+            setVmField("_rows", cache[com.k1romusic.limio.model.NavSection.HOME])
+            setVmField("_isLoadingSection", false)
+        }
+        composeRule.mainClock.advanceTimeBy(350L)
+
+        // 1. On HOME (no hero backdrop in stub -> focus lands right on Card #1 "Тринити" of "Продолжить просмотр")
+        composeRule.onNodeWithText("Продолжить просмотр").assertIsDisplayed()
+        composeRule.onNodeWithText("Удерж. OK · Удалить").assertIsDisplayed()
+
+        // Simulate holding OK (KEYCODE_DPAD_CENTER) >= 520ms on the remote, then releasing OK!
+        val now = android.os.SystemClock.uptimeMillis()
+        composeRule.onRoot().performKeyPress(
+            KeyEvent(AndroidKeyEvent(now, now, AndroidKeyEvent.ACTION_DOWN, AndroidKeyEvent.KEYCODE_DPAD_CENTER, 0))
+        )
+        composeRule.mainClock.advanceTimeBy(540L)
+        // Modal MUST be open now, AND releasing OK must NOT accidentally click the focused modal button!
+        composeRule.onNodeWithText("🗑 Удалить из просмотренного").assertIsDisplayed()
+        composeRule.onRoot().performKeyPress(
+            KeyEvent(AndroidKeyEvent(now, now + 540L, AndroidKeyEvent.ACTION_UP, AndroidKeyEvent.KEYCODE_DPAD_CENTER, 0))
+        )
+        composeRule.mainClock.advanceTimeBy(150L)
+        assertEquals(3, vm.storage.history.value.size)
+
+        // Now press OK once to confirm deletion of "Тринити"!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
+        assertEquals(2, vm.storage.history.value.size)
+        assertEquals(listOf("tv:200", "tv:300"), vm.storage.history.value.map { it.mediaKey })
+
+        // 2. Test removing via "✕ Убрать из истории" button inside DetailsScreen for "Разделение" ("tv:200")
+        composeRule.runOnIdle {
+            setVmField(
+                "_activeDetails",
+                MediaDetails(
+                    id = 200,
+                    mediaType = "tv",
+                    title = "Разделение",
+                    originalTitle = "Severance",
+                    year = "2025",
+                    releaseDate = "2025-01-17",
+                    rating = 8.7,
+                    runtimeText = "50 мин",
+                    countries = "США",
+                    genres = listOf("Драма"),
+                    tagline = "",
+                    overview = "",
+                    posterUrl = "",
+                    backdropUrl = "",
+                    imdbId = "tt11280740",
+                    statusText = "Вышел",
+                    seasons = listOf(SeasonSummary(1, "Сезон 1", 9, "2022", "")),
+                    franchiseTitle = "",
+                    franchiseParts = emptyList(),
+                    cast = emptyList(),
+                    similar = emptyList()
+                )
+            )
+            setVmField("_isLoadingDetails", false)
+            setVmField("_currentRoute", ScreenRoute.Details("tv", 200))
+        }
+        composeRule.mainClock.advanceTimeBy(250L)
+        composeRule.onNodeWithText("✕ Убрать из истории").assertIsDisplayed()
+        // Move right across hero buttons: Продолжить (0) -> Торренты (1) -> Трейлер (2) -> В Избранное (3) -> Убрать из истории (4) -> OK!
+        repeat(4) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 120L) }
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
+        assertEquals(1, vm.storage.history.value.size)
+        assertEquals("tv:300", vm.storage.history.value.first().mediaKey)
+
+        // 3. Test bulk clear in "Моё" (LIBRARY) -> "🧹 Очистить весь список" / "✕ Очистить историю"
+        composeRule.runOnIdle {
+            vm.selectSection(com.k1romusic.limio.model.NavSection.LIBRARY)
+        }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.onNodeWithText("✕ Очистить историю").assertIsDisplayed()
+        // Press MENU key on focused history card "Укрытие" -> opens HistoryItemActionOverlay -> press OK on "🗑 Удалить из просмотренного"!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_MENU, advanceMs = 200L)
+        composeRule.onNodeWithText("🗑 Удалить из просмотренного").assertIsDisplayed()
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
+        assertEquals(0, vm.storage.history.value.size)
+        composeRule.onNodeWithText("История пока пуста — включите любой фильм или сериал, и он сохранится здесь.").assertIsDisplayed()
+    }
 }

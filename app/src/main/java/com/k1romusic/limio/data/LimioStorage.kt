@@ -122,6 +122,25 @@ class LimioStorage(context: Context) {
         }
     }
 
+    fun removeHistoryEntry(mediaKey: String) {
+        synchronized(lock) {
+            val updated = _history.value.filterNot { it.mediaKey == mediaKey }
+            if (updated.size != _history.value.size) {
+                _history.value = updated
+                writeHistory(updated)
+            }
+        }
+    }
+
+    fun clearWatchHistory() {
+        synchronized(lock) {
+            if (_history.value.isNotEmpty()) {
+                _history.value = emptyList()
+                writeHistory(emptyList())
+            }
+        }
+    }
+
     fun markNewEpisodeAvailable(mediaKey: String, latestSeason: Int, latestEpisode: Int) {
         synchronized(lock) {
             val current = _history.value.toMutableList()

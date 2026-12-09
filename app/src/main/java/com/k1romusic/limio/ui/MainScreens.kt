@@ -145,16 +145,25 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
     var curtainOpen by rememberSaveable { mutableStateOf(false) }
     var stageChildHasFocus by remember(activeSection) { mutableStateOf(false) }
     var focusRetryTick by remember { mutableIntStateOf(0) }
+    var historyActionTarget by remember { mutableStateOf<com.k1romusic.limio.model.WatchHistoryEntry?>(null) }
+    var confirmClearAllHistory by remember { mutableStateOf(false) }
     val resumeStageFocus = remember { FocusRequester() }
     val stageFallbackFocus = remember { FocusRequester() }
     val emptyStageFocus = remember { FocusRequester() }
     val showUpdateModal = updateState.shouldShowPromptModal
+    val anyModalOpen = showUpdateModal || historyActionTarget != null || confirmClearAllHistory
+
+    BackHandler(enabled = historyActionTarget != null || confirmClearAllHistory) {
+        historyActionTarget = null
+        confirmClearAllHistory = false
+        focusRetryTick++
+    }
 
     BackHandler(enabled = showUpdateModal && !updateState.isDownloading && !updateState.isInstallingSession) {
         vm.updateManager.dismissPromptForSession()
     }
 
-    BackHandler(enabled = curtainOpen && !showUpdateModal) {
+    BackHandler(enabled = curtainOpen && !anyModalOpen) {
         curtainOpen = false
     }
 
@@ -162,12 +171,12 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
     val contentSignature =
         "$activeSection|$isLoadingSection|$firstRowId|${rows.size}|$catalogPresetId|$catalogGenreId|$isLoadingFilteredCatalog|${filteredCatalogCards.size}|$isLoadingTv|${tvChannels.size}|$isSearching|${searchResults.size}|${history.size}|${favorites.size}"
 
-    LaunchedEffect(curtainOpen, showUpdateModal, contentSignature, stageChildHasFocus, focusRetryTick) {
-        if (curtainOpen || showUpdateModal || stageChildHasFocus) return@LaunchedEffect
+    LaunchedEffect(curtainOpen, anyModalOpen, contentSignature, stageChildHasFocus, focusRetryTick) {
+        if (curtainOpen || anyModalOpen || stageChildHasFocus) return@LaunchedEffect
 
         for (attempt in 0 until 14) {
             withFrameNanos { }
-            if (curtainOpen || showUpdateModal || stageChildHasFocus) return@LaunchedEffect
+            if (curtainOpen || anyModalOpen || stageChildHasFocus) return@LaunchedEffect
 
             runCatching { resumeStageFocus.requestFocus() }
             if (stageChildHasFocus) return@LaunchedEffect
@@ -183,7 +192,7 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             delay(if (attempt < 4) 24L else 55L)
         }
 
-        if (!stageChildHasFocus && !curtainOpen && !showUpdateModal) {
+        if (!stageChildHasFocus && !curtainOpen && !anyModalOpen) {
             runCatching { emptyStageFocus.requestFocus() }
         }
     }
@@ -197,9 +206,9 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
         Box(
             modifier = Modifier
                 .size(1.dp)
-                .focusProperties { canFocus = !curtainOpen && !showUpdateModal && !stageChildHasFocus }
+                .focusProperties { canFocus = !curtainOpen && !anyModalOpen && !stageChildHasFocus }
                 .onPreviewKeyEvent { ev ->
-                    if (!curtainOpen && !showUpdateModal &&
+                    if (!curtainOpen && !anyModalOpen &&
                         ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN
                     ) {
                         when (ev.nativeKeyEvent.keyCode) {
@@ -242,9 +251,9 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .focusProperties { canFocus = !curtainOpen && !showUpdateModal }
+                .focusProperties { canFocus = !curtainOpen && !anyModalOpen }
                 .onPreviewKeyEvent { ev ->
-                    if (!curtainOpen && !showUpdateModal &&
+                    if (!curtainOpen && !anyModalOpen &&
                         ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
                         ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_LEFT
                     ) {
@@ -267,8 +276,20 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                     when (activeSection) {
                         NavSection.SEARCH -> SearchPane(vm, stageFallbackFocus, resumeStageFocus)
                         NavSection.LIVE_TV -> LiveTvPane(vm, stageFallbackFocus, resumeStageFocus)
-                        NavSection.LIBRARY -> LibraryPane(vm, stageFallbackFocus, resumeStageFocus)
-                        else -> CatalogShelvesPane(vm, activeSection, stageFallbackFocus, resumeStageFocus)
+                        NavSection.LIBRARY -> LibraryPane(
+                            vm = vm,
+                            stageFallbackFocus = stageFallbackFocus,
+                            resumeStageFocus = resumeStageFocus,
+                            onManageHistoryEntry = { historyActionTarget = it },
+                            onRequestClearAllHistory = { confirmClearAllHistory = true }
+                        )
+                        else -> CatalogShelvesPane(
+                            vm = vm,
+                            section = activeSection,
+                            stageFallbackFocus = stageFallbackFocus,
+                            resumeStageFocus = resumeStageFocus,
+                            onManageHistoryEntry = { historyActionTarget = it }
+                        )
                     }
                 }
             }
@@ -320,6 +341,61 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             )
         }
 
+        if (historyActionTarget != null) {
+            val target = historyActionTarget!!
+            HistoryItemActionOverlay(
+                entry = target,
+                totalHistoryCount = history.size,
+                onRemoveSingle = {
+                    val keyPrefix = if (activeSection == NavSection.LIBRARY) "lib_hist_" else "hist_"
+                    val curIdx = history.indexOfFirst { it.mediaKey == target.mediaKey }
+                    val remaining = history.filterNot { it.mediaKey == target.mediaKey }
+                    val neighbor = if (remaining.isNotEmpty() && curIdx >= 0) {
+                        remaining[curIdx.coerceAtMost(remaining.lastIndex)]
+                    } else null
+                    if (neighbor != null) {
+                        vm.rememberBrowseFocusKey(activeSection, "$keyPrefix${neighbor.mediaKey}")
+                    }
+                    vm.storage.removeHistoryEntry(target.mediaKey)
+                    historyActionTarget = null
+                    stageChildHasFocus = false
+                    focusRetryTick++
+                },
+                onOpenDetails = {
+                    historyActionTarget = null
+                    vm.openDetails(target.mediaType, target.id)
+                },
+                onClearAll = {
+                    vm.storage.clearWatchHistory()
+                    historyActionTarget = null
+                    stageChildHasFocus = false
+                    focusRetryTick++
+                },
+                onDismiss = {
+                    historyActionTarget = null
+                    stageChildHasFocus = false
+                    focusRetryTick++
+                }
+            )
+        }
+
+        if (confirmClearAllHistory) {
+            ClearWatchHistoryConfirmOverlay(
+                totalCount = history.size,
+                onConfirmClear = {
+                    vm.storage.clearWatchHistory()
+                    confirmClearAllHistory = false
+                    stageChildHasFocus = false
+                    focusRetryTick++
+                },
+                onDismiss = {
+                    confirmClearAllHistory = false
+                    stageChildHasFocus = false
+                    focusRetryTick++
+                }
+            )
+        }
+
         // Apple Liquid Glass Over-The-Air Update Modal (pops up automatically when a new version is published on GitHub!)
         if (showUpdateModal) {
             LimioUpdatePromptOverlay(
@@ -327,6 +403,159 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                 onInstallNow = { vm.startOtaInstall(context) },
                 onDismiss = { vm.updateManager.dismissPromptForSession() },
                 onSkipVersion = { vm.updateManager.skipCurrentReleaseVersion() }
+            )
+        }
+    }
+}
+
+@Composable
+private fun HistoryItemActionOverlay(
+    entry: com.k1romusic.limio.model.WatchHistoryEntry,
+    totalHistoryCount: Int,
+    onRemoveSingle: () -> Unit,
+    onOpenDetails: () -> Unit,
+    onClearAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    val primaryFocus = remember { FocusRequester() }
+
+    LaunchedEffect(entry.mediaKey) {
+        withFrameNanos { }
+        runCatching { primaryFocus.requestFocus() }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.glassScrim)
+            .pointerInput(Unit) { detectTapGestures { onDismiss() } }
+    ) {
+        val modalShape = RoundedCornerShape(24.dp)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .width(420.dp)
+                .clip(modalShape)
+                .background(palette.glassModalFill, modalShape)
+                .border(1.dp, palette.accentSky.copy(alpha = 0.45f), modalShape)
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(horizontal = 26.dp, vertical = 22.dp)
+        ) {
+            Text(
+                text = entry.title,
+                color = palette.textPrimary,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            val subInfo = buildList {
+                if (entry.mediaType == "tv" && entry.seasonNumber > 0) {
+                    add("Сезон ${entry.seasonNumber} · Серия ${entry.episodeNumber}")
+                } else if (entry.year.isNotBlank()) {
+                    add(entry.year)
+                }
+                if (entry.preferredStudio.isNotBlank()) add(entry.preferredStudio)
+            }.joinToString(" · ")
+            if (subInfo.isNotBlank()) {
+                Text(
+                    text = subInfo,
+                    color = palette.accentSky,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            LimioActionButton(
+                text = "🗑 Удалить из просмотренного",
+                primary = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(primaryFocus),
+                onClick = onRemoveSingle
+            )
+            LimioActionButton(
+                text = "🎬 Открыть карточку",
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onOpenDetails
+            )
+            if (totalHistoryCount > 1) {
+                LimioActionButton(
+                    text = "🧹 Очистить весь список ($totalHistoryCount)",
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onClearAll
+                )
+            }
+            LimioActionButton(
+                text = "Отмена",
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onDismiss
+            )
+        }
+    }
+}
+
+@Composable
+private fun ClearWatchHistoryConfirmOverlay(
+    totalCount: Int,
+    onConfirmClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    val confirmFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { confirmFocus.requestFocus() }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.glassScrim)
+            .pointerInput(Unit) { detectTapGestures { onDismiss() } }
+    ) {
+        val modalShape = RoundedCornerShape(24.dp)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .width(410.dp)
+                .clip(modalShape)
+                .background(palette.glassModalFill, modalShape)
+                .border(1.dp, palette.accentSky.copy(alpha = 0.45f), modalShape)
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(horizontal = 26.dp, vertical = 22.dp)
+        ) {
+            Text(
+                text = "Очистить просмотренное?",
+                color = palette.textPrimary,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "Все позиции ($totalCount) будут убраны из полки «Продолжить просмотр». Избранное сохранится.",
+                color = palette.textSecondary,
+                fontSize = 13.sp
+            )
+            Spacer(Modifier.height(4.dp))
+            LimioActionButton(
+                text = "🧹 Да, очистить список",
+                primary = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(confirmFocus),
+                onClick = onConfirmClear
+            )
+            LimioActionButton(
+                text = "Отмена",
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onDismiss
             )
         }
     }
@@ -792,7 +1021,8 @@ private fun CatalogShelvesPane(
     vm: LimioViewModel,
     section: NavSection,
     stageFallbackFocus: FocusRequester,
-    resumeStageFocus: FocusRequester
+    resumeStageFocus: FocusRequester,
+    onManageHistoryEntry: (com.k1romusic.limio.model.WatchHistoryEntry) -> Unit
 ) {
     val palette = LocalGlassPalette.current
     val rows by vm.rows.collectAsState()
@@ -1132,12 +1362,22 @@ private fun CatalogShelvesPane(
                         val fallbackHistIdx = historyRowState.firstVisibleItemIndex.coerceIn(0, historyItems.lastIndex)
                         val isTopWhenNoHero = heroCard == null
                         Column {
-                            Text(
-                                text = "Продолжить просмотр",
-                                color = palette.accentSky,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    text = "Продолжить просмотр",
+                                    color = palette.accentSky,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "· удерживайте OK на карточке, чтобы удалить",
+                                    color = palette.textMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
                             Spacer(Modifier.height(8.dp))
                             LazyRow(
                                 state = historyRowState,
@@ -1158,6 +1398,7 @@ private fun CatalogShelvesPane(
                                     ContinueWatchingCard(
                                         entry = entry,
                                         modifier = cardMod,
+                                        onLongClick = { onManageHistoryEntry(entry) },
                                         onClick = { vm.openDetails(entry.mediaType, entry.id) }
                                     )
                                 }
@@ -1771,7 +2012,9 @@ private fun TvChannelRow(
 private fun LibraryPane(
     vm: LimioViewModel,
     stageFallbackFocus: FocusRequester,
-    resumeStageFocus: FocusRequester
+    resumeStageFocus: FocusRequester,
+    onManageHistoryEntry: (com.k1romusic.limio.model.WatchHistoryEntry) -> Unit,
+    onRequestClearAllHistory: () -> Unit
 ) {
     val palette = LocalGlassPalette.current
     val history by vm.storage.history.collectAsState()
@@ -1838,12 +2081,36 @@ private fun LibraryPane(
 
         item(key = "lib_history") {
             Column {
-                Text(
-                    text = "Последнее, что вы смотрели (${history.size})",
-                    color = palette.accentSky,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Последнее, что вы смотрели (${history.size})",
+                            color = palette.accentSky,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (history.isNotEmpty()) {
+                            Text(
+                                text = "· удерж. OK — удалить карточку",
+                                color = palette.textMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                    if (history.isNotEmpty()) {
+                        LimioActionButton(
+                            text = "✕ Очистить историю",
+                            onClick = onRequestClearAllHistory
+                        )
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
                 if (history.isEmpty()) {
                     Text(
@@ -1866,6 +2133,7 @@ private fun LibraryPane(
                                     .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
                                     .then(if (historyIsFallback && idx == fallbackHistIdx) Modifier.focusRequester(stageFallbackFocus) else Modifier)
                                     .onFocusChanged { if (it.isFocused) recordFocus(itemKey, isTopRegion = true) },
+                                onLongClick = { onManageHistoryEntry(entry) },
                                 onClick = { vm.openDetails(entry.mediaType, entry.id) }
                             )
                         }

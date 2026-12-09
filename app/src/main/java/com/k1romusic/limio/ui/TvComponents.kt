@@ -35,10 +35,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -54,6 +57,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -66,7 +70,9 @@ import com.k1romusic.limio.model.CastMember
 import com.k1romusic.limio.model.MediaCard
 import com.k1romusic.limio.model.TrailerItem
 import com.k1romusic.limio.model.WatchHistoryEntry
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
@@ -191,34 +197,118 @@ val CalmTvBringIntoViewSpec = object : BringIntoViewSpec {
  * (consumes ACTION_DOWN so parent containers never steal it, fires cleanly once on ACTION_UP),
  * and uses pointerInput for touch/mouse without adding a duplicate FocusTargetNode.
  */
-fun Modifier.tvClickable(onClick: () -> Unit): Modifier = this
-    .semantics(mergeDescendants = true) {
-        role = Role.Button
-        onClick {
-            onClick()
-            true
+/**
+ * Single-FocusTarget TV click + optional long-click modifier:
+ * - Short OK/Enter fires [onClick] cleanly on ACTION_UP (requires prior ACTION_DOWN while focused so
+ *   newly opened modals never accidentally click when the user releases a long-press!).
+ * - Holding OK >= 480ms (or hardware key-repeat >= 1) or pressing MENU/DEL fires [onLongClick].
+ */
+fun Modifier.tvClickable(
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
+): Modifier = composed {
+    val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnLongClick by rememberUpdatedState(onLongClick)
+    val scope = rememberCoroutineScope()
+    var sawDownWhileFocused by remember { mutableStateOf(false) }
+    var longPressConsumed by remember { mutableStateOf(false) }
+    var holdJob by remember { mutableStateOf<Job?>(null) }
+
+    this
+        .onFocusChanged { st ->
+            if (!st.isFocused) {
+                sawDownWhileFocused = false
+                longPressConsumed = false
+                holdJob?.cancel()
+                holdJob = null
+            }
         }
-    }
-    .onKeyEvent { ev ->
-        val code = ev.nativeKeyEvent.keyCode
-        val isConfirm = code == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
-            code == AndroidKeyEvent.KEYCODE_ENTER ||
-            code == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER ||
-            code == AndroidKeyEvent.KEYCODE_BUTTON_A
-        if (!isConfirm) return@onKeyEvent false
-        when (ev.nativeKeyEvent.action) {
-            AndroidKeyEvent.ACTION_DOWN -> true
-            AndroidKeyEvent.ACTION_UP -> {
-                if (ev.nativeKeyEvent.repeatCount == 0) onClick()
+        .semantics(mergeDescendants = true) {
+            role = Role.Button
+            onClick {
+                currentOnClick()
                 true
             }
-            else -> false
+            if (currentOnLongClick != null) {
+                onLongClick {
+                    currentOnLongClick?.invoke()
+                    true
+                }
+            }
         }
-    }
-    .pointerInput(onClick) {
-        detectTapGestures { onClick() }
-    }
-    .focusable()
+        .onKeyEvent { ev ->
+            val native = ev.nativeKeyEvent
+            val code = native.keyCode
+            val longHandler = currentOnLongClick
+            if (longHandler != null && (
+                    code == AndroidKeyEvent.KEYCODE_MENU ||
+                    code == AndroidKeyEvent.KEYCODE_DEL ||
+                    code == AndroidKeyEvent.KEYCODE_FORWARD_DEL
+                )
+            ) {
+                return@onKeyEvent when (native.action) {
+                    AndroidKeyEvent.ACTION_DOWN -> true
+                    AndroidKeyEvent.ACTION_UP -> {
+                        if (native.repeatCount == 0) longHandler()
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            val isConfirm = code == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
+                code == AndroidKeyEvent.KEYCODE_ENTER ||
+                code == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER ||
+                code == AndroidKeyEvent.KEYCODE_BUTTON_A
+            if (!isConfirm) return@onKeyEvent false
+
+            when (native.action) {
+                AndroidKeyEvent.ACTION_DOWN -> {
+                    if (native.repeatCount == 0) {
+                        sawDownWhileFocused = true
+                        longPressConsumed = false
+                        holdJob?.cancel()
+                        if (longHandler != null) {
+                            holdJob = scope.launch {
+                                delay(480L)
+                                if (sawDownWhileFocused && !longPressConsumed) {
+                                    longPressConsumed = true
+                                    longHandler()
+                                }
+                            }
+                        }
+                    } else if (native.repeatCount >= 1 && sawDownWhileFocused && !longPressConsumed && longHandler != null) {
+                        holdJob?.cancel()
+                        holdJob = null
+                        longPressConsumed = true
+                        longHandler()
+                    }
+                    true
+                }
+                AndroidKeyEvent.ACTION_UP -> {
+                    holdJob?.cancel()
+                    holdJob = null
+                    val shouldClick = sawDownWhileFocused && !longPressConsumed && native.repeatCount == 0
+                    sawDownWhileFocused = false
+                    longPressConsumed = false
+                    if (shouldClick) {
+                        currentOnClick()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        .pointerInput(currentOnLongClick != null) {
+            detectTapGestures(
+                onTap = { currentOnClick() },
+                onLongPress = if (currentOnLongClick != null) {
+                    { currentOnLongClick?.invoke() }
+                } else null
+            )
+        }
+        .focusable()
+}
 
 fun Modifier.liquidGlassPanel(
     shape: Shape = RoundedCornerShape(18.dp),
@@ -570,6 +660,7 @@ fun PosterMediaCard(
 fun ContinueWatchingCard(
     entry: WatchHistoryEntry,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalGlassPalette.current
@@ -586,7 +677,7 @@ fun ContinueWatchingCard(
             .width(262.dp)
             .height(148.dp)
             .onFocusChanged { focused = it.isFocused }
-            .tvClickable(onClick)
+            .tvClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             val img = entry.backdropUrl.ifBlank { entry.posterUrl }
@@ -608,6 +699,24 @@ fun ContinueWatchingCard(
                         )
                     )
             )
+
+            if (focused && onLongClick != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .background(Color(0xD90B111E), RoundedCornerShape(8.dp))
+                        .border(1.dp, Color(0x44FFFFFF), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = "Удерж. OK · Удалить",
+                        color = Color(0xFFE2E8F0),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
 
             if (entry.hasNewEpisode) {
                 Surface(
