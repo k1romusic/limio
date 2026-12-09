@@ -28,6 +28,7 @@ import com.k1romusic.limio.model.TrailerItem
 import com.k1romusic.limio.model.TvChannel
 import com.k1romusic.limio.model.WatchHistoryEntry
 import com.k1romusic.limio.util.LimioLogger
+import com.k1romusic.limio.util.LimioTelemetry
 import com.k1romusic.limio.util.TvCapabilities
 import com.k1romusic.limio.util.TvCapabilitiesDetector
 import kotlinx.coroutines.Job
@@ -56,7 +57,9 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     val tvCapabilities: StateFlow<TvCapabilities> = _tvCapabilities.asStateFlow()
 
     fun refreshTvCapabilities(activity: Activity) {
-        _tvCapabilities.value = TvCapabilitiesDetector.detect(activity, activity)
+        val detected = TvCapabilitiesDetector.detect(activity, activity)
+        _tvCapabilities.value = detected
+        LimioTelemetry.updateTvHardwareContext(detected)
     }
     private val catalogRepo = CatalogRepository()
     private val sourceAggregator = SourceAggregator()
@@ -182,6 +185,7 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     val isLoadingPerson: StateFlow<Boolean> = _isLoadingPerson.asStateFlow()
 
     init {
+        LimioTelemetry.updateTvHardwareContext(_tvCapabilities.value)
         LimioRemoteConfig.initFromCache(app.applicationContext)
         selectSection(NavSection.HOME)
         checkNewEpisodesForWatchedSeries()
@@ -688,8 +692,8 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         if (needTorrents) {
             sourceTorrentsJob = viewModelScope.launch {
                 try {
-                    if (initialDet.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
-                        withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
+                    if (detailsLoadJob?.isActive == true) {
+                        withTimeoutOrNull(2_600L) { detailsLoadJob?.join() }
                     }
                     val det = _activeDetails.value ?: initialDet
                     val torr = sourceAggregator.loadTorrentsOnly(det, seasonNumber, prefStudio)
@@ -705,8 +709,8 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         if (needOnline) {
             sourceOnlineJob = viewModelScope.launch {
                 try {
-                    if (initialDet.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
-                        withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
+                    if (detailsLoadJob?.isActive == true) {
+                        withTimeoutOrNull(2_600L) { detailsLoadJob?.join() }
                     }
                     val det = _activeDetails.value ?: initialDet
                     val online = sourceAggregator.loadOnlineOnly(det, seasonNumber, episodeNumber, prefStudio)

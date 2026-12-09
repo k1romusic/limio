@@ -4,11 +4,13 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import com.k1romusic.limio.ui.LimioImageCache
 import com.k1romusic.limio.util.LimioLogger
+import com.k1romusic.limio.util.LimioTelemetry
 
 class LimioApp : Application() {
     override fun onCreate() {
         super.onCreate()
         LimioLogger.init(this)
+        LimioTelemetry.init(this)
         LimioImageCache.configureForDevice(this)
     }
 

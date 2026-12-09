@@ -123,6 +123,7 @@ import com.k1romusic.limio.ui.LimioAppleProgressPill
 import com.k1romusic.limio.ui.LimioBrandEmblem
 import com.k1romusic.limio.ui.tvClickable
 import com.k1romusic.limio.util.LimioLogger
+import com.k1romusic.limio.util.LimioTelemetry
 import com.k1romusic.limio.util.MemcSupportKind
 import com.k1romusic.limio.util.TvCapabilities
 import com.k1romusic.limio.util.TvCapabilitiesDetector
@@ -772,6 +773,13 @@ fun LimioPlayerScreen(
                     LimioLogger.info("PLAYER", "Silently switching to backup stream URL")
                     activeStreamUrl = backup
                 } else {
+                    LimioTelemetry.reportPlayerFailure(
+                        errorCode = error.errorCodeName,
+                        streamUrl = activeStreamUrl,
+                        mediaKey = request.mediaKey,
+                        studio = chosenStudio,
+                        throwable = error
+                    )
                     playerError = "Не удалось воспроизвести поток. Выберите другую дорожку кнопкой с нотой."
                     controlsVisible = true
                 }

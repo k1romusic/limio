@@ -7,6 +7,7 @@ import com.k1romusic.limio.model.MediaDetails
 import com.k1romusic.limio.ui.LimioImageCache
 import com.k1romusic.limio.update.LimioUpdateManager
 import com.k1romusic.limio.util.LimioLogger
+import com.k1romusic.limio.util.LimioTelemetry
 import com.k1romusic.limio.util.MemcSupportKind
 import com.k1romusic.limio.util.TvCapabilities
 import org.junit.Assert.assertEquals
@@ -135,6 +136,32 @@ class DeviceMatrixStabilityTest {
         // Clear logs wipes crash breadcrumb cleanly
         LimioLogger.clearLogs()
         assertEquals("", LimioLogger.getLastCrashReport())
+
+        // Verify Zero-GMS LimioTelemetry anonymous ID, URL token redaction, and crash outbox persistence
+        LimioTelemetry.init(app)
+        assertTrue(LimioTelemetry.getAnonymousDeviceId().startsWith("tv-"))
+        val sanitizedStream = LimioTelemetry.sanitizeUrlForTelemetry(
+            "https://cdnr.interkh.com/12_26/01/12/OIRSUGFR/1295772.mpd?fckz2=secret_token&ha=999"
+        )
+        assertEquals("https://cdnr.interkh.com/...mpd", sanitizedStream)
+        assertFalse(sanitizedStream.contains("secret_token"))
+        assertEquals(
+            "magnet:?xt=urn:btih:[redacted]",
+            LimioTelemetry.sanitizeUrlForTelemetry("magnet:?xt=urn:btih:aa11111111111111111111111111111111111111")
+        )
+
+        LimioLogger.setScreenBreadcrumb("Player:movie:78:S0E0")
+        val crashJson = LimioTelemetry.buildEventJson(
+            eventType = "CRASH",
+            area = "CRASH",
+            message = "Simulated outbox test",
+            stackTrace = "java.lang.IllegalStateException: test"
+        )
+        val queuedFile = LimioTelemetry.enqueuePayloadSync(crashJson, prefix = "testcrash")
+        assertNotNull(queuedFile)
+        assertTrue(queuedFile!!.exists())
+        assertTrue(queuedFile.readText().contains("Player:movie:78:S0E0"))
+        queuedFile.delete()
     }
 
     @Test

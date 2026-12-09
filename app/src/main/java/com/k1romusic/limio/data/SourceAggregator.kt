@@ -622,7 +622,7 @@ class SourceAggregator {
         val activeIndexers = (LimioRemoteConfig.torrentIndexers + TORRENT_INDEXERS).distinct()
         val exactJobs = activeIndexers.map { baseUrl ->
             async {
-                withTimeoutOrNull(2_600L) {
+                withTimeoutOrNull(4_200L) {
                     querySingleIndexer(baseUrl, primaryTitle, altTitle, exact = true, details = details, seasonNumber = seasonNumber)
                 }.orEmpty()
             }
@@ -633,7 +633,7 @@ class SourceAggregator {
         if (all.isEmpty() && primaryTitle.isNotBlank()) {
             val broadJobs = activeIndexers.take(2).map { baseUrl ->
                 async {
-                    withTimeoutOrNull(2_400L) {
+                    withTimeoutOrNull(3_400L) {
                         querySingleIndexer(baseUrl, primaryTitle, altTitle, exact = false, details = details, seasonNumber = seasonNumber)
                     }.orEmpty()
                 }

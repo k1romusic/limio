@@ -8,6 +8,7 @@ import android.os.Looper
 import android.util.Log
 import java.io.File
 import java.io.PrintWriter
+import java.io.RandomAccessFile
 import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -68,6 +69,9 @@ object LimioLogger {
                 }.getOrDefault("mem=unknown")
                 val header = "Uncaught exception on thread=${thread.name} | screen=$activeScreenBreadcrumb | $memInfo"
                 writeLastCrashBreadcrumb(header, throwable)
+                runCatching {
+                    LimioTelemetry.recordFatalCrashSync(header, throwable, getRecentLogTail(28))
+                }
                 error("CRASH", header, throwable)
                 previousHandler?.uncaughtException(thread, throwable)
             }
@@ -86,6 +90,8 @@ object LimioLogger {
     fun setScreenBreadcrumb(screenName: String) {
         activeScreenBreadcrumb = screenName
     }
+
+    fun currentScreenBreadcrumb(): String = activeScreenBreadcrumb
 
     fun setForegroundState(inForeground: Boolean) {
         appInForeground = inForeground
@@ -141,6 +147,13 @@ object LimioLogger {
                                 "ANR_WATCHDOG",
                                 "Main UI thread blocked >= ${ANR_THRESHOLD_MS}ms on screen=$activeScreenBreadcrumb:\n  at $trace"
                             )
+                            runCatching {
+                                LimioTelemetry.reportAnrFreeze(
+                                    screen = activeScreenBreadcrumb,
+                                    stackTrace = "at $trace",
+                                    recentLogs = getRecentLogTail(24)
+                                )
+                            }
                         }
                     } else {
                         alreadyLoggedCurrentStall = false
@@ -171,6 +184,30 @@ object LimioLogger {
     fun error(area: String, message: String, throwable: Throwable? = null) {
         runCatching { Log.e(TAG, "[$area] $message", throwable) }
         appendLine("ERROR", area, message, throwable)
+        if (area != "CRASH" && area != "PLAYER_ERR" && area != "TELEMETRY") {
+            runCatching {
+                LimioTelemetry.reportRuntimeError(area, message, throwable, getRecentLogTail(20))
+            }
+        }
+    }
+
+    fun getRecentLogTail(maxLines: Int = 30, maxBytes: Int = 4096): String {
+        val f = logFile ?: return ""
+        synchronized(lock) {
+            return runCatching {
+                if (!f.exists() || f.length() == 0L) return@runCatching ""
+                RandomAccessFile(f, "r").use { raf ->
+                    val len = raf.length()
+                    val start = (len - maxBytes.toLong()).coerceAtLeast(0L)
+                    val buf = ByteArray((len - start).toInt())
+                    raf.seek(start)
+                    raf.readFully(buf)
+                    val text = String(buf, Charsets.UTF_8)
+                    val lines = text.lines().filter { it.isNotBlank() }
+                    lines.takeLast(maxLines).joinToString("\n")
+                }
+            }.getOrDefault("")
+        }
     }
 
     fun getLogPath(): String = logFile?.absolutePath.orEmpty()

@@ -111,6 +111,7 @@ import com.k1romusic.limio.model.NavSection
 import com.k1romusic.limio.model.TvChannel
 import com.k1romusic.limio.update.UpdateUiState
 import com.k1romusic.limio.util.LimioLogger
+import com.k1romusic.limio.util.LimioTelemetry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -2001,6 +2002,8 @@ private fun LibraryPane(
 
         item {
             var logSizeKb by remember { mutableStateOf(LimioLogger.getLogSizeKb()) }
+            var reportBtnStatus by remember { mutableStateOf("") }
+            var sendingReport by remember { mutableStateOf(false) }
             val shape = RoundedCornerShape(16.dp)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -2012,29 +2015,52 @@ private fun LibraryPane(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Журнал диагностики приложения",
+                        text = "Журнал диагностики и автоотчёты",
                         color = palette.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Все технические отчёты тихо сохраняются в файл (${logSizeKb} КБ) и не отвлекают от просмотра.",
-                        color = palette.textSecondary,
+                        text = if (reportBtnStatus.isNotBlank()) {
+                            reportBtnStatus
+                        } else {
+                            "Сбои и вылеты автоматически отправляются разработчику · Локальный журнал: ${logSizeKb} КБ (ID: ${LimioTelemetry.getAnonymousDeviceId()})"
+                        },
+                        color = if (reportBtnStatus.startsWith("✓")) palette.accentSky else palette.textSecondary,
                         fontSize = 12.sp
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                LimioActionButton(
-                    text = "Очистить журнал",
-                    modifier = Modifier
-                        .then(if (rememberedKey == "lib_btn_clear_logs") Modifier.focusRequester(resumeStageFocus) else Modifier)
-                        .then(if (clearLogsIsFallback) Modifier.focusRequester(stageFallbackFocus) else Modifier)
-                        .onFocusChanged { if (it.isFocused) recordFocus("lib_btn_clear_logs", isTopRegion = false) },
-                    onClick = {
-                        LimioLogger.clearLogs()
-                        logSizeKb = LimioLogger.getLogSizeKb()
-                    }
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LimioActionButton(
+                        text = if (sendingReport) "⏳ Отправка…" else "Отправить отчёт",
+                        onClick = {
+                            if (!sendingReport) {
+                                sendingReport = true
+                                LimioTelemetry.sendManualUserReport { ok ->
+                                    sendingReport = false
+                                    reportBtnStatus = if (ok) {
+                                        "✓ Отчёт успешно отправлен разработчику"
+                                    } else {
+                                        "Отчёт сохранён в очередь и отправится при появлении сети"
+                                    }
+                                }
+                            }
+                        }
+                    )
+                    LimioActionButton(
+                        text = "Очистить журнал",
+                        modifier = Modifier
+                            .then(if (rememberedKey == "lib_btn_clear_logs") Modifier.focusRequester(resumeStageFocus) else Modifier)
+                            .then(if (clearLogsIsFallback) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                            .onFocusChanged { if (it.isFocused) recordFocus("lib_btn_clear_logs", isTopRegion = false) },
+                        onClick = {
+                            LimioLogger.clearLogs()
+                            logSizeKb = LimioLogger.getLogSizeKb()
+                            reportBtnStatus = ""
+                        }
+                    )
+                }
             }
         }
     }
