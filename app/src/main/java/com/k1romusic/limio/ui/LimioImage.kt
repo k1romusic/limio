@@ -1,5 +1,7 @@
 package com.k1romusic.limio.ui
 
+import android.app.ActivityManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
@@ -22,14 +24,18 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import com.k1romusic.limio.network.LimioNetwork
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
 
 /**
- * R8-immune, low-RAM multi-mirror image loader built directly on LimioNetwork + BitmapFactory.
- * Automatically fails over across multiple TMDB image mirrors so posters, backdrops,
- * episode stills, and actor photos ALWAYS load even on DPI-filtered home networks.
+ * R8-immune, low-RAM multi-mirror image loader tuned for 4-core Android TV Box SoCs
+ * (Amlogic S905W2 / S905X3 / S905X4, Allwinner H618, Rockchip RK3528, Mali-G31).
+ * - Stores ImageBitmap directly in LRU RAM cache (zero wrapper allocations on recomposition)
+ * - Caps concurrent BitmapFactory decodes via Semaphore(3) so D-Pad scrolling never starves UI thread
+ * - Skips offscreen RenderNode alpha layers on cached/settled posters for 60 fps scrolling
  */
 object LimioImageCache {
 
@@ -40,19 +46,50 @@ object LimioImageCache {
         "https://imagetmdb.com/t/p/"
     )
 
-    // 28 MB RAM cache cap (~180 compressed TV posters without pressuring 2 GB devices)
-    private val memoryCache = object : LruCache<String, Bitmap>(28 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount / 1024
+    private data class CachedImg(val image: ImageBitmap, val sizeKb: Int)
+
+    // Bounded decode concurrency: leaves CPU & memory bus headroom for 60 fps Compose UI on quad-core Cortex-A35/A53 boxes
+    private val decodeSemaphore = Semaphore(3)
+
+    // 28 MB default RAM cache cap (dynamically tuned via configureForDevice for 1 GB..4 GB TV boxes)
+    private val memoryCache = object : LruCache<String, CachedImg>(28 * 1024) {
+        override fun sizeOf(key: String, value: CachedImg): Int = value.sizeKb.coerceAtLeast(1)
+    }
+
+    fun configureForDevice(context: Context) {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+        val memClassMb = am.memoryClass.coerceAtLeast(64)
+        val targetKb = if (am.isLowRamDevice || memClassMb <= 128) {
+            // 1 GB – 1.5 GB TV sticks: keep poster cache lean (12 MB) per Android TV Low-RAM guidelines
+            12 * 1024
+        } else {
+            // ~15% of app heap, clamped to 18..36 MB (never calling System.gc() so zRAM never thrashes)
+            ((memClassMb * 1024) * 15 / 100).coerceIn(18 * 1024, 36 * 1024)
+        }
+        synchronized(memoryCache) {
+            memoryCache.resize(targetKb)
+        }
+    }
+
+    fun trimMemory(aggressive: Boolean) {
+        synchronized(memoryCache) {
+            if (aggressive) {
+                memoryCache.evictAll()
+            } else {
+                memoryCache.trimToSize((memoryCache.maxSize() / 4).coerceAtLeast(1024))
+            }
+        }
     }
 
     fun getFromMemory(url: String): ImageBitmap? {
-        return synchronized(memoryCache) { memoryCache.get(url) }?.asImageBitmap()
+        if (url.isBlank()) return null
+        return synchronized(memoryCache) { memoryCache.get(url) }?.image
     }
 
     suspend fun loadBitmap(cacheRoot: File, rawUrl: String, maxPixelDim: Int = 960): ImageBitmap? =
         withContext(Dispatchers.IO) {
             if (rawUrl.isBlank()) return@withContext null
-            synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let { return@withContext it.asImageBitmap() }
+            synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let { return@withContext it.image }
 
             val diskDir = File(cacheRoot, "limio_img_v2").apply { mkdirs() }
             val diskFile = File(diskDir, sha1Hex(rawUrl))
@@ -80,11 +117,19 @@ object LimioImageCache {
 
             if (bytes == null || bytes.isEmpty()) return@withContext null
 
-            val decoded = decodeDownsampled(bytes, maxPixelDim) ?: return@withContext null
-            synchronized(memoryCache) {
-                memoryCache.put(rawUrl, decoded)
+            val decoded = decodeSemaphore.withPermit {
+                synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let { return@withPermit null }
+                decodeDownsampled(bytes, maxPixelDim)
             }
-            decoded.asImageBitmap()
+            if (decoded == null) {
+                return@withContext synchronized(memoryCache) { memoryCache.get(rawUrl) }?.image
+            }
+            val imgBitmap = decoded.asImageBitmap()
+            val kb = (decoded.allocationByteCount / 1024).coerceAtLeast(1)
+            synchronized(memoryCache) {
+                memoryCache.put(rawUrl, CachedImg(imgBitmap, kb))
+            }
+            imgBitmap
         }
 
     private fun buildMirrorCandidates(url: String): List<String> {
@@ -100,7 +145,7 @@ object LimioImageCache {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
         var sample = 1
-        while (bounds.outWidth / sample > maxDim * 1.5 || bounds.outHeight / sample > maxDim * 1.5) {
+        while (bounds.outWidth / sample > maxDim * 1.35 || bounds.outHeight / sample > maxDim * 1.35) {
             sample *= 2
         }
         val opts = BitmapFactory.Options().apply {
@@ -136,35 +181,58 @@ fun LimioRemoteImage(
     contentDescription: String?,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
-    maxPixelDim: Int = 720
+    maxPixelDim: Int = 640
 ) {
     val context = LocalContext.current
-    var bitmap by remember(url) { mutableStateOf(LimioImageCache.getFromMemory(url)) }
+    val initialMemHit = remember(url) { LimioImageCache.getFromMemory(url) }
+    val wasInRamInitially = remember(url) { initialMemHit != null }
+    var bitmap by remember(url) { mutableStateOf(initialMemHit) }
 
-    LaunchedEffect(url) {
-        if (bitmap == null && url.isNotBlank()) {
-            bitmap = LimioImageCache.loadBitmap(context.cacheDir, url, maxPixelDim)
+    // Scale texture decode target to actual display density so 1080p TV boxes don't waste Mali-G31 bandwidth
+    val effectiveMaxDim = remember(context, maxPixelDim) {
+        val screenW = context.resources.displayMetrics.widthPixels
+        if (screenW in 1..2000 && maxPixelDim in 420..800) {
+            (maxPixelDim * 0.75f).toInt().coerceAtLeast(360)
+        } else {
+            maxPixelDim
         }
     }
 
-    val alpha by animateFloatAsState(
-        targetValue = if (bitmap != null) 1f else 0f,
-        animationSpec = tween(220),
-        label = "imgFade"
-    )
+    LaunchedEffect(url) {
+        if (bitmap == null && url.isNotBlank()) {
+            bitmap = LimioImageCache.loadBitmap(context.cacheDir, url, effectiveMaxDim)
+        }
+    }
 
     val palette = LocalGlassPalette.current
     Box(modifier = modifier.background(palette.cardPlaceholder)) {
         val bmp = bitmap
         if (bmp != null) {
-            Image(
-                bitmap = bmp,
-                contentDescription = contentDescription,
-                contentScale = contentScale,
-                modifier = Modifier
-                    .matchParentSize()
-                    .alpha(alpha)
-            )
+            if (wasInRamInitially) {
+                // Zero graphicsLayer / RenderNode alpha buffer when already cached in RAM!
+                Image(
+                    bitmap = bmp,
+                    contentDescription = contentDescription,
+                    contentScale = contentScale,
+                    modifier = Modifier.matchParentSize()
+                )
+            } else {
+                val alpha by animateFloatAsState(
+                    targetValue = 1f,
+                    animationSpec = tween(160),
+                    label = "imgFade"
+                )
+                Image(
+                    bitmap = bmp,
+                    contentDescription = contentDescription,
+                    contentScale = contentScale,
+                    modifier = if (alpha < 0.99f) {
+                        Modifier.matchParentSize().alpha(alpha)
+                    } else {
+                        Modifier.matchParentSize()
+                    }
+                )
+            }
         }
     }
 }

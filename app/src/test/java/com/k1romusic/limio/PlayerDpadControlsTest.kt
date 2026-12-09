@@ -741,4 +741,514 @@ class PlayerDpadControlsTest {
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER)
         assertEquals(1, dismissClicked)
     }
+
+    @OptIn(ExperimentalTestApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+    @Test
+    fun homeToSeriesAndAllTabsFocusNeverDropsTest() {
+        composeRule.mainClock.autoAdvance = false
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = LimioViewModel(app)
+
+        fun setVmState(fieldName: String, value: Any?) {
+            val f = LimioViewModel::class.java.getDeclaredField(fieldName)
+            f.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (f.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<Any?>).value = value
+        }
+
+        fun cancelVmJob(fieldName: String) {
+            val f = LimioViewModel::class.java.getDeclaredField(fieldName)
+            f.isAccessible = true
+            (f.get(vm) as? kotlinx.coroutines.Job)?.cancel()
+        }
+
+        fun makeCards(prefix: String, baseId: Int, mediaType: String, count: Int = 10): List<MediaCard> =
+            (1..count).map { idx ->
+                MediaCard(
+                    id = baseId + idx,
+                    mediaType = mediaType,
+                    title = "$prefix $idx",
+                    originalTitle = "$prefix Orig $idx",
+                    posterUrl = "",
+                    backdropUrl = if (idx == 1) "https://example.invalid/bg_$idx.jpg" else "",
+                    year = "2025",
+                    rating = 8.0 + (idx % 10) * 0.1,
+                    releaseDate = "2025-01-01",
+                    overview = "Описание $prefix $idx"
+                )
+            }
+
+        val homeRows = listOf(
+            com.k1romusic.limio.model.CatalogRow("trending_all", "Сейчас смотрят", makeCards("Хит", 1000, "movie")),
+            com.k1romusic.limio.model.CatalogRow("popular_tv", "Популярные сериалы", makeCards("ТопСериал", 2000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("popular_movies", "Главные фильмы", makeCards("Фильм", 3000, "movie")),
+            com.k1romusic.limio.model.CatalogRow("new_episodes", "Новые серии этой недели", makeCards("Новинка", 4000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("top_rated", "Золотой фонд кино", makeCards("Классика", 5000, "movie"))
+        )
+
+        val seriesRows = listOf(
+            com.k1romusic.limio.model.CatalogRow("tv_trend", "Главные сериалы недели", makeCards("СериалНедели", 11000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("tv_air", "Выходят новые серии", makeCards("ЭфирСериал", 12000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("tv_top", "Высший рейтинг зрителей", makeCards("ТопРейтинг", 13000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("tv_crime", "Детективы и криминал", makeCards("Детектив", 14000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("tv_scifi", "Фантастика и антиутопии", makeCards("Фантастика", 15000, "tv"))
+        )
+
+        composeRule.setContent {
+            val browseHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+            CompositionLocalProvider(
+                LocalGlassPalette provides DarkLiquidGlass,
+                androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides com.k1romusic.limio.ui.CalmTvBringIntoViewSpec
+            ) {
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                    val route by vm.currentRoute.collectAsState()
+                    when (route) {
+                        ScreenRoute.Browse -> browseHolder.SaveableStateProvider("limio_browse") {
+                            LimioBrowseRoot(vm = vm)
+                        }
+                        is ScreenRoute.Details -> DetailsScreen(vm = vm)
+                        else -> {}
+                    }
+                }
+            }
+        }
+
+        composeRule.runOnIdle {
+            cancelVmJob("sectionLoadJob")
+            val cacheField = LimioViewModel::class.java.getDeclaredField("sectionRowsCache")
+            cacheField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val cache = cacheField.get(vm) as HashMap<com.k1romusic.limio.model.NavSection, List<com.k1romusic.limio.model.CatalogRow>>
+            cache[com.k1romusic.limio.model.NavSection.HOME] = homeRows
+            vm.selectSection(com.k1romusic.limio.model.NavSection.HOME)
+            setVmState("_isLoadingSection", false)
+        }
+        composeRule.mainClock.advanceTimeBy(400L)
+
+        fun focusedLabels(): List<String> =
+            composeRule.onAllNodes(androidx.compose.ui.test.isFocused()).fetchSemanticsNodes().map { node ->
+                node.config.getOrElseNullable(androidx.compose.ui.semantics.SemanticsProperties.Text) { null }
+                    ?.joinToString(" ") { it.text } ?: "<empty:${node.boundsInRoot}>"
+            }
+
+        // 1. User scrolls down 5 shelves on Главная (HOME) and right 7 cards, then opens sidebar menu
+        repeat(5) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 350L) }
+        repeat(7) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 250L) }
+        assertTrue("Expected movie card focused on HOME, got ${focusedLabels()}", focusedLabels().single().contains("Классика 8"))
+
+        repeat(9) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 200L) }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.onNodeWithText("Сериалы").assertIsDisplayed()
+
+        // 2. Select "Сериалы" (uncached async load taking 350ms, zero real network race)
+        repeat(4) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 140L) }
+        assertEquals(listOf("Сериалы"), focusedLabels())
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 40L)
+        composeRule.runOnIdle {
+            cancelVmJob("sectionLoadJob")
+            setVmState("_rows", emptyList<com.k1romusic.limio.model.CatalogRow>())
+            setVmState("_isLoadingSection", true)
+        }
+        composeRule.mainClock.advanceTimeBy(350L)
+
+        // While loading, pressing DPAD_LEFT still opens curtain and DPAD_RIGHT closes it cleanly!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 260L)
+        assertEquals(listOf("Сериалы"), focusedLabels())
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 260L)
+
+        // Now deliver "Сериалы" rows
+        composeRule.runOnIdle {
+            val cacheField = LimioViewModel::class.java.getDeclaredField("sectionRowsCache")
+            cacheField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val cache = cacheField.get(vm) as HashMap<com.k1romusic.limio.model.NavSection, List<com.k1romusic.limio.model.CatalogRow>>
+            cache[com.k1romusic.limio.model.NavSection.SERIES] = seriesRows
+            setVmState("_rows", seriesRows)
+            setVmState("_isLoadingSection", false)
+        }
+        composeRule.mainClock.advanceTimeBy(400L)
+
+        // Verify focus automatically landed on "СериалНедели 1" (NOT trapped on an outer Box)!
+        assertTrue(
+            "Expected focus on СериалНедели 1 after loading SERIES, got ${focusedLabels()}",
+            focusedLabels().single().contains("СериалНедели 1")
+        )
+
+        // Move Right -> "СериалНедели 2", Down -> "ЭфирСериал 1/2", press OK -> opens Details!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 250L)
+        assertTrue(focusedLabels().single().contains("СериалНедели 2"))
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 300L)
+        assertTrue(focusedLabels().single().contains("ЭфирСериал"))
+        val expectedSeriesCardTitle = focusedLabels().single()
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
+        assertTrue(vm.currentRoute.value is ScreenRoute.Details)
+
+        // 3. Navigate BACK from Details -> exact card focus & scroll on "Сериалы" restored!
+        composeRule.runOnIdle { vm.navigateBack() }
+        composeRule.mainClock.advanceTimeBy(350L)
+        assertEquals(listOf(expectedSeriesCardTitle), focusedLabels())
+
+        // Scroll deep (down 3 more rows & right 6 cards so Row 0 Card 0 is completely uncomposed):
+        // First verify opening Details on deep horizontal card ("Фантастика 8") and pressing BACK restores "Фантастика 8"!
+        repeat(3) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 350L) }
+        repeat(6) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 250L) }
+        val deepSeriesFocus = focusedLabels().single()
+        assertTrue("Expected deep card on Фантастика row, got $deepSeriesFocus", deepSeriesFocus.contains("Фантастика"))
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
+        assertTrue(vm.currentRoute.value is ScreenRoute.Details)
+        composeRule.runOnIdle { vm.navigateBack() }
+        composeRule.mainClock.advanceTimeBy(350L)
+        assertEquals(listOf(deepSeriesFocus), focusedLabels())
+
+        // Now step left to leftmost card of deep Row 4 ("Фантастика 1"), open curtain, move up/down, close curtain with DPAD_RIGHT!
+        repeat(7) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 180L) }
+        val edgeDeepCardFocus = focusedLabels().single()
+        assertTrue("Expected Фантастика 1 at left edge, got $edgeDeepCardFocus", edgeDeepCardFocus.contains("Фантастика 1"))
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 280L) // Opens Curtain from deep Row 4!
+        assertEquals(listOf("Сериалы"), focusedLabels())
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 140L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 140L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 320L)
+        assertEquals(listOf(edgeDeepCardFocus), focusedLabels())
+
+        // 4. Populate Watch History & Favorites, switch to "Моё" (LIBRARY) -> focus lands on Watch History card!
+        composeRule.runOnIdle {
+            vm.storage.upsertWatchHistory(
+                com.k1romusic.limio.model.WatchHistoryEntry(
+                    mediaKey = "tv:77701",
+                    id = 77701,
+                    mediaType = "tv",
+                    title = "Продолжаемый Сериал",
+                    originalTitle = "Resume Show",
+                    posterUrl = "",
+                    backdropUrl = "",
+                    year = "2025",
+                    rating = 8.9,
+                    positionMs = 600_000L,
+                    durationMs = 2_400_000L,
+                    seasonNumber = 1,
+                    episodeNumber = 3,
+                    episodeTitle = "Серия 3",
+                    preferredStudio = "Дубляж",
+                    preferredAudioFormat = "5.1",
+                    lastKnownSeason = 1,
+                    lastKnownEpisode = 3,
+                    hasNewEpisode = false,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            vm.selectSection(com.k1romusic.limio.model.NavSection.LIBRARY)
+        }
+        composeRule.mainClock.advanceTimeBy(350L)
+        assertTrue(
+            "Expected focus on Watch History card in Моё, got ${focusedLabels()}",
+            focusedLabels().single().contains("Продолжаемый Сериал")
+        )
+
+        // 5. Switch to "ТВ-каналы" (LIVE_TV) with async channel load -> focus lands on first channel!
+        composeRule.runOnIdle {
+            vm.selectSection(com.k1romusic.limio.model.NavSection.LIVE_TV)
+            cancelVmJob("tvLoadJob")
+            setVmState("_tvChannels", emptyList<com.k1romusic.limio.model.TvChannel>())
+            setVmState("_isLoadingTv", true)
+        }
+        composeRule.mainClock.advanceTimeBy(250L)
+        composeRule.runOnIdle {
+            setVmState(
+                "_tvChannels",
+                listOf(
+                    com.k1romusic.limio.model.TvChannel("ch1", "Первый Киноканал", "Кино", "", listOf("https://example.invalid/1.m3u8")),
+                    com.k1romusic.limio.model.TvChannel("ch2", "Второй Сериальный", "Сериалы", "", listOf("https://example.invalid/2.m3u8"))
+                )
+            )
+            setVmState("_isLoadingTv", false)
+        }
+        composeRule.mainClock.advanceTimeBy(350L)
+        assertTrue(
+            "Expected focus on first TV channel after async load, got ${focusedLabels()}",
+            focusedLabels().single().contains("Первый Киноканал")
+        )
+    }
+
+    @OptIn(ExperimentalTestApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+    @Test
+    fun headerScrollBackFiltersGenresAndDoramasDpadTest() {
+        composeRule.mainClock.autoAdvance = false
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = LimioViewModel(app)
+
+        fun setVmState(fieldName: String, value: Any?) {
+            val f = LimioViewModel::class.java.getDeclaredField(fieldName)
+            f.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (f.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<Any?>).value = value
+        }
+
+        fun cancelVmJob(fieldName: String) {
+            val f = LimioViewModel::class.java.getDeclaredField(fieldName)
+            f.isAccessible = true
+            (f.get(vm) as? kotlinx.coroutines.Job)?.cancel()
+        }
+
+        fun makeCards(prefix: String, baseId: Int, mediaType: String, count: Int = 12): List<MediaCard> =
+            (1..count).map { idx ->
+                MediaCard(
+                    id = baseId + idx,
+                    mediaType = mediaType,
+                    title = "$prefix $idx",
+                    originalTitle = "$prefix Orig $idx",
+                    posterUrl = "",
+                    backdropUrl = "",
+                    year = "2025",
+                    rating = 8.2,
+                    releaseDate = "2025-02-01",
+                    overview = "Описание $prefix $idx"
+                )
+            }
+
+        val seriesRows = listOf(
+            com.k1romusic.limio.model.CatalogRow("tv_trend", "Главные сериалы недели", makeCards("ТопСериал", 21000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("tv_air", "Выходят новые серии", makeCards("СвежаяСерия", 22000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("tv_ru_pop", "Популярные российские сериалы", makeCards("ХитРФ", 23000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("tv_ru_new", "Новые российские сериалы", makeCards("НовинкаРФ", 24000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("tv_foreign_pop", "Популярные зарубежные сериалы", makeCards("ХитМира", 25000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("tv_foreign_new", "Новые зарубежные сериалы", makeCards("НовинкаМира", 26000, "tv"))
+        )
+
+        val showRows = listOf(
+            com.k1romusic.limio.model.CatalogRow("show_1", "Реалити и популярные ТВ-шоу", makeCards("ШоуПроект", 31000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("show_2", "Ток-шоу, интервью и вечерние шоу", makeCards("ТокШоу", 32000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("show_3", "Русскоязычные шоу и проекты", makeCards("РусШоу", 33000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("show_4", "Документальные сериалы и расследования", makeCards("ДокСериал", 34000, "tv"))
+        )
+
+        val doramaRows = listOf(
+            com.k1romusic.limio.model.CatalogRow("dor_pop_all", "Главные дорамы сейчас", makeCards("ДорамаХит", 41000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("dor_new_all", "Новые дорамы и свежие серии", makeCards("ДорамаНовинка", 42000, "tv")),
+            com.k1romusic.limio.model.CatalogRow("dor_kr_pop", "Популярные корейские дорамы (K-Drama)", makeCards("КореяХит", 43000, "tv"))
+        )
+
+        composeRule.setContent {
+            CompositionLocalProvider(
+                LocalGlassPalette provides DarkLiquidGlass,
+                androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides com.k1romusic.limio.ui.CalmTvBringIntoViewSpec
+            ) {
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                    LimioBrowseRoot(vm = vm)
+                }
+            }
+        }
+
+        composeRule.runOnIdle {
+            cancelVmJob("sectionLoadJob")
+            val cacheField = LimioViewModel::class.java.getDeclaredField("sectionRowsCache")
+            cacheField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val cache = cacheField.get(vm) as HashMap<com.k1romusic.limio.model.NavSection, List<com.k1romusic.limio.model.CatalogRow>>
+            cache[com.k1romusic.limio.model.NavSection.SERIES] = seriesRows
+            cache[com.k1romusic.limio.model.NavSection.SHOWS] = showRows
+            cache[com.k1romusic.limio.model.NavSection.DORAMAS] = doramaRows
+
+            val fltField = LimioViewModel::class.java.getDeclaredField("filteredCatalogCache")
+            fltField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val fltCache = fltField.get(vm) as HashMap<String, List<MediaCard>>
+            fltCache["SERIES|ru_popular|"] = makeCards("РусСериалСетка", 51000, "tv", count = 18)
+
+            vm.selectSection(com.k1romusic.limio.model.NavSection.SERIES)
+            setVmState("_isLoadingSection", false)
+        }
+        composeRule.mainClock.advanceTimeBy(400L)
+
+        // 1. Verify "Сериалы" header & filter chips are displayed at top on launch
+        composeRule.onNodeWithText("Сериалы").assertIsDisplayed()
+        composeRule.onNodeWithText("Популярные российские").assertIsDisplayed()
+        composeRule.onNodeWithText("Все жанры").assertIsDisplayed()
+
+        // Scroll down 4 shelves so header leaves viewport, then scroll back UP to Row 0 -> header MUST come back 100%!
+        repeat(4) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 300L) }
+        assertTrue(composeRule.onAllNodesWithText("Популярные российские").fetchSemanticsNodes().isEmpty())
+
+        repeat(4) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 300L) }
+        composeRule.onNodeWithText("Сериалы").assertIsDisplayed()
+        composeRule.onNodeWithText("Популярные российские").assertIsDisplayed()
+        val seriesHeaderY = composeRule.onNodeWithText("Сериалы").fetchSemanticsNode().positionInRoot.y
+        assertTrue("Expected Сериалы header fully visible at top (y >= 0), got y=$seriesHeaderY", seriesHeaderY >= 0f)
+
+        // 2. Navigate UP into Genre bar -> UP into Preset bar -> select "Популярные российские" -> verify 6-col grid!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 200L) // Genre row ("Все жанры")
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 200L) // Preset row ("Все подборки")
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 150L) // "Новые серии"
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 150L) // "Популярные российские"
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 300L)
+        composeRule.onNodeWithText("Популярные российские (18)").assertIsDisplayed()
+        composeRule.onNodeWithText("РусСериалСетка 1").assertIsDisplayed()
+
+        // 3. Verify "Шоу" header scroll-back when scrolling down and back up!
+        composeRule.runOnIdle {
+            vm.selectSection(com.k1romusic.limio.model.NavSection.SHOWS)
+            setVmState("_isLoadingSection", false)
+        }
+        composeRule.mainClock.advanceTimeBy(350L)
+        composeRule.onNodeWithText("Шоу").assertIsDisplayed()
+        repeat(3) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 300L) }
+        repeat(3) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 300L) }
+        composeRule.onNodeWithText("Шоу").assertIsDisplayed()
+        val showsHeaderY = composeRule.onNodeWithText("Шоу").fetchSemanticsNode().positionInRoot.y
+        assertTrue("Expected Шоу header fully visible at top (y >= 0), got y=$showsHeaderY", showsHeaderY >= 0f)
+
+        // 4. Open sidebar Curtain -> verify dedicated "Дорамы" section is in menu -> open "Дорамы"!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 300L)
+        composeRule.onNodeWithText("Дорамы").assertIsDisplayed()
+        // From "Шоу", press UP once to reach "Дорамы" and press OK!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 150L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 350L)
+        assertEquals(com.k1romusic.limio.model.NavSection.DORAMAS, vm.activeSection.value)
+        composeRule.onNodeWithText("Главные дорамы сейчас").assertIsDisplayed()
+        composeRule.onNodeWithText("Корея").assertIsDisplayed()
+
+        // 5. Regression check: navigate DOWN in Curtain all the way through MEMC -> Тёмная тема -> Зима,
+        // and verify pressing UP climbs smoothly right back up to "Сериалы" without ever getting trapped!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 300L)
+        // Currently on DORAMAS (index 6 of 11). Press DOWN 7 times to reach bottom footer row ("Зима")
+        repeat(8) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 100L) }
+        // From bottom footer row (atmoIdx), press UP back to SERIES (index 5):
+        // totalRows is 14 if showMemcToggle else 13 -> atmoIdx is (totalRows - 1). Steps UP to index 5 = (totalRows - 1 - 5).
+        val showMemc = vm.tvCapabilities.value.showMemcControls
+        val stepsUpToSeries = (if (showMemc) 14 else 13) - 1 - com.k1romusic.limio.model.NavSection.SERIES.ordinal
+        repeat(stepsUpToSeries) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 100L) }
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 350L)
+        assertEquals(com.k1romusic.limio.model.NavSection.SERIES, vm.activeSection.value)
+
+        // 6. Regression check: LIVE_TV category chips ("Все" / "Музыка" / "Развлекательные") -> DOWN enters channels!
+        composeRule.runOnIdle {
+            setVmState(
+                "_tvChannels",
+                listOf(
+                    com.k1romusic.limio.model.TvChannel(
+                        id = "ch1",
+                        name = "Первый тестовый",
+                        category = "Развлекательные",
+                        logoUrl = "",
+                        streamUrls = listOf("https://test.example/ch1.m3u8")
+                    ),
+                    com.k1romusic.limio.model.TvChannel(
+                        id = "ch2",
+                        name = "Музыка ТВ HD",
+                        category = "Музыка",
+                        logoUrl = "",
+                        streamUrls = listOf("https://test.example/ch2.m3u8")
+                    )
+                )
+            )
+            setVmState("_isLoadingTv", false)
+            vm.selectSection(com.k1romusic.limio.model.NavSection.LIVE_TV)
+            cancelVmJob("tvLoadJob")
+            setVmState("_isLoadingTv", false)
+        }
+        composeRule.mainClock.advanceTimeBy(350L)
+        composeRule.onNodeWithText("Музыка ТВ HD").assertIsDisplayed()
+        // Move UP to category bar ("Все"), move RIGHT twice to "Музыка", press OK to filter, then DOWN onto channel & OK!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 150L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 120L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 120L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 200L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 200L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
+        assertTrue(
+            "Expected DPAD_DOWN from Live TV category chip + OK to launch channel playback",
+            vm.currentRoute.value is com.k1romusic.limio.ui.ScreenRoute.Player
+        )
+
+        // 7. Regression check: External 1080p SDR TV Box (HDMI_BOX_TO_TV) displays honest "MEMC · не поддерживается"
+        // in the SlidingGlassCurtain instead of misleading active MEMC toggles!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_BACK, advanceMs = 250L)
+        composeRule.runOnIdle {
+            setVmState(
+                "_tvCapabilities",
+                vm.tvCapabilities.value.copy(
+                    deviceModel = "W2 slimBOXtv",
+                    displayWidth = 1920,
+                    displayHeight = 1080,
+                    supportsDolbyVision = false,
+                    supportsHdr10Plus = false,
+                    supportsHdr10 = false,
+                    supportsHlg = false,
+                    memcSupport = MemcSupportKind.HDMI_BOX_TO_TV,
+                    tvSystemMemcLevel = -1
+                )
+            )
+            vm.selectSection(com.k1romusic.limio.model.NavSection.MOVIES)
+            setVmState("_isLoadingSection", false)
+        }
+        composeRule.mainClock.advanceTimeBy(300L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 300L)
+        composeRule.onNodeWithText("MEMC · не поддерживается").assertIsDisplayed()
+    }
+
+    @Test
+    fun autoAdvancesNextEpisodeOnOkPressAndCountdown() {
+        composeRule.mainClock.autoAdvance = false
+
+        val ep1 = EpisodeItem(1, 1, "Первая серия", "", "", "2025-01-10", 50, 8.6, true)
+        val ep2 = EpisodeItem(1, 2, "Вторая серия", "", "", "2025-01-17", 52, 8.9, true)
+        val ep3 = EpisodeItem(1, 3, "Третья серия", "", "", "2025-01-24", 49, 9.1, true)
+        val episodes = listOf(ep1, ep2, ep3)
+
+        val activeEpState = androidx.compose.runtime.mutableIntStateOf(1)
+        var switchedHistory = emptyList<Int>()
+
+        composeRule.setContent {
+            val activeEp = activeEpState.intValue
+            val req = PlaybackRequest(
+                mediaKey = "tv:95396",
+                mediaId = 95396,
+                mediaType = "tv",
+                title = "Разделение",
+                subtitle = "Сезон 1 · Серия $activeEp",
+                originalTitle = "Severance",
+                posterUrl = "",
+                backdropUrl = "",
+                year = "2025",
+                rating = 8.9,
+                imdbId = "",
+                seasonNumber = 1,
+                episodeNumber = activeEp,
+                episodeTitle = episodes.first { it.episodeNumber == activeEp }.name,
+                seasonEpisodes = episodes,
+                streamUrl = "",
+                // Start inside end-credits outro window so Next Episode prompt & auto-countdown engage immediately
+                startPositionMs = 2_710_000L,
+                selectedStudio = "Red Head Sound",
+                selectedAudioFormat = "5.1",
+                embeddedSkips = listOf(SkipSegment("outro", 2_700_000L, 2_820_000L))
+            )
+            LimioPlayerScreen(
+                request = req,
+                motionMode = MotionMode.MEMC_AUTO,
+                onCycleMotionMode = {},
+                onSaveProgress = { _, _, _, _ -> },
+                onSwitchEpisode = { next, _ ->
+                    switchedHistory = switchedHistory + next.episodeNumber
+                    activeEpState.intValue = next.episodeNumber
+                },
+                onClose = {}
+            )
+        }
+
+        composeRule.mainClock.advanceTimeBy(300L)
+        // 1. Prompt appears with countdown ("Следующая серия (8) · OK") -> pressing OK switches immediately to Episode 2!
+        composeRule.onNodeWithText("Следующая серия (8) · OK").assertIsDisplayed()
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 300L)
+        assertEquals(2, activeEpState.intValue)
+        assertEquals(listOf(2), switchedHistory)
+
+        // 2. On Episode 2, don't press any remote button -> wait out the 8-second countdown and verify auto-advance to Episode 3!
+        composeRule.onNodeWithText("Следующая серия (8) · OK").assertIsDisplayed()
+        repeat(9) {
+            composeRule.mainClock.advanceTimeBy(1_050L)
+        }
+        assertEquals(3, activeEpState.intValue)
+        assertEquals(listOf(2, 3), switchedHistory)
+    }
 }

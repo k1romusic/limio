@@ -14,6 +14,13 @@ import org.json.JSONObject
  */
 object SkipIntroRepository {
 
+    fun fromEmbedded(embeddedSkips: List<SkipSegment>): EpisodeSkipSegments = EpisodeSkipSegments(
+        intro = embeddedSkips.firstOrNull { it.kind == "intro" && it.endMs > it.startMs },
+        recap = embeddedSkips.firstOrNull { it.kind == "recap" && it.endMs > it.startMs },
+        outro = embeddedSkips.firstOrNull { it.kind == "outro" && it.endMs > it.startMs },
+        adRanges = embeddedSkips.filter { it.kind == "ads" && it.endMs > it.startMs }
+    )
+
     suspend fun resolveSegments(
         imdbId: String,
         isSeries: Boolean,

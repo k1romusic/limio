@@ -21,6 +21,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,7 +39,11 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -46,6 +52,7 @@ import androidx.compose.material.icons.rounded.AcUnit
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LiveTv
@@ -67,8 +74,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -94,6 +104,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.k1romusic.limio.BuildConfig
 import com.k1romusic.limio.model.AtmosphereTheme
+import com.k1romusic.limio.model.CatalogFilterCatalog
 import com.k1romusic.limio.model.MediaCard
 import com.k1romusic.limio.model.MotionMode
 import com.k1romusic.limio.model.NavSection
@@ -101,6 +112,7 @@ import com.k1romusic.limio.model.TvChannel
 import com.k1romusic.limio.update.UpdateUiState
 import com.k1romusic.limio.util.LimioLogger
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -108,6 +120,18 @@ import java.util.Locale
 @Composable
 fun LimioBrowseRoot(vm: LimioViewModel) {
     val activeSection by vm.activeSection.collectAsState()
+    val rows by vm.rows.collectAsState()
+    val isLoadingSection by vm.isLoadingSection.collectAsState()
+    val catalogPresetId by vm.catalogPresetId.collectAsState()
+    val catalogGenreId by vm.catalogGenreId.collectAsState()
+    val filteredCatalogCards by vm.filteredCatalogCards.collectAsState()
+    val isLoadingFilteredCatalog by vm.isLoadingFilteredCatalog.collectAsState()
+    val tvChannels by vm.tvChannels.collectAsState()
+    val isLoadingTv by vm.isLoadingTv.collectAsState()
+    val isSearching by vm.isSearching.collectAsState()
+    val searchResults by vm.searchResults.collectAsState()
+    val history by vm.storage.history.collectAsState()
+    val favorites by vm.storage.favorites.collectAsState()
     val isDark by vm.storage.isDarkTheme.collectAsState()
     val atmosphereTheme by vm.storage.atmosphereTheme.collectAsState()
     val motionMode by vm.storage.motionMode.collectAsState()
@@ -118,12 +142,14 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
     val context = LocalContext.current
 
     var curtainOpen by rememberSaveable { mutableStateOf(false) }
-    var stageHasFocus by remember { mutableStateOf(false) }
+    var stageChildHasFocus by remember(activeSection) { mutableStateOf(false) }
+    var focusRetryTick by remember { mutableIntStateOf(0) }
+    val resumeStageFocus = remember { FocusRequester() }
     val stageFallbackFocus = remember { FocusRequester() }
     val emptyStageFocus = remember { FocusRequester() }
     val showUpdateModal = updateState.shouldShowPromptModal
 
-    BackHandler(enabled = showUpdateModal && !updateState.isDownloading) {
+    BackHandler(enabled = showUpdateModal && !updateState.isDownloading && !updateState.isInstallingSession) {
         vm.updateManager.dismissPromptForSession()
     }
 
@@ -131,14 +157,33 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
         curtainOpen = false
     }
 
-    LaunchedEffect(curtainOpen, showUpdateModal, stageHasFocus) {
-        if (!curtainOpen && !showUpdateModal && !stageHasFocus) {
-            delay(90)
-            if (!stageHasFocus) {
-                runCatching { stageFallbackFocus.requestFocus() }.onFailure {
-                    runCatching { emptyStageFocus.requestFocus() }
-                }
+    val firstRowId = rows.firstOrNull()?.id.orEmpty()
+    val contentSignature =
+        "$activeSection|$isLoadingSection|$firstRowId|${rows.size}|$catalogPresetId|$catalogGenreId|$isLoadingFilteredCatalog|${filteredCatalogCards.size}|$isLoadingTv|${tvChannels.size}|$isSearching|${searchResults.size}|${history.size}|${favorites.size}"
+
+    LaunchedEffect(curtainOpen, showUpdateModal, contentSignature, stageChildHasFocus, focusRetryTick) {
+        if (curtainOpen || showUpdateModal || stageChildHasFocus) return@LaunchedEffect
+
+        for (attempt in 0 until 14) {
+            withFrameNanos { }
+            if (curtainOpen || showUpdateModal || stageChildHasFocus) return@LaunchedEffect
+
+            runCatching { resumeStageFocus.requestFocus() }
+            if (stageChildHasFocus) return@LaunchedEffect
+
+            runCatching { stageFallbackFocus.requestFocus() }
+            if (stageChildHasFocus) return@LaunchedEffect
+
+            if (attempt == 1) {
+                // Temporarily park on 1.dp leaf sibling ONLY while content is loading/attaching so DPAD_LEFT still opens curtain.
+                // Because emptyStageFocus is NOT inside Content Stage, stageChildHasFocus stays false until a real card is focused!
+                runCatching { emptyStageFocus.requestFocus() }
             }
+            delay(if (attempt < 4) 24L else 55L)
+        }
+
+        if (!stageChildHasFocus && !curtainOpen && !showUpdateModal) {
+            runCatching { emptyStageFocus.requestFocus() }
         }
     }
 
@@ -147,13 +192,56 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             .fillMaxSize()
             .background(palette.stageBg)
     ) {
-        // Full-width Content Stage (zero collapsed sidebar — 100% screen space!)
+        // 1.dp leaf fallback focus node (sibling, NEVER an ancestor of Content Stage — never traps 2D D-Pad focus!)
+        Box(
+            modifier = Modifier
+                .size(1.dp)
+                .focusProperties { canFocus = !curtainOpen && !showUpdateModal && !stageChildHasFocus }
+                .onPreviewKeyEvent { ev ->
+                    if (!curtainOpen && !showUpdateModal &&
+                        ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN
+                    ) {
+                        when (ev.nativeKeyEvent.keyCode) {
+                            AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
+                                curtainOpen = true
+                                true
+                            }
+                            AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
+                            AndroidKeyEvent.KEYCODE_DPAD_DOWN,
+                            AndroidKeyEvent.KEYCODE_DPAD_UP,
+                            AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+                            AndroidKeyEvent.KEYCODE_ENTER,
+                            AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                                runCatching { resumeStageFocus.requestFocus() }
+                                if (!stageChildHasFocus) {
+                                    runCatching { stageFallbackFocus.requestFocus() }
+                                }
+                                if (!stageChildHasFocus) {
+                                    focusManager.moveFocus(FocusDirection.Down) ||
+                                        focusManager.moveFocus(FocusDirection.Right) ||
+                                        focusManager.moveFocus(FocusDirection.Next)
+                                }
+                                if (!stageChildHasFocus) {
+                                    focusRetryTick++
+                                }
+                                true
+                            }
+                            else -> false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .focusRequester(emptyStageFocus)
+                .focusable()
+        )
+
+        // Full-width Content Stage (zero collapsed sidebar — 100% screen space, NO ancestor .focusable()!)
         // Pressing DPAD_LEFT when already at the leftmost item smoothly slides out the Glass Curtain!
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .focusProperties { canFocus = !curtainOpen && !showUpdateModal }
-                .onFocusChanged { stageHasFocus = it.hasFocus }
                 .onPreviewKeyEvent { ev ->
                     if (!curtainOpen && !showUpdateModal &&
                         ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
@@ -168,14 +256,20 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                         false
                     }
                 }
-                .focusRequester(emptyStageFocus)
-                .focusable()
         ) {
-            when (activeSection) {
-                NavSection.SEARCH -> SearchPane(vm, stageFallbackFocus)
-                NavSection.LIVE_TV -> LiveTvPane(vm, stageFallbackFocus)
-                NavSection.LIBRARY -> LibraryPane(vm, stageFallbackFocus)
-                else -> CatalogShelvesPane(vm, activeSection, stageFallbackFocus)
+            key(activeSection) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onFocusChanged { stageChildHasFocus = it.hasFocus }
+                ) {
+                    when (activeSection) {
+                        NavSection.SEARCH -> SearchPane(vm, stageFallbackFocus, resumeStageFocus)
+                        NavSection.LIVE_TV -> LiveTvPane(vm, stageFallbackFocus, resumeStageFocus)
+                        NavSection.LIBRARY -> LibraryPane(vm, stageFallbackFocus, resumeStageFocus)
+                        else -> CatalogShelvesPane(vm, activeSection, stageFallbackFocus, resumeStageFocus)
+                    }
+                }
             }
         }
 
@@ -203,16 +297,22 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             exit = slideOutHorizontally(tween(200, easing = FastOutSlowInEasing)) { -it } + fadeOut(tween(140))
         ) {
             SlidingGlassCurtain(
+                isOpen = curtainOpen,
                 activeSection = activeSection,
                 isDark = isDark,
                 atmosphereTheme = atmosphereTheme,
                 motionMode = motionMode,
                 showMemcToggle = tvCaps.showMemcControls,
+                hasHardwareMemcChip = tvCaps.hasHardwareMemcChip,
                 onSelect = { sec ->
                     vm.selectSection(sec)
                     curtainOpen = false
                 },
-                onCycleMotion = { vm.storage.cycleMotionMode() },
+                onCycleMotion = {
+                    if (tvCaps.hasHardwareMemcChip) {
+                        vm.storage.cycleMotionMode()
+                    }
+                },
                 onToggleTheme = { vm.storage.toggleTheme() },
                 onCycleAtmosphere = { vm.storage.cycleAtmosphere() },
                 onCloseCurtain = { curtainOpen = false }
@@ -224,7 +324,8 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             LimioUpdatePromptOverlay(
                 updateState = updateState,
                 onInstallNow = { vm.startOtaInstall(context) },
-                onDismiss = { vm.updateManager.dismissPromptForSession() }
+                onDismiss = { vm.updateManager.dismissPromptForSession() },
+                onSkipVersion = { vm.updateManager.skipCurrentReleaseVersion() }
             )
         }
     }
@@ -234,14 +335,17 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
 fun LimioUpdatePromptOverlay(
     updateState: UpdateUiState,
     onInstallNow: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onSkipVersion: (() -> Unit)? = null
 ) {
     val rel = updateState.availableRelease ?: return
+    val context = LocalContext.current
+    val currentVerName = remember(context) { com.k1romusic.limio.update.LimioUpdateManager.installedVersionName(context) }
     val primaryFocus = remember { FocusRequester() }
 
-    LaunchedEffect(rel.versionCode, updateState.isDownloading, updateState.awaitingInstallPermission) {
+    LaunchedEffect(rel.versionCode, updateState.isDownloading, updateState.isInstallingSession, updateState.awaitingInstallPermission) {
         withFrameNanos { }
-        if (!updateState.isDownloading) {
+        if (!updateState.isDownloading && !updateState.isInstallingSession) {
             runCatching { primaryFocus.requestFocus() }
         }
     }
@@ -275,20 +379,24 @@ fun LimioUpdatePromptOverlay(
             LimioBrandEmblem(size = 48.dp, withTitaniumTile = true)
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "Доступно обновление LIMIO v${rel.versionName}",
+                text = if (updateState.isDownloading || updateState.isInstallingSession) {
+                    "Автообновление LIMIO до v${rel.versionName}"
+                } else {
+                    "Доступно обновление LIMIO v${rel.versionName}"
+                },
                 color = Color(0xFFF8FAFC),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.ExtraBold
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "Установлена версия v${BuildConfig.VERSION_NAME}",
+                text = "Установлена версия v$currentVerName",
                 color = Color(0xFF7DD3FC),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold
             )
 
-            if (rel.changelog.isNotEmpty() && !updateState.isDownloading) {
+            if (rel.changelog.isNotEmpty() && !updateState.isDownloading && !updateState.isInstallingSession) {
                 Spacer(Modifier.height(14.dp))
                 Column(
                     verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -310,7 +418,17 @@ fun LimioUpdatePromptOverlay(
                 }
             }
 
-            if (updateState.isDownloading) {
+            if (updateState.isInstallingSession) {
+                Spacer(Modifier.height(18.dp))
+                LimioAppleProgressPill(width = 180.dp)
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "Устанавливаем обновление v${rel.versionName}…",
+                    color = Color(0xFFBAE6FD),
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            } else if (updateState.isDownloading) {
                 Spacer(Modifier.height(18.dp))
                 val pct = (updateState.downloadProgress * 100f).toInt().coerceIn(1, 100)
                 LinearProgressIndicator(
@@ -369,6 +487,12 @@ fun LimioUpdatePromptOverlay(
                             text = "Позже",
                             onClick = onDismiss
                         )
+                        if (onSkipVersion != null) {
+                            LimioActionButton(
+                                text = "Пропустить",
+                                onClick = onSkipVersion
+                            )
+                        }
                     }
                 }
             }
@@ -378,11 +502,13 @@ fun LimioUpdatePromptOverlay(
 
 @Composable
 private fun SlidingGlassCurtain(
+    isOpen: Boolean,
     activeSection: NavSection,
     isDark: Boolean,
     atmosphereTheme: AtmosphereTheme,
     motionMode: MotionMode,
     showMemcToggle: Boolean,
+    hasHardwareMemcChip: Boolean = true,
     onSelect: (NavSection) -> Unit,
     onCycleMotion: () -> Unit,
     onToggleTheme: () -> Unit,
@@ -391,19 +517,54 @@ private fun SlidingGlassCurtain(
 ) {
     val palette = LocalGlassPalette.current
     val shape = RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp)
-    val activeFocus = remember { FocusRequester() }
+    val navEntries = NavSection.entries
+    val footerCount = if (showMemcToggle) 3 else 2
+    val totalRows = navEntries.size + footerCount
+    val rowRequesters = remember(totalRows) { List(totalRows) { FocusRequester() } }
+    val drawerScrollState = rememberScrollState()
+    val activeNavIdx = navEntries.indexOf(activeSection).coerceAtLeast(0)
 
-    LaunchedEffect(Unit) {
-        delay(55)
-        runCatching { activeFocus.requestFocus() }
+    fun rowFocusModifier(idx: Int): Modifier = Modifier
+        .focusRequester(rowRequesters[idx])
+        .focusProperties {
+            if (idx > 0) up = rowRequesters[idx - 1]
+            if (idx < totalRows - 1) down = rowRequesters[idx + 1]
+        }
+        .onPreviewKeyEvent { ev ->
+            if (ev.nativeKeyEvent.action != AndroidKeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+            when (ev.nativeKeyEvent.keyCode) {
+                AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+                    if (idx > 0) {
+                        runCatching { rowRequesters[idx - 1].requestFocus() }
+                    }
+                    true
+                }
+                AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (idx < totalRows - 1) {
+                        runCatching { rowRequesters[idx + 1].requestFocus() }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+    LaunchedEffect(isOpen) {
+        if (isOpen) {
+            withFrameNanos { }
+            delay(30)
+            if (isOpen) {
+                runCatching { rowRequesters[activeNavIdx].requestFocus() }
+            }
+        }
     }
 
     Column(
-        verticalArrangement = Arrangement.SpaceBetween,
         modifier = Modifier
             .width(256.dp)
             .fillMaxHeight()
             .padding(vertical = 6.dp)
+            .focusProperties { canFocus = isOpen }
             .clip(shape)
             .background(palette.drawerBgExpanded, shape)
             .border(1.dp, palette.glassBorderBrush, shape)
@@ -444,46 +605,64 @@ private fun SlidingGlassCurtain(
             }
         }
 
-        Column(
-            verticalArrangement = Arrangement.spacedBy(1.dp),
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
-                .padding(vertical = 4.dp)
-                .verticalScroll(rememberScrollState())
+                .fillMaxWidth()
+                .padding(top = 4.dp)
         ) {
-            for (sec in NavSection.entries) {
-                val isCurrent = sec == activeSection
-                DrawerNavRow(
-                    title = sec.title,
-                    icon = iconForSection(sec),
-                    isSelected = isCurrent,
-                    modifier = if (isCurrent) Modifier.focusRequester(activeFocus) else Modifier,
-                    onClick = { onSelect(sec) }
-                )
-            }
-        }
+            Column(
+                verticalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = maxHeight)
+                    .verticalScroll(drawerScrollState)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    navEntries.forEachIndexed { idx, sec ->
+                        val isCurrent = sec == activeSection
+                        DrawerNavRow(
+                            title = sec.title,
+                            icon = iconForSection(sec),
+                            isSelected = isCurrent,
+                            modifier = rowFocusModifier(idx),
+                            onClick = { onSelect(sec) }
+                        )
+                    }
+                }
 
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (showMemcToggle) {
-                DrawerNavRow(
-                    title = motionMode.shortBadge,
-                    icon = Icons.Rounded.Speed,
-                    isSelected = motionMode != MotionMode.CINEMA_24P,
-                    onClick = onCycleMotion
-                )
+                Spacer(Modifier.height(6.dp))
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    var footerIdx = navEntries.size
+                    if (showMemcToggle) {
+                        val memcIdx = footerIdx++
+                        DrawerNavRow(
+                            title = if (hasHardwareMemcChip) motionMode.shortBadge else "MEMC · не поддерживается",
+                            icon = Icons.Rounded.Speed,
+                            isSelected = hasHardwareMemcChip && motionMode != MotionMode.CINEMA_24P,
+                            modifier = rowFocusModifier(memcIdx),
+                            onClick = onCycleMotion
+                        )
+                    }
+                    val themeIdx = footerIdx++
+                    DrawerNavRow(
+                        title = if (isDark) "Тёмная тема" else "Светлая тема",
+                        icon = if (isDark) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
+                        isSelected = false,
+                        modifier = rowFocusModifier(themeIdx),
+                        onClick = onToggleTheme
+                    )
+                    val atmoIdx = footerIdx
+                    DrawerNavRow(
+                        title = atmosphereTheme.menuLabel,
+                        icon = Icons.Rounded.AcUnit,
+                        isSelected = atmosphereTheme != AtmosphereTheme.NONE,
+                        modifier = rowFocusModifier(atmoIdx),
+                        onClick = onCycleAtmosphere
+                    )
+                }
             }
-            DrawerNavRow(
-                title = if (isDark) "Тёмная тема" else "Светлая тема",
-                icon = if (isDark) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
-                isSelected = false,
-                onClick = onToggleTheme
-            )
-            DrawerNavRow(
-                title = atmosphereTheme.menuLabel,
-                icon = Icons.Rounded.AcUnit,
-                isSelected = atmosphereTheme != AtmosphereTheme.NONE,
-                onClick = onCycleAtmosphere
-            )
         }
     }
 }
@@ -554,6 +733,7 @@ private fun iconForSection(section: NavSection): ImageVector = when (section) {
     NavSection.ANNOUNCEMENTS -> Icons.Rounded.NotificationsActive
     NavSection.MOVIES -> Icons.Rounded.Movie
     NavSection.SERIES -> Icons.Rounded.Tv
+    NavSection.DORAMAS -> Icons.Rounded.Favorite
     NavSection.SHOWS -> Icons.Rounded.TheaterComedy
     NavSection.ANIMATION -> Icons.Rounded.AutoAwesome
     NavSection.LIVE_TV -> Icons.Rounded.LiveTv
@@ -561,17 +741,121 @@ private fun iconForSection(section: NavSection): ImageVector = when (section) {
 }
 
 @Composable
+private fun CatalogFilterChip(
+    text: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+
+    val bg = when {
+        focused -> palette.focusFill
+        selected -> palette.accentFill
+        else -> if (palette.isDark) Color(0x16FFFFFF) else Color(0xCCFFFFFF)
+    }
+    val fg = when {
+        focused -> palette.focusText
+        selected -> palette.accentSky
+        else -> palette.textSecondary
+    }
+    val borderCol = when {
+        focused -> palette.focusBorder
+        selected -> palette.accentSky.copy(alpha = 0.72f)
+        else -> palette.glassSubtleBorder
+    }
+
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(11.dp),
+        border = BorderStroke(if (focused) 1.8.dp else 1.dp, borderCol),
+        modifier = modifier
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 12.2.sp,
+            fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
 private fun CatalogShelvesPane(
     vm: LimioViewModel,
     section: NavSection,
-    stageFallbackFocus: FocusRequester
+    stageFallbackFocus: FocusRequester,
+    resumeStageFocus: FocusRequester
 ) {
     val palette = LocalGlassPalette.current
     val rows by vm.rows.collectAsState()
     val isLoading by vm.isLoadingSection.collectAsState()
+    val selectedPresetId by vm.catalogPresetId.collectAsState()
+    val selectedGenreId by vm.catalogGenreId.collectAsState()
+    val filteredCards by vm.filteredCatalogCards.collectAsState()
+    val isLoadingFiltered by vm.isLoadingFilteredCatalog.collectAsState()
     val history by vm.storage.history.collectAsState()
+    val columnState = rememberLazyListState()
+    val historyRowState = rememberLazyListState()
+    var rememberedKey by remember(section) {
+        mutableStateOf(vm.getRememberedBrowseFocusKey(section))
+    }
 
-    if (isLoading && rows.isEmpty()) {
+    // Top-header scroll lock: whenever focus returns to the topmost focusable row (or filter bar / hero banner),
+    // smoothly reveal 100% of the section header & subtitle at (0, 0) so the header never stays cropped off-screen!
+    var topRegionFocused by remember(section) { mutableStateOf(false) }
+    var topRegionFocusTick by remember(section) { mutableIntStateOf(0) }
+    var focusedLazyItemIndex by remember(section) { mutableIntStateOf(-1) }
+    var focusedLazyItemTick by remember(section) { mutableIntStateOf(0) }
+
+    LaunchedEffect(topRegionFocused, topRegionFocusTick) {
+        if (topRegionFocused) {
+            withFrameNanos { }
+            if (columnState.firstVisibleItemIndex != 0 || columnState.firstVisibleItemScrollOffset != 0) {
+                columnState.scrollToItem(0, 0)
+            }
+            delay(65)
+            if (topRegionFocused && (columnState.firstVisibleItemIndex != 0 || columnState.firstVisibleItemScrollOffset != 0)) {
+                columnState.scrollToItem(0, 0)
+            }
+        }
+    }
+
+    // Also ensure that when scrolling UP to any intermediate shelf row k > 0, its shelf title Text above the cards isn't clipped!
+    LaunchedEffect(focusedLazyItemIndex, focusedLazyItemTick) {
+        val targetIdx = focusedLazyItemIndex
+        if (!topRegionFocused && targetIdx > 0) {
+            withFrameNanos { }
+            if (columnState.firstVisibleItemIndex == targetIdx && columnState.firstVisibleItemScrollOffset > 0) {
+                columnState.scrollToItem(targetIdx, 0)
+            }
+        }
+    }
+
+    fun recordFocus(itemKey: String, isTopRegion: Boolean, lazyItemIdx: Int = -1) {
+        rememberedKey = itemKey
+        vm.rememberBrowseFocusKey(section, itemKey)
+        topRegionFocused = isTopRegion
+        if (isTopRegion) {
+            topRegionFocusTick++
+        } else if (lazyItemIdx > 0) {
+            focusedLazyItemIndex = lazyItemIdx
+            focusedLazyItemTick++
+        }
+    }
+
+    val supportsFilters = section.supportsCatalogFilters
+    val isFilteredMode = supportsFilters && (selectedPresetId != "all" || selectedGenreId.isNotBlank())
+    val presets = remember(section) { CatalogFilterCatalog.presetsFor(section) }
+    val genres = remember(section) { CatalogFilterCatalog.genresFor(section) }
+
+    if (!isFilteredMode && isLoading && rows.isEmpty()) {
         val loadingMsg = if (section == NavSection.HOME) {
             "Подключаем кинозал и 4K витрину…"
         } else {
@@ -584,108 +868,356 @@ private fun CatalogShelvesPane(
         return
     }
 
+    if (!isFilteredMode && !isLoading && rows.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 40.dp, vertical = 26.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "Не удалось загрузить раздел «${section.title}»",
+                    color = palette.textPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Проверьте подключение к интернету или нажмите кнопку ниже для повторной загрузки.",
+                    color = palette.textSecondary,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(16.dp))
+                LimioActionButton(
+                    text = "Обновить раздел",
+                    primary = true,
+                    modifier = Modifier.focusRequester(stageFallbackFocus),
+                    onClick = { vm.reloadCurrentSection() }
+                )
+            }
+        }
+        return
+    }
+
     val heroCard = if (section == NavSection.HOME || section == NavSection.ANNOUNCEMENTS || section == NavSection.TRAILERS) {
         rows.firstOrNull()?.items?.firstOrNull { it.backdropUrl.isNotBlank() }
     } else null
 
-    LaunchedEffect(rows.firstOrNull()?.id, section) {
-        delay(100)
-        runCatching { stageFallbackFocus.requestFocus() }
-    }
+    val historyItems = if (!isFilteredMode && section == NavSection.HOME) history.take(15) else emptyList()
+    val hasHistoryRow = historyItems.isNotEmpty()
+    val firstCatalogRowLazyIndex = 1 + (if (hasHistoryRow) 1 else 0)
+    val topVisLazyIdx = columnState.firstVisibleItemIndex
 
-    LazyColumn(
-        contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 26.dp, bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(22.dp),
-        modifier = Modifier.fillMaxSize()
-    ) {
-        if (heroCard != null) {
-            item {
-                FeaturedSpotlightBanner(
-                    card = heroCard,
-                    sectionSubtitle = section.subtitle,
-                    actionLabel = if (section == NavSection.TRAILERS) "🎬 Смотреть трейлер" else "▶ Смотреть",
-                    buttonFocusRequester = stageFallbackFocus,
-                    onOpen = {
-                        if (section == NavSection.TRAILERS) {
-                            vm.playBestTrailerForCard(heroCard)
-                        } else {
-                            vm.openDetails(heroCard.mediaType, heroCard.id)
-                        }
-                    }
-                )
-            }
-        } else {
-            item {
-                Column {
-                    Text(
-                        text = section.title,
-                        color = palette.textPrimary,
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                    Text(
-                        text = section.subtitle,
-                        color = palette.textSecondary,
-                        fontSize = 13.sp
-                    )
-                }
-            }
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val innerWidth = (maxWidth - 80.dp).coerceAtLeast(300.dp)
+        val gridCols = ((innerWidth + 14.dp) / 148.dp).toInt().coerceIn(2, 6)
+        val gridCardWidth = (innerWidth - 14.dp * (gridCols - 1)) / gridCols
+        val filteredChunks = remember(filteredCards, gridCols) {
+            if (filteredCards.isEmpty()) emptyList() else filteredCards.chunked(gridCols)
         }
 
-        if (section == NavSection.HOME && history.isNotEmpty()) {
-            item {
-                Column {
-                    Text(
-                        text = "Продолжить просмотр",
-                        color = palette.accentSky,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
+        val heroIsFallback = !isFilteredMode && heroCard != null && topVisLazyIdx == 0
+        val historyIsFallback = !isFilteredMode && !heroIsFallback && hasHistoryRow && topVisLazyIdx <= 1
+        val fallbackCatalogRowIndex = if (!isFilteredMode && !heroIsFallback && !historyIsFallback && rows.isNotEmpty()) {
+            (topVisLazyIdx - firstCatalogRowLazyIndex).coerceIn(0, rows.lastIndex)
+        } else -1
+
+        val filterChipIsFallback = isFilteredMode && filteredChunks.isEmpty()
+        val fallbackFilteredChunkIndex = if (isFilteredMode && filteredChunks.isNotEmpty()) {
+            // Item 0 = header+filters, Item 1 = filter summary title, Items 2..N = grid rows
+            (topVisLazyIdx - 2).coerceIn(0, filteredChunks.lastIndex)
+        } else -1
+
+        LazyColumn(
+            state = columnState,
+            contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 20.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (heroCard != null) {
+                item(key = "hero_banner") {
+                    val heroFocusKey = "hero_${heroCard.mediaKey}"
+                    val btnMod = Modifier
+                        .then(if (rememberedKey == heroFocusKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .then(if (heroIsFallback) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                        .onFocusChanged { if (it.isFocused) recordFocus(heroFocusKey, isTopRegion = true, lazyItemIdx = 0) }
+
+                    FeaturedSpotlightBanner(
+                        card = heroCard,
+                        sectionSubtitle = section.subtitle,
+                        actionLabel = if (section == NavSection.TRAILERS) "🎬 Смотреть трейлер" else "▶ Смотреть",
+                        buttonModifier = btnMod,
+                        onOpen = {
+                            if (section == NavSection.TRAILERS) {
+                                vm.playBestTrailerForCard(heroCard)
+                            } else {
+                                vm.openDetails(heroCard.mediaType, heroCard.id)
+                            }
+                        }
                     )
-                    Spacer(Modifier.height(10.dp))
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                }
+            } else {
+                item(key = "section_header") {
+                    Column {
+                        Text(
+                            text = section.title,
+                            color = palette.textPrimary,
+                            fontSize = 25.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = section.subtitle,
+                            color = palette.textSecondary,
+                            fontSize = 12.5.sp
+                        )
+
+                        if (supportsFilters) {
+                            Spacer(Modifier.height(10.dp))
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                items(presets, key = { "preset_${it.id}" }) { preset ->
+                                    val chipKey = "chip_preset_${preset.id}"
+                                    val isSel = selectedPresetId == preset.id
+                                    CatalogFilterChip(
+                                        text = preset.label,
+                                        selected = isSel,
+                                        modifier = Modifier
+                                            .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                            .then(if (filterChipIsFallback && isSel) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                                            .onFocusChanged {
+                                                if (it.isFocused) recordFocus(chipKey, isTopRegion = true, lazyItemIdx = 0)
+                                            },
+                                        onClick = { vm.selectCatalogPreset(preset.id) }
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(6.dp))
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                items(genres, key = { "genre_${it.id.ifEmpty { "all" }}" }) { genre ->
+                                    val chipKey = "chip_genre_${genre.id.ifEmpty { "all" }}"
+                                    val isSel = selectedGenreId == genre.id
+                                    CatalogFilterChip(
+                                        text = genre.label,
+                                        selected = isSel,
+                                        modifier = Modifier
+                                            .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                            .onFocusChanged {
+                                                if (it.isFocused) recordFocus(chipKey, isTopRegion = true, lazyItemIdx = 0)
+                                            },
+                                        onClick = { vm.selectCatalogGenre(genre.id) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isFilteredMode) {
+                val activePresetLabel = presets.firstOrNull { it.id == selectedPresetId }?.label.orEmpty()
+                val activeGenreLabel = genres.firstOrNull { it.id == selectedGenreId }?.label.orEmpty()
+                val summaryTitle = buildList {
+                    if (selectedPresetId != "all" && activePresetLabel.isNotBlank()) add(activePresetLabel)
+                    if (selectedGenreId.isNotBlank() && activeGenreLabel.isNotBlank()) add(activeGenreLabel)
+                }.joinToString("  ·  ").ifBlank { section.title }
+
+                item(key = "filtered_summary_bar") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        items(history.take(15), key = { it.mediaKey }) { entry ->
-                            ContinueWatchingCard(
-                                entry = entry,
-                                onClick = { vm.openDetails(entry.mediaType, entry.id) }
+                        Text(
+                            text = if (filteredCards.isNotEmpty()) "$summaryTitle (${filteredCards.size})" else summaryTitle,
+                            color = palette.accentSky,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        CatalogFilterChip(
+                            text = "✕ Сбросить фильтры",
+                            selected = false,
+                            modifier = Modifier
+                                .then(if (rememberedKey == "chip_reset_filters") Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                .onFocusChanged {
+                                    if (it.isFocused) recordFocus("chip_reset_filters", isTopRegion = true, lazyItemIdx = 1)
+                                },
+                            onClick = { vm.resetCatalogFilters() }
+                        )
+                    }
+                }
+
+                if (isLoadingFiltered && filteredChunks.isEmpty()) {
+                    item(key = "filtered_loading") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(220.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                LimioAppleProgressPill(width = 160.dp)
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    text = "Подбираем: $summaryTitle…",
+                                    color = palette.textSecondary,
+                                    fontSize = 13.5.sp
+                                )
+                            }
+                        }
+                    }
+                } else if (!isLoadingFiltered && filteredChunks.isEmpty()) {
+                    item(key = "filtered_empty") {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 32.dp)
+                        ) {
+                            Text(
+                                text = "По выбранным фильтрам ничего не найдено",
+                                color = palette.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            LimioActionButton(
+                                text = "Показать все подборки",
+                                primary = true,
+                                onClick = { vm.resetCatalogFilters() }
                             )
                         }
                     }
+                } else {
+                    itemsIndexed(
+                        filteredChunks,
+                        key = { rIdx, chunk -> "fgrid_${rIdx}_${chunk.first().mediaKey}" }
+                    ) { chunkIdx, rowCards ->
+                        val isTopGridRow = chunkIdx == 0
+                        val lazyIdx = 2 + chunkIdx
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            rowCards.forEachIndexed { colIdx, card ->
+                                val itemKey = "flt_${card.mediaKey}"
+                                val isFallbackCard = chunkIdx == fallbackFilteredChunkIndex && colIdx == 0
+                                PosterMediaCard(
+                                    card = card,
+                                    width = gridCardWidth,
+                                    modifier = Modifier
+                                        .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                        .then(if (isFallbackCard) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                                        .onFocusChanged {
+                                            if (it.isFocused) {
+                                                recordFocus(itemKey, isTopRegion = isTopGridRow, lazyItemIdx = lazyIdx)
+                                            }
+                                        },
+                                    onClick = { vm.openDetails(card.mediaType, card.id) }
+                                )
+                            }
+                        }
+                    }
                 }
-            }
-        }
+            } else {
+                if (hasHistoryRow) {
+                    item(key = "continue_watching_row") {
+                        val fallbackHistIdx = historyRowState.firstVisibleItemIndex.coerceIn(0, historyItems.lastIndex)
+                        val isTopWhenNoHero = heroCard == null
+                        Column {
+                            Text(
+                                text = "Продолжить просмотр",
+                                color = palette.accentSky,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            LazyRow(
+                                state = historyRowState,
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                itemsIndexed(historyItems, key = { _, it -> it.mediaKey }) { idx, entry ->
+                                    val itemKey = "hist_${entry.mediaKey}"
+                                    val cardMod = Modifier
+                                        .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                        .then(if (historyIsFallback && idx == fallbackHistIdx) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                                        .onFocusChanged {
+                                            if (it.isFocused) {
+                                                recordFocus(itemKey, isTopRegion = isTopWhenNoHero, lazyItemIdx = 1)
+                                            }
+                                        }
 
-        items(rows, key = { it.id }) { row ->
-            val isFirstRowWithoutHero = heroCard == null && row.id == rows.firstOrNull()?.id
-            Column {
-                Text(
-                    text = row.title,
-                    color = palette.textPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(Modifier.height(10.dp))
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    items(row.items, key = { "${row.id}_${it.mediaKey}" }) { card ->
-                        val isAnchor = isFirstRowWithoutHero && card.mediaKey == row.items.firstOrNull()?.mediaKey
-                        val anchorMod = if (isAnchor) Modifier.focusRequester(stageFallbackFocus) else Modifier
-                        if (section == NavSection.TRAILERS) {
-                            WidescreenTrailerMediaCard(
-                                card = card,
-                                modifier = anchorMod,
-                                onClick = { vm.playBestTrailerForCard(card) }
-                            )
-                        } else {
-                            PosterMediaCard(
-                                card = card,
-                                modifier = anchorMod,
-                                onClick = { vm.openDetails(card.mediaType, card.id) }
-                            )
+                                    ContinueWatchingCard(
+                                        entry = entry,
+                                        modifier = cardMod,
+                                        onClick = { vm.openDetails(entry.mediaType, entry.id) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                itemsIndexed(rows, key = { _, row -> row.id }) { rowIndex, row ->
+                    val rowState = rememberLazyListState()
+                    val isFallbackRow = rowIndex == fallbackCatalogRowIndex && row.items.isNotEmpty()
+                    val fallbackCardIdx = if (isFallbackRow) {
+                        rowState.firstVisibleItemIndex.coerceIn(0, row.items.lastIndex)
+                    } else -1
+                    // Whenever heroCard is absent (Фильмы, Сериалы, Дорамы, Шоу, Мульт и Аниме),
+                    // focusing Row 0 snaps LazyColumn cleanly back to (0, 0) so the page header + subtitle + filter chips are 100% visible!
+                    val rowRevealsPageHeader = heroCard == null && !hasHistoryRow && rowIndex == 0
+                    val thisRowLazyIdx = firstCatalogRowLazyIndex + rowIndex
+
+                    Column {
+                        Text(
+                            text = row.title,
+                            color = palette.textPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        LazyRow(
+                            state = rowState,
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            itemsIndexed(row.items, key = { _, it -> "${row.id}_${it.mediaKey}" }) { cardIdx, card ->
+                                val itemKey = "${row.id}_${card.mediaKey}"
+                                val anchorMod = Modifier
+                                    .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                    .then(if (isFallbackRow && cardIdx == fallbackCardIdx) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                                    .onFocusChanged {
+                                        if (it.isFocused) {
+                                            recordFocus(
+                                                itemKey = itemKey,
+                                                isTopRegion = rowRevealsPageHeader,
+                                                lazyItemIdx = thisRowLazyIdx
+                                            )
+                                        }
+                                    }
+
+                                if (section == NavSection.TRAILERS) {
+                                    WidescreenTrailerMediaCard(
+                                        card = card,
+                                        modifier = anchorMod,
+                                        onClick = { vm.playBestTrailerForCard(card) }
+                                    )
+                                } else {
+                                    PosterMediaCard(
+                                        card = card,
+                                        modifier = anchorMod,
+                                        onClick = { vm.openDetails(card.mediaType, card.id) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -699,7 +1231,7 @@ private fun FeaturedSpotlightBanner(
     card: MediaCard,
     sectionSubtitle: String,
     actionLabel: String = "▶ Смотреть",
-    buttonFocusRequester: FocusRequester? = null,
+    buttonModifier: Modifier = Modifier,
     onOpen: () -> Unit
 ) {
     val palette = LocalGlassPalette.current
@@ -761,9 +1293,7 @@ private fun FeaturedSpotlightBanner(
                 LimioActionButton(
                     text = actionLabel,
                     primary = true,
-                    modifier = if (buttonFocusRequester != null) {
-                        Modifier.focusRequester(buttonFocusRequester)
-                    } else Modifier,
+                    modifier = buttonModifier,
                     onClick = onOpen
                 )
             }
@@ -772,12 +1302,25 @@ private fun FeaturedSpotlightBanner(
 }
 
 @Composable
-private fun SearchPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) {
+private fun SearchPane(
+    vm: LimioViewModel,
+    stageFallbackFocus: FocusRequester,
+    resumeStageFocus: FocusRequester
+) {
     val palette = LocalGlassPalette.current
     val query by vm.searchQuery.collectAsState()
     val results by vm.searchResults.collectAsState()
     val isSearching by vm.isSearching.collectAsState()
     var voiceStatusHint by remember { mutableStateOf("") }
+    val gridState = rememberLazyGridState()
+    var rememberedKey by remember {
+        mutableStateOf(vm.getRememberedBrowseFocusKey(NavSection.SEARCH))
+    }
+
+    fun recordFocus(itemKey: String) {
+        rememberedKey = itemKey
+        vm.rememberBrowseFocusKey(NavSection.SEARCH, itemKey)
+    }
 
     val voiceLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -840,7 +1383,10 @@ private fun SearchPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) {
             LimioActionButton(
                 text = "🎤 Голос",
                 primary = true,
-                modifier = Modifier.focusRequester(stageFallbackFocus),
+                modifier = Modifier
+                    .then(if (rememberedKey == "search_voice") Modifier.focusRequester(resumeStageFocus) else Modifier)
+                    .focusRequester(stageFallbackFocus)
+                    .onFocusChanged { if (it.isFocused) recordFocus("search_voice") },
                 onClick = {
                     val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -869,14 +1415,27 @@ private fun SearchPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) {
         }
 
         // Quick remote-friendly Russian letter strip so typing with TV remote takes seconds even without keyboard!
+        val firstSearchResultFocus = remember { FocusRequester() }
+        val firstAlphabetFocus = remember { FocusRequester() }
         Spacer(Modifier.height(10.dp))
         LazyRow(
             contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            items(quickRusAlphabet) { key ->
+            itemsIndexed(quickRusAlphabet) { idx, key ->
                 LimioActionButton(
                     text = key,
+                    modifier = Modifier
+                        .then(if (idx == 0) Modifier.focusRequester(firstAlphabetFocus) else Modifier)
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
+                                ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN &&
+                                results.isNotEmpty() && !isSearching
+                            ) {
+                                runCatching { firstSearchResultFocus.requestFocus() }
+                                true
+                            } else false
+                        },
                     onClick = {
                         when (key) {
                             "Пробел" -> vm.updateSearchQuery("$query ")
@@ -896,15 +1455,21 @@ private fun SearchPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) {
             }
         } else if (results.isNotEmpty()) {
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Adaptive(minSize = 144.dp),
                 contentPadding = PaddingValues(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(results, key = { it.mediaKey }) { card ->
+                gridItemsIndexed(results, key = { _, it -> it.mediaKey }) { idx, card ->
+                    val itemKey = "sr_${card.mediaKey}"
                     PosterMediaCard(
                         card = card,
+                        modifier = Modifier
+                            .then(if (idx == 0) Modifier.focusRequester(firstSearchResultFocus) else Modifier)
+                            .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                            .onFocusChanged { if (it.isFocused) recordFocus(itemKey) },
                         onClick = { vm.openDetails(card.mediaType, card.id) }
                     )
                 }
@@ -920,11 +1485,40 @@ private fun SearchPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) {
 }
 
 @Composable
-private fun LiveTvPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) {
+private fun LiveTvPane(
+    vm: LimioViewModel,
+    stageFallbackFocus: FocusRequester,
+    resumeStageFocus: FocusRequester
+) {
     val palette = LocalGlassPalette.current
     val channels by vm.tvChannels.collectAsState()
     val isLoading by vm.isLoadingTv.collectAsState()
     var selectedCategory by remember { mutableStateOf("Все") }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val activeCategoryFocus = remember { FocusRequester() }
+    val firstChannelFocus = remember { FocusRequester() }
+    var topChipsFocused by remember { mutableStateOf(false) }
+    var topChipsTick by remember { mutableIntStateOf(0) }
+    var rememberedKey by remember {
+        mutableStateOf(vm.getRememberedBrowseFocusKey(NavSection.LIVE_TV))
+    }
+
+    LaunchedEffect(topChipsFocused, topChipsTick) {
+        if (topChipsFocused) {
+            withFrameNanos { }
+            if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                listState.scrollToItem(0, 0)
+            }
+        }
+    }
+
+    fun recordFocus(itemKey: String, isTopChip: Boolean = false) {
+        rememberedKey = itemKey
+        vm.rememberBrowseFocusKey(NavSection.LIVE_TV, itemKey)
+        topChipsFocused = isTopChip
+        if (isTopChip) topChipsTick++
+    }
 
     val categories = remember(channels) {
         listOf("Все") + channels.map { it.category }.distinct()
@@ -934,54 +1528,137 @@ private fun LiveTvPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) {
         else channels.filter { it.category == selectedCategory }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(start = 40.dp, end = 40.dp, top = 26.dp, bottom = 24.dp)
-    ) {
-        Text(
-            text = "ТВ-каналы · Прямой эфир и телепрограмма",
-            color = palette.textPrimary,
-            fontSize = 24.sp,
-            fontWeight = FontWeight.ExtraBold
-        )
-        Spacer(Modifier.height(12.dp))
+    if (isLoading && channels.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 40.dp, vertical = 26.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(color = palette.accentSky)
+        }
+        return
+    }
 
-        if (categories.size > 1) {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(categories) { cat ->
+    if (!isLoading && filtered.isEmpty()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 40.dp, end = 40.dp, top = 26.dp, bottom = 24.dp)
+        ) {
+            Text(
+                text = "ТВ-каналы · Прямой эфир и телепрограмма",
+                color = palette.textPrimary,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "Список каналов сейчас недоступен",
+                        color = palette.textPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(12.dp))
                     LimioActionButton(
-                        text = cat,
-                        selected = selectedCategory == cat,
-                        onClick = { selectedCategory = cat }
+                        text = "Обновить список каналов",
+                        primary = true,
+                        modifier = Modifier.focusRequester(stageFallbackFocus),
+                        onClick = { vm.reloadLiveTvChannels() }
                     )
                 }
             }
-            Spacer(Modifier.height(14.dp))
+        }
+        return
+    }
+
+    // Item 0 in LazyColumn is tv_header; items 1..N are filtered channels
+    val firstVisibleChannelIdx = (listState.firstVisibleItemIndex - 1).coerceIn(0, filtered.lastIndex)
+
+    LazyColumn(
+        state = listState,
+        contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 26.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        item(key = "tv_header") {
+            Column {
+                Text(
+                    text = "ТВ-каналы · Прямой эфир и телепрограмма",
+                    color = palette.textPrimary,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                if (categories.size > 1) {
+                    Spacer(Modifier.height(12.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(categories, key = { it }) { cat ->
+                            val catKey = "cat_$cat"
+                            val isSelectedCat = selectedCategory == cat
+                            LimioActionButton(
+                                text = cat,
+                                selected = isSelectedCat,
+                                modifier = Modifier
+                                    .then(if (isSelectedCat) Modifier.focusRequester(activeCategoryFocus) else Modifier)
+                                    .then(if (rememberedKey == catKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                    .onFocusChanged { if (it.isFocused) recordFocus(catKey, isTopChip = true) }
+                                    .onPreviewKeyEvent { ev ->
+                                        if (ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
+                                            ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN &&
+                                            filtered.isNotEmpty()
+                                        ) {
+                                            scope.launch {
+                                                if (listState.firstVisibleItemIndex > 1) {
+                                                    listState.scrollToItem(0, 0)
+                                                    withFrameNanos { }
+                                                }
+                                                runCatching { firstChannelFocus.requestFocus() }
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                onClick = { selectedCategory = cat }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+            }
         }
 
-        if (isLoading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = palette.accentSky)
-            }
-        } else {
-            LazyColumn(
-                contentPadding = PaddingValues(vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                items(filtered, key = { it.id }) { ch ->
-                    val isFirst = ch.id == filtered.firstOrNull()?.id
-                    TvChannelRow(
-                        channel = ch,
-                        modifier = if (isFirst) Modifier.focusRequester(stageFallbackFocus) else Modifier,
-                        onClick = { vm.playTvChannel(ch) }
-                    )
-                }
-            }
+        itemsIndexed(filtered, key = { _, it -> it.id }) { idx, ch ->
+            val chKey = "ch_${ch.id}"
+            TvChannelRow(
+                channel = ch,
+                modifier = Modifier
+                    .then(if (idx == firstVisibleChannelIdx) Modifier.focusRequester(firstChannelFocus) else Modifier)
+                    .then(if (idx == firstVisibleChannelIdx) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                    .then(if (rememberedKey == chKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                    .onFocusChanged { if (it.isFocused) recordFocus(chKey, isTopChip = false) }
+                    .onPreviewKeyEvent { ev ->
+                        if (idx == 0 &&
+                            categories.size > 1 &&
+                            ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
+                            ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_UP
+                        ) {
+                            scope.launch {
+                                listState.scrollToItem(0, 0)
+                                withFrameNanos { }
+                                runCatching { activeCategoryFocus.requestFocus() }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                onClick = { vm.playTvChannel(ch) }
+            )
         }
     }
 }
@@ -996,17 +1673,21 @@ private fun TvChannelRow(
     var focused by remember { mutableStateOf(false) }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val shape = RoundedCornerShape(16.dp)
+    val fillBrush = remember(focused, palette) {
+        if (focused) Brush.verticalGradient(listOf(palette.focusFill, palette.focusFill))
+        else palette.glassCardFill
+    }
+    val borderBrush = remember(focused, palette) {
+        if (focused) Brush.linearGradient(listOf(palette.focusBorder, palette.focusBorder))
+        else palette.glassBorderBrush
+    }
 
-    Surface(
-        color = if (focused) palette.focusFill else Color.Transparent,
-        shape = shape,
-        border = BorderStroke(
-            width = if (focused) 2.dp else 1.dp,
-            color = if (focused) palette.focusBorder else palette.glassSubtleBorder
-        ),
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .then(if (!focused) Modifier.liquidGlassPanel(shape, palette) else Modifier)
+            .clip(shape)
+            .background(fillBrush, shape)
+            .border(if (focused) 2.dp else 1.dp, borderBrush, shape)
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
     ) {
@@ -1086,20 +1767,59 @@ private fun TvChannelRow(
 }
 
 @Composable
-private fun LibraryPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) {
+private fun LibraryPane(
+    vm: LimioViewModel,
+    stageFallbackFocus: FocusRequester,
+    resumeStageFocus: FocusRequester
+) {
     val palette = LocalGlassPalette.current
     val history by vm.storage.history.collectAsState()
     val favorites by vm.storage.favorites.collectAsState()
     val tvCaps by vm.tvCapabilities.collectAsState()
     val updateState by vm.updateManager.state.collectAsState()
     val context = LocalContext.current
+    val columnState = rememberLazyListState()
+    val historyRowState = rememberLazyListState()
+    val favRowState = rememberLazyListState()
+    var rememberedKey by remember {
+        mutableStateOf(vm.getRememberedBrowseFocusKey(NavSection.LIBRARY))
+    }
+    var topRegionFocused by remember { mutableStateOf(false) }
+    var topRegionFocusTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(topRegionFocused, topRegionFocusTick) {
+        if (topRegionFocused) {
+            withFrameNanos { }
+            if (columnState.firstVisibleItemIndex != 0 || columnState.firstVisibleItemScrollOffset != 0) {
+                columnState.scrollToItem(0, 0)
+            }
+            delay(65)
+            if (topRegionFocused && (columnState.firstVisibleItemIndex != 0 || columnState.firstVisibleItemScrollOffset != 0)) {
+                columnState.scrollToItem(0, 0)
+            }
+        }
+    }
+
+    fun recordFocus(itemKey: String, isTopRegion: Boolean) {
+        rememberedKey = itemKey
+        vm.rememberBrowseFocusKey(NavSection.LIBRARY, itemKey)
+        topRegionFocused = isTopRegion
+        if (isTopRegion) topRegionFocusTick++
+    }
+
+    val topVis = columnState.firstVisibleItemIndex
+    val historyIsFallback = history.isNotEmpty() && topVis <= 1
+    val favoritesIsFallback = !historyIsFallback && favorites.isNotEmpty() && topVis <= 2
+    val updateBtnIsFallback = !historyIsFallback && !favoritesIsFallback && topVis <= 4
+    val clearLogsIsFallback = !historyIsFallback && !favoritesIsFallback && !updateBtnIsFallback
 
     LazyColumn(
+        state = columnState,
         contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 26.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(26.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        item {
+        item(key = "lib_header") {
             Column {
                 Text(
                     text = "Моё · История просмотров и Избранное",
@@ -1115,7 +1835,7 @@ private fun LibraryPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) 
             }
         }
 
-        item {
+        item(key = "lib_history") {
             Column {
                 Text(
                     text = "Последнее, что вы смотрели (${history.size})",
@@ -1131,13 +1851,20 @@ private fun LibraryPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) 
                         fontSize = 14.sp
                     )
                 } else {
+                    val fallbackHistIdx = historyRowState.firstVisibleItemIndex.coerceIn(0, history.lastIndex)
                     LazyRow(
+                        state = historyRowState,
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        items(history, key = { it.mediaKey }) { entry ->
+                        itemsIndexed(history, key = { _, it -> it.mediaKey }) { idx, entry ->
+                            val itemKey = "lib_hist_${entry.mediaKey}"
                             ContinueWatchingCard(
                                 entry = entry,
+                                modifier = Modifier
+                                    .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                    .then(if (historyIsFallback && idx == fallbackHistIdx) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                                    .onFocusChanged { if (it.isFocused) recordFocus(itemKey, isTopRegion = true) },
                                 onClick = { vm.openDetails(entry.mediaType, entry.id) }
                             )
                         }
@@ -1146,7 +1873,7 @@ private fun LibraryPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) 
             }
         }
 
-        item {
+        item(key = "lib_favorites") {
             Column {
                 Text(
                     text = "Избранное (${favorites.size})",
@@ -1162,13 +1889,22 @@ private fun LibraryPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) 
                         fontSize = 14.sp
                     )
                 } else {
+                    val fallbackFavIdx = favRowState.firstVisibleItemIndex.coerceIn(0, favorites.lastIndex)
                     LazyRow(
+                        state = favRowState,
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        items(favorites, key = { it.mediaKey }) { card ->
+                        itemsIndexed(favorites, key = { _, it -> it.mediaKey }) { idx, card ->
+                            val itemKey = "lib_fav_${card.mediaKey}"
                             PosterMediaCard(
                                 card = card,
+                                modifier = Modifier
+                                    .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                    .then(if (favoritesIsFallback && idx == fallbackFavIdx) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                                    .onFocusChanged {
+                                        if (it.isFocused) recordFocus(itemKey, isTopRegion = history.isEmpty())
+                                    },
                                 onClick = { vm.openDetails(card.mediaType, card.id) }
                             )
                         }
@@ -1177,7 +1913,7 @@ private fun LibraryPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) 
             }
         }
 
-        item {
+        item(key = "lib_updates") {
             val shape = RoundedCornerShape(16.dp)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1189,7 +1925,7 @@ private fun LibraryPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) 
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Версия приложения · LIMIO v${BuildConfig.VERSION_NAME}",
+                        text = "Версия приложения · LIMIO v${com.k1romusic.limio.update.LimioUpdateManager.installedVersionName(context)}",
                         color = palette.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
@@ -1215,7 +1951,14 @@ private fun LibraryPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) 
                         "Проверить обновления"
                     },
                     primary = updateState.availableRelease != null,
-                    modifier = if (history.isEmpty() && favorites.isEmpty()) Modifier.focusRequester(stageFallbackFocus) else Modifier,
+                    modifier = Modifier
+                        .then(if (rememberedKey == "lib_btn_update") Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .then(if (updateBtnIsFallback) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                        .onFocusChanged {
+                            if (it.isFocused) {
+                                recordFocus("lib_btn_update", isTopRegion = history.isEmpty() && favorites.isEmpty())
+                            }
+                        },
                     onClick = {
                         if (updateState.availableRelease != null) {
                             vm.startOtaInstall(context)
@@ -1283,6 +2026,10 @@ private fun LibraryPane(vm: LimioViewModel, stageFallbackFocus: FocusRequester) 
                 Spacer(Modifier.width(12.dp))
                 LimioActionButton(
                     text = "Очистить журнал",
+                    modifier = Modifier
+                        .then(if (rememberedKey == "lib_btn_clear_logs") Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .then(if (clearLogsIsFallback) Modifier.focusRequester(stageFallbackFocus) else Modifier)
+                        .onFocusChanged { if (it.isFocused) recordFocus("lib_btn_clear_logs", isTopRegion = false) },
                     onClick = {
                         LimioLogger.clearLogs()
                         logSizeKb = LimioLogger.getLogSizeKb()

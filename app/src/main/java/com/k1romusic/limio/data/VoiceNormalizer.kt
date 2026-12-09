@@ -167,9 +167,9 @@ object VoiceNormalizer {
     fun extractVideoBadge(qualityInt: Int, videoType: String, releaseTitle: String): String {
         val lower = releaseTitle.lowercase(Locale.ROOT)
         val vt = videoType.lowercase(Locale.ROOT)
-        val isHdr = vt.contains("dolby") || vt.contains("hdr") ||
-            lower.contains("dovi") || lower.contains("dolby vision") ||
-            lower.contains("hdr") || Regex("\\bdv\\b").containsMatchIn(lower)
+        val isHdr = vt.contains("dolby") || vt == "hdr" ||
+            lower.contains("dolby vision") ||
+            Regex("""\b(?:dovi|dv|hdr(?:10\+?)?|hlg)\b""").containsMatchIn(lower)
 
         return when {
             qualityInt >= 2160 || lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") ->

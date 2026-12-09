@@ -1,0 +1,15 @@
+# K1RO LIMIO AOT Baseline Profile — precompiles critical startup, Compose TV D-Pad, catalog & player hot paths
+HSPLcom/k1romusic/limio/LimioApp;->**(**)**
+HSPLcom/k1romusic/limio/MainActivity;->**(**)**
+HSPLcom/k1romusic/limio/ui/LimioViewModel;->**(**)**
+HSPLcom/k1romusic/limio/ui/MainScreensKt;->**(**)**
+HSPLcom/k1romusic/limio/ui/DetailsAndSourcesScreenKt;->**(**)**
+HSPLcom/k1romusic/limio/ui/TvComponentsKt;->**(**)**
+HSPLcom/k1romusic/limio/ui/LimioImageCache;->**(**)**
+HSPLcom/k1romusic/limio/ui/LimioImageKt;->**(**)**
+HSPLcom/k1romusic/limio/player/LimioPlayerScreenKt;->**(**)**
+HSPLcom/k1romusic/limio/data/CatalogRepository;->**(**)**
+HSPLcom/k1romusic/limio/data/SourceAggregator;->**(**)**
+HSPLcom/k1romusic/limio/data/VoiceNormalizer;->**(**)**
+HSPLcom/k1romusic/limio/data/SkipIntroRepository;->**(**)**
+HSPLcom/k1romusic/limio/util/TvCapabilitiesDetector;->**(**)**

@@ -5,12 +5,107 @@ enum class NavSection(val title: String, val subtitle: String) {
     HOME("Главная", "Продолжить просмотр и лучшие новинки"),
     TRAILERS("Трейлеры", "Русские трейлеры новинок кино, сериалов и скорых премьер"),
     ANNOUNCEMENTS("Анонсы", "Свежие серии и скорые премьеры"),
-    MOVIES("Фильмы", "Кино в высоком качестве с любимой озвучкой"),
-    SERIES("Сериалы", "Все сезоны от первого до последнего в одной карточке"),
+    MOVIES("Фильмы", "Популярные и новые российские и зарубежные фильмы по жанрам"),
+    SERIES("Сериалы", "Все сезоны от первого до последнего · Российские и зарубежные по жанрам"),
+    DORAMAS("Дорамы", "Популярные и новые корейские, китайские и японские дорамы"),
     SHOWS("Шоу", "Телешоу, юмор, реалити и документальные фильмы"),
     ANIMATION("Мульт и Аниме", "Мультфильмы для всей семьи и аниме"),
     LIVE_TV("ТВ-каналы", "Прямой эфир и телепрограмма"),
-    LIBRARY("Моё", "История просмотров и Избранное")
+    LIBRARY("Моё", "История просмотров и Избранное");
+
+    val supportsCatalogFilters: Boolean
+        get() = this == MOVIES || this == SERIES || this == DORAMAS
+}
+
+data class CatalogPresetFilter(
+    val id: String,
+    val label: String
+)
+
+data class CatalogGenreOption(
+    val id: String, // "" = Все жанры, or TMDB genre ID
+    val label: String
+)
+
+object CatalogFilterCatalog {
+    fun presetsFor(section: NavSection): List<CatalogPresetFilter> = when (section) {
+        NavSection.SERIES -> listOf(
+            CatalogPresetFilter("all", "Все подборки"),
+            CatalogPresetFilter("new_episodes", "Новые серии"),
+            CatalogPresetFilter("ru_popular", "Популярные российские"),
+            CatalogPresetFilter("ru_new", "Новые российские"),
+            CatalogPresetFilter("foreign_popular", "Популярные зарубежные"),
+            CatalogPresetFilter("foreign_new", "Новые зарубежные"),
+            CatalogPresetFilter("top_rated", "Высший рейтинг")
+        )
+
+        NavSection.MOVIES -> listOf(
+            CatalogPresetFilter("all", "Все подборки"),
+            CatalogPresetFilter("new_cinema", "Новинки кино"),
+            CatalogPresetFilter("ru_popular", "Популярные российские"),
+            CatalogPresetFilter("ru_new", "Новые российские"),
+            CatalogPresetFilter("foreign_popular", "Популярные зарубежные"),
+            CatalogPresetFilter("foreign_new", "Новые зарубежные"),
+            CatalogPresetFilter("top_rated", "Золотой фонд")
+        )
+
+        NavSection.DORAMAS -> listOf(
+            CatalogPresetFilter("all", "Все дорамы"),
+            CatalogPresetFilter("popular", "Популярные"),
+            CatalogPresetFilter("new_doramas", "Новые дорамы"),
+            CatalogPresetFilter("top_rated", "Высший рейтинг"),
+            CatalogPresetFilter("kr", "Корея"),
+            CatalogPresetFilter("cn", "Китай"),
+            CatalogPresetFilter("jp", "Япония")
+        )
+
+        else -> emptyList()
+    }
+
+    fun genresFor(section: NavSection): List<CatalogGenreOption> = when (section) {
+        NavSection.SERIES -> listOf(
+            CatalogGenreOption("", "Все жанры"),
+            CatalogGenreOption("9648", "Детектив и мистика"),
+            CatalogGenreOption("80", "Криминал"),
+            CatalogGenreOption("10765", "Фантастика и фэнтези"),
+            CatalogGenreOption("18", "Драма"),
+            CatalogGenreOption("35", "Комедия"),
+            CatalogGenreOption("10759", "Боевик и приключения"),
+            CatalogGenreOption("10751", "Семейные"),
+            CatalogGenreOption("10768", "Военные и история")
+        )
+
+        NavSection.MOVIES -> listOf(
+            CatalogGenreOption("", "Все жанры"),
+            CatalogGenreOption("28", "Боевик"),
+            CatalogGenreOption("878", "Фантастика"),
+            CatalogGenreOption("14", "Фэнтези"),
+            CatalogGenreOption("35", "Комедия"),
+            CatalogGenreOption("53", "Триллер"),
+            CatalogGenreOption("9648", "Детектив"),
+            CatalogGenreOption("80", "Криминал"),
+            CatalogGenreOption("27", "Ужасы"),
+            CatalogGenreOption("18", "Драма"),
+            CatalogGenreOption("10749", "Мелодрама"),
+            CatalogGenreOption("12", "Приключения"),
+            CatalogGenreOption("10751", "Семейный"),
+            CatalogGenreOption("36", "История"),
+            CatalogGenreOption("10752", "Военный")
+        )
+
+        NavSection.DORAMAS -> listOf(
+            CatalogGenreOption("", "Все жанры"),
+            CatalogGenreOption("18", "Драма и романтика"),
+            CatalogGenreOption("10765", "Фэнтези и мистика"),
+            CatalogGenreOption("35", "Комедия"),
+            CatalogGenreOption("9648", "Детектив и триллер"),
+            CatalogGenreOption("80", "Криминал"),
+            CatalogGenreOption("10759", "Боевик и приключения"),
+            CatalogGenreOption("10751", "Семейные")
+        )
+
+        else -> emptyList()
+    }
 }
 
 enum class AtmosphereTheme(val id: String, val menuLabel: String) {

@@ -1,13 +1,13 @@
 {
-  "versionCode": 17,
-  "versionName": "1.8.1",
-  "apkUrl": "https://github.com/k1romusic/limio-updates/releases/download/v1.8.1/LIMIO_v1.8.1.apk",
-  "sha256": "5d32c71aa966d465dbc1330b20ce0b07ce49a834e3bdae693c3c7cf17887c682",
-  "apkSizeBytes": 35901412,
+  "versionCode": 25,
+  "versionName": "1.8.8",
+  "apkUrl": "https://31-187-64-184.sslip.io:8443/limio/LIMIO_v1.8.8.apk",
+  "sha256": "804c9c437faaaa73b35752ca81e71ff18bf2e40ab0dc979be6d923f959d5ad32",
+  "apkSizeBytes": 35967096,
   "mandatory": false,
   "changelog": [
-    "Живая проверка автообновления по воздуху с пульта ТВ",
-    "Быстрая перемотка ±15 сек и разгон 2x–16x при удержании",
-    "Автосинхронизация зеркал без переустановки"
+    "Встроенный профиль AOT-компиляции (Baseline Profile) для быстрого старта на всех ТВ и боксах",
+    "Защита от фризов UI (ANR Watchdog) и сохранение контекста сбоев без Google-сервисов",
+    "Полная матрица стабильности под 4 класса устройств (720p Stick, 1080p SDR Box, 4K Dolby Vision TV, Смартфоны)"
   ]
 }

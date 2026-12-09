@@ -47,9 +47,30 @@ class CatalogRepository {
     @Volatile
     private var activeMirrorIndex = 0
 
-    private val detailsCache = LinkedHashMap<String, MediaDetails>(32, 0.75f, true)
+    private val detailsCache = LinkedHashMap<String, MediaDetails>(48, 0.75f, true)
+    private val episodesCache = LinkedHashMap<String, List<EpisodeItem>>(48, 0.75f, true)
+    private val personCache = LinkedHashMap<Int, PersonDetails>(24, 0.75f, true)
+    private val endpointCache = LinkedHashMap<String, Pair<Long, JSONObject>>(64, 0.75f, true)
+    private val endpointTtlMs = 10 * 60 * 1000L
+
+    fun getCachedDetails(mediaType: String, id: Int): MediaDetails? =
+        synchronized(detailsCache) { detailsCache["$mediaType:$id"] }
+
+    fun getCachedSeasonEpisodes(tvId: Int, seasonNumber: Int): List<EpisodeItem>? =
+        synchronized(episodesCache) { episodesCache["$tvId:$seasonNumber"] }
+
+    fun getCachedPerson(personId: Int): PersonDetails? =
+        synchronized(personCache) { personCache[personId] }
 
     private fun fetchApiJson(pathAndQuery: String): JSONObject? {
+        val nowMs = System.currentTimeMillis()
+        synchronized(endpointCache) {
+            val hit = endpointCache[pathAndQuery]
+            if (hit != null && (nowMs - hit.first) < endpointTtlMs) {
+                return hit.second
+            }
+        }
+
         val sep = if (pathAndQuery.contains("?")) "&" else "?"
         val suffix = "$pathAndQuery${sep}api_key=$API_KEY&language=ru-RU"
 
@@ -64,6 +85,13 @@ class CatalogRepository {
                 val parsed = runCatching { JSONObject(raw) }.getOrNull()
                 if (parsed != null && !parsed.has("status_code")) {
                     activeMirrorIndex = idx
+                    synchronized(endpointCache) {
+                        if (endpointCache.size >= 80) {
+                            val oldest = endpointCache.keys.firstOrNull()
+                            if (oldest != null) endpointCache.remove(oldest)
+                        }
+                        endpointCache[pathAndQuery] = nowMs to parsed
+                    }
                     return parsed
                 }
             }
@@ -71,7 +99,14 @@ class CatalogRepository {
         return null
     }
 
-    suspend fun loadSectionRows(section: NavSection): List<CatalogRow> = withContext(Dispatchers.IO) {
+    suspend fun loadSectionRows(
+        section: NavSection,
+        maxRows: Int = Int.MAX_VALUE
+    ): List<CatalogRow> = withContext(Dispatchers.IO) {
+        val now = LocalDate.now()
+        val today = now.toString()
+        val soonCap = now.plusDays(14).toString()
+
         val specs: List<Triple<String, String, String>> = when (section) {
             NavSection.HOME -> listOf(
                 Triple("trending_all", "Сейчас смотрят", "/trending/all/week?page=1"),
@@ -93,31 +128,119 @@ class CatalogRepository {
                 Triple("on_the_air", "Свежие сезоны в эфире", "/tv/on_the_air?page=1"),
                 Triple("now_playing", "Свежие кинорелизы", "/movie/now_playing?region=RU&page=1"),
                 Triple("upcoming_movies", "Скоро выходят (Анонсы)", "/movie/upcoming?page=1"),
-                Triple("upcoming_tv", "Ожидаемые сериалы года", "/discover/tv?sort_by=popularity.desc&first_air_date.gte=${LocalDate.now().minusMonths(2)}&page=1")
+                Triple("upcoming_tv", "Ожидаемые сериалы года", "/discover/tv?sort_by=popularity.desc&first_air_date.gte=${now.minusMonths(2)}&page=1")
             )
 
             NavSection.MOVIES -> listOf(
-                Triple("mov_pop", "Хиты проката и стримингов", "/movie/popular?page=1"),
-                Triple("mov_new", "Новинки кино", "/movie/now_playing?page=1"),
-                Triple("mov_scifi", "Фантастика и фэнтези", "/discover/movie?with_genres=878,14&sort_by=popularity.desc&page=1"),
-                Triple("mov_action", "Боевики и триллеры", "/discover/movie?with_genres=28,53&sort_by=popularity.desc&page=1"),
-                Triple("mov_comedy", "Комедии на вечер", "/discover/movie?with_genres=35&sort_by=popularity.desc&page=1"),
-                Triple("mov_ru", "Российское кино", "/discover/movie?with_origin_country=RU&sort_by=primary_release_date.desc&vote_count.gte=15&page=1")
+                Triple("mov_trend", "Главные фильмы недели", "/trending/movie/week?page=1"),
+                Triple("mov_new", "Свежие новинки кино", "/movie/now_playing?page=1"),
+                Triple(
+                    "mov_ru_pop",
+                    "Популярные российские фильмы",
+                    "/discover/movie?with_origin_country=RU&without_genres=16&sort_by=popularity.desc&vote_count.gte=8&page=1"
+                ),
+                Triple(
+                    "mov_ru_new",
+                    "Новые российские фильмы",
+                    "/discover/movie?with_origin_country=RU&without_genres=16&primary_release_date.gte=${now.minusMonths(15)}&primary_release_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=2&page=1"
+                ),
+                Triple(
+                    "mov_foreign_pop",
+                    "Популярные зарубежные фильмы",
+                    "/discover/movie?without_origin_country=RU&without_genres=16&sort_by=popularity.desc&vote_count.gte=40&page=1"
+                ),
+                Triple(
+                    "mov_foreign_new",
+                    "Новые зарубежные фильмы",
+                    "/discover/movie?without_origin_country=RU&without_genres=16&primary_release_date.gte=${now.minusMonths(8)}&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=25&page=1"
+                ),
+                Triple("mov_top", "Золотой фонд кино (Высший рейтинг)", "/movie/top_rated?page=1"),
+                Triple("mov_scifi", "Фантастика и фэнтези", "/discover/movie?with_genres=878%7C14&without_genres=16&sort_by=popularity.desc&page=1"),
+                Triple("mov_action", "Боевики и приключения", "/discover/movie?with_genres=28%7C12&without_genres=16&sort_by=popularity.desc&page=1"),
+                Triple("mov_thriller", "Триллеры, детективы и криминал", "/discover/movie?with_genres=53%7C9648%7C80&without_genres=16&sort_by=popularity.desc&page=1"),
+                Triple("mov_comedy", "Комедии на вечер", "/discover/movie?with_genres=35&without_genres=16&sort_by=popularity.desc&page=1"),
+                Triple("mov_horror", "Ужасы и мистика", "/discover/movie?with_genres=27&without_genres=16&sort_by=popularity.desc&page=1"),
+                Triple("mov_drama", "Драмы и реальные истории", "/discover/movie?with_genres=18%7C36&without_genres=16&sort_by=popularity.desc&page=1")
             )
 
             NavSection.SERIES -> listOf(
                 Triple("tv_trend", "Главные сериалы недели", "/trending/tv/week?page=1"),
                 Triple("tv_air", "Выходят новые серии", "/tv/on_the_air?page=1"),
+                Triple(
+                    "tv_ru_pop",
+                    "Популярные российские сериалы",
+                    "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767&sort_by=popularity.desc&vote_count.gte=3&page=1"
+                ),
+                Triple(
+                    "tv_ru_new",
+                    "Новые российские сериалы",
+                    "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767&first_air_date.gte=${now.minusMonths(14)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=1&page=1"
+                ),
+                Triple(
+                    "tv_foreign_pop",
+                    "Популярные зарубежные сериалы",
+                    "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767&sort_by=popularity.desc&vote_count.gte=25&page=1"
+                ),
+                Triple(
+                    "tv_foreign_new",
+                    "Новые зарубежные сериалы",
+                    "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767&first_air_date.gte=${now.minusMonths(9)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=8&page=1"
+                ),
                 Triple("tv_top", "Высший рейтинг зрителей", "/tv/top_rated?page=1"),
-                Triple("tv_crime", "Детективы и криминал", "/discover/tv?with_genres=80,9648&sort_by=popularity.desc&page=1"),
-                Triple("tv_scifi", "Фантастика и антиутопии", "/discover/tv?with_genres=10765&sort_by=popularity.desc&page=1"),
-                Triple("tv_ru", "Российские сериалы", "/discover/tv?with_origin_country=RU&sort_by=popularity.desc&page=1")
+                Triple("tv_crime", "Детективы и криминал", "/discover/tv?with_genres=80%7C9648&without_genres=16,10764,10767&sort_by=popularity.desc&page=1"),
+                Triple("tv_scifi", "Фантастика, фэнтези и антиутопии", "/discover/tv?with_genres=10765&without_genres=16,10764,10767&sort_by=popularity.desc&page=1"),
+                Triple("tv_comedy", "Комедийные сериалы", "/discover/tv?with_genres=35&without_genres=16,10764,10767&sort_by=popularity.desc&page=1"),
+                Triple("tv_drama", "Захватывающие драмы", "/discover/tv?with_genres=18&without_genres=16,10764,10767&sort_by=popularity.desc&page=1"),
+                Triple("tv_action", "Боевики и приключения", "/discover/tv?with_genres=10759&without_genres=16,10764,10767&sort_by=popularity.desc&page=1")
+            )
+
+            NavSection.DORAMAS -> listOf(
+                Triple(
+                    "dor_pop_all",
+                    "Главные дорамы сейчас",
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=5&page=1"
+                ),
+                Triple(
+                    "dor_new_all",
+                    "Новые дорамы и свежие серии",
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&first_air_date.gte=${now.minusMonths(12)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=1&page=1"
+                ),
+                Triple(
+                    "dor_kr_pop",
+                    "Популярные корейские дорамы (K-Drama)",
+                    "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=5&page=1"
+                ),
+                Triple(
+                    "dor_kr_new",
+                    "Новые корейские дорамы",
+                    "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99&first_air_date.gte=${now.minusMonths(12)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=1&page=1"
+                ),
+                Triple(
+                    "dor_top",
+                    "Золотой фонд дорам (Высший рейтинг)",
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP&without_genres=16,10764,10767,99&sort_by=vote_average.desc&vote_count.gte=80&page=1"
+                ),
+                Triple(
+                    "dor_cn_jp",
+                    "Популярные китайские и японские дорамы",
+                    "/discover/tv?with_origin_country=CN%7CJP%7CTW&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=3&page=1"
+                ),
+                Triple(
+                    "dor_fantasy",
+                    "Фэнтези, мистика и перемещения во времени",
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP&with_genres=10765&without_genres=16,10764,10767,99&sort_by=popularity.desc&page=1"
+                ),
+                Triple(
+                    "dor_thriller",
+                    "Корейские триллеры, детективы и криминал",
+                    "/discover/tv?with_origin_country=KR%7CJP&with_genres=9648%7C80&without_genres=16,10764,10767,99&sort_by=popularity.desc&page=1"
+                )
             )
 
             NavSection.SHOWS -> listOf(
                 Triple("show_reality", "Реалити и популярные ТВ-шоу", "/discover/tv?with_genres=10764&sort_by=popularity.desc&page=1"),
                 Triple("show_talk", "Ток-шоу, интервью и вечерние шоу", "/discover/tv?with_genres=10767&sort_by=popularity.desc&page=1"),
-                Triple("show_ru", "Русскоязычные шоу и проекты", "/discover/tv?with_origin_country=RU&with_genres=10764|10767|35&sort_by=popularity.desc&page=1"),
+                Triple("show_ru", "Русскоязычные шоу и проекты", "/discover/tv?with_origin_country=RU&with_genres=10764%7C10767%7C35&sort_by=popularity.desc&page=1"),
                 Triple("show_doc_tv", "Документальные сериалы и расследования", "/discover/tv?with_genres=99&sort_by=popularity.desc&page=1"),
                 Triple("show_doc_mov", "Документальные фильмы и стендап", "/discover/movie?with_genres=99&sort_by=popularity.desc&page=1")
             )
@@ -131,15 +254,18 @@ class CatalogRepository {
             else -> emptyList()
         }
 
+        val activeSpecs = if (maxRows in 1 until specs.size) specs.take(maxRows) else specs
+
         coroutineScope {
-            specs.map { (id, rowTitle, endpoint) ->
+            activeSpecs.map { (id, rowTitle, endpoint) ->
                 async {
                     val defaultType = when {
                         endpoint.contains("/tv") || endpoint.contains("discover/tv") -> "tv"
                         else -> "movie"
                     }
                     val badgeHint = when (id) {
-                        "airing_today", "new_episodes", "tv_air" -> "НОВЫЕ СЕРИИ"
+                        "airing_today", "new_episodes", "tv_air", "dor_new_all" -> "НОВЫЕ СЕРИИ"
+                        "tv_ru_new", "tv_foreign_new", "mov_new", "mov_ru_new", "mov_foreign_new", "dor_kr_new" -> "НОВИНКА"
                         "upcoming_movies" -> "СКОРО"
                         else -> ""
                     }
@@ -149,6 +275,99 @@ class CatalogRepository {
                 }
             }.awaitAll().filterNotNull()
         }
+    }
+
+    suspend fun loadFilteredCatalogCards(
+        section: NavSection,
+        presetId: String,
+        genreId: String
+    ): List<MediaCard> = withContext(Dispatchers.IO) {
+        val now = LocalDate.now()
+        val today = now.toString()
+        val soonCap = now.plusDays(14).toString()
+        val genreParam = if (genreId.isNotBlank()) "&with_genres=$genreId" else ""
+
+        val defaultType = if (section == NavSection.MOVIES) "movie" else "tv"
+        val badgeHint = when (presetId) {
+            "new_episodes" -> "НОВЫЕ СЕРИИ"
+            "ru_new", "foreign_new", "new_cinema", "new_doramas" -> "НОВИНКА"
+            else -> ""
+        }
+
+        fun endpointForPage(page: Int): String = when (section) {
+            NavSection.SERIES -> when (presetId) {
+                "new_episodes" -> if (genreId.isBlank()) {
+                    "/tv/on_the_air?page=$page"
+                } else {
+                    "/discover/tv?without_genres=16,10764,10767$genreParam&air_date.gte=${now.minusDays(21)}&air_date.lte=${now.plusDays(7)}&sort_by=popularity.desc&page=$page"
+                }
+                "ru_popular" ->
+                    "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767$genreParam&sort_by=popularity.desc&vote_count.gte=2&page=$page"
+                "ru_new" ->
+                    "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767$genreParam&first_air_date.gte=${now.minusMonths(15)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&page=$page"
+                "foreign_popular" ->
+                    "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767$genreParam&sort_by=popularity.desc&vote_count.gte=20&page=$page"
+                "foreign_new" ->
+                    "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767$genreParam&first_air_date.gte=${now.minusMonths(9)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=5&page=$page"
+                "top_rated" -> if (genreId.isBlank()) {
+                    "/tv/top_rated?page=$page"
+                } else {
+                    "/discover/tv?without_genres=16,10764,10767$genreParam&sort_by=vote_average.desc&vote_count.gte=150&page=$page"
+                }
+                else ->
+                    "/discover/tv?without_genres=16,10764,10767$genreParam&sort_by=popularity.desc&vote_count.gte=10&page=$page"
+            }
+
+            NavSection.MOVIES -> when (presetId) {
+                "new_cinema" -> if (genreId.isBlank()) {
+                    "/movie/now_playing?page=$page"
+                } else {
+                    "/discover/movie?without_genres=16$genreParam&primary_release_date.gte=${now.minusMonths(5)}&primary_release_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=8&page=$page"
+                }
+                "ru_popular" ->
+                    "/discover/movie?with_origin_country=RU&without_genres=16$genreParam&sort_by=popularity.desc&vote_count.gte=5&page=$page"
+                "ru_new" ->
+                    "/discover/movie?with_origin_country=RU&without_genres=16$genreParam&primary_release_date.gte=${now.minusMonths(16)}&primary_release_date.lte=$soonCap&sort_by=popularity.desc&page=$page"
+                "foreign_popular" ->
+                    "/discover/movie?without_origin_country=RU&without_genres=16$genreParam&sort_by=popularity.desc&vote_count.gte=40&page=$page"
+                "foreign_new" ->
+                    "/discover/movie?without_origin_country=RU&without_genres=16$genreParam&primary_release_date.gte=${now.minusMonths(8)}&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=20&page=$page"
+                "top_rated" -> if (genreId.isBlank()) {
+                    "/movie/top_rated?page=$page"
+                } else {
+                    "/discover/movie?without_genres=16$genreParam&sort_by=vote_average.desc&vote_count.gte=350&page=$page"
+                }
+                else ->
+                    "/discover/movie?without_genres=16$genreParam&sort_by=popularity.desc&vote_count.gte=20&page=$page"
+            }
+
+            NavSection.DORAMAS -> when (presetId) {
+                "new_doramas" ->
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam&first_air_date.gte=${now.minusMonths(12)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=1&page=$page"
+                "top_rated" ->
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam&sort_by=vote_average.desc&vote_count.gte=60&page=$page"
+                "kr" ->
+                    "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99$genreParam&sort_by=popularity.desc&vote_count.gte=3&page=$page"
+                "cn" ->
+                    "/discover/tv?with_origin_country=CN%7CTW&without_genres=16,10764,10767,99$genreParam&sort_by=popularity.desc&vote_count.gte=2&page=$page"
+                "jp" ->
+                    "/discover/tv?with_origin_country=JP&without_genres=16,10764,10767,99$genreParam&sort_by=popularity.desc&vote_count.gte=3&page=$page"
+                else ->
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam&sort_by=popularity.desc&vote_count.gte=4&page=$page"
+            }
+
+            else -> "/trending/all/week?page=$page"
+        }
+
+        val pages = coroutineScope {
+            listOf(1, 2).map { page ->
+                async {
+                    val json = fetchApiJson(endpointForPage(page))
+                    parseMediaCards(json?.optJSONArray("results"), defaultType, badgeHint)
+                }
+            }.awaitAll()
+        }
+        pages.flatten().distinctBy { it.mediaKey }
     }
 
     suspend fun searchMulti(query: String): List<MediaCard> = withContext(Dispatchers.IO) {
@@ -339,10 +558,14 @@ class CatalogRepository {
     }
 
     suspend fun getSeasonEpisodes(tvId: Int, seasonNumber: Int): List<EpisodeItem> = withContext(Dispatchers.IO) {
+        val cacheKey = "$tvId:$seasonNumber"
+        synchronized(episodesCache) {
+            episodesCache[cacheKey]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
+        }
         val json = fetchApiJson("/tv/$tvId/season/$seasonNumber") ?: return@withContext emptyList()
         val arr = json.optJSONArray("episodes") ?: return@withContext emptyList()
         val today = LocalDate.now().toString()
-        buildList {
+        val list = buildList {
             for (i in 0 until arr.length()) {
                 val e = arr.optJSONObject(i) ?: continue
                 val epNum = e.optInt("episode_number", i + 1)
@@ -363,9 +586,21 @@ class CatalogRepository {
                 )
             }
         }
+        if (list.isNotEmpty()) {
+            synchronized(episodesCache) {
+                if (episodesCache.size >= 60) {
+                    episodesCache.keys.firstOrNull()?.let { episodesCache.remove(it) }
+                }
+                episodesCache[cacheKey] = list
+            }
+        }
+        list
     }
 
     suspend fun getPersonDetails(personId: Int): PersonDetails? = withContext(Dispatchers.IO) {
+        synchronized(personCache) {
+            personCache[personId]?.let { return@withContext it }
+        }
         val json = fetchApiJson("/person/$personId?append_to_response=combined_credits")
             ?: return@withContext null
         val creditsObj = json.optJSONObject("combined_credits")
@@ -394,7 +629,11 @@ class CatalogRepository {
             knownFor = json.optString("known_for_department"),
             birthYear = json.optString("birthday").take(4),
             credits = sortedCredits
-        )
+        ).also { built ->
+            synchronized(personCache) {
+                personCache[personId] = built
+            }
+        }
     }
 
     suspend fun checkLatestAiredEpisode(tvId: Int): Pair<Int, Int>? = withContext(Dispatchers.IO) {

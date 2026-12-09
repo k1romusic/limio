@@ -61,6 +61,9 @@ data class TvCapabilities(
     val anyHdrSupported: Boolean
         get() = supportsDolbyVision || supportsHdr10Plus || supportsHdr10 || supportsHlg
 
+    val hasHardwareMemcChip: Boolean
+        get() = memcSupport == MemcSupportKind.BUILTIN_TV_CHIP
+
     val showMemcControls: Boolean
         get() = memcSupport != MemcSupportKind.NONE_MOBILE
 
@@ -111,8 +114,7 @@ data class TvCapabilities(
                 if (hasAiUpscaler) "$base · AI-апскейл" else base
             }
             MemcSupportKind.HDMI_BOX_TO_TV -> {
-                val afr = if (supportsSeamless24pOrAfr) " + поддержка AFR 24/50/60 Гц" else ""
-                "Передача 60/120 Гц на уплавнялку ТВ по HDMI$afr"
+                "Не поддерживается приставкой (нет чипа MEMC)"
             }
             MemcSupportKind.NONE_MOBILE -> {
                 if (maxRefreshRateHz >= 90f) "Плавный экран ${maxRefreshRateHz.roundToInt()} Гц"

@@ -97,10 +97,15 @@ fun DetailsScreen(vm: LimioViewModel) {
     var heroHasFocus by remember { mutableStateOf(true) }
     var heroChildFocusTick by remember { mutableIntStateOf(0) }
 
-    if (isLoading || details == null) {
+    if (details == null) {
         if (isLoading) {
             LimioCinemaLoadingStage(statusText = "Открываем карточку и список озвучек…")
         } else {
+            val errorBackFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                withFrameNanos { }
+                runCatching { errorBackFocus.requestFocus() }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -110,7 +115,12 @@ fun DetailsScreen(vm: LimioViewModel) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("Не удалось загрузить карточку", color = palette.textPrimary, fontSize = 18.sp)
                     Spacer(Modifier.height(14.dp))
-                    LimioActionButton(text = "← Назад", primary = true, onClick = { vm.navigateBack() })
+                    LimioActionButton(
+                        text = "← Назад",
+                        primary = true,
+                        modifier = Modifier.focusRequester(errorBackFocus),
+                        onClick = { vm.navigateBack() }
+                    )
                 }
             }
         }
@@ -701,11 +711,9 @@ private fun SourceAndVoicePickerOverlay(
     val palette = LocalGlassPalette.current
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab) } // 1 = Торренты, 0 = Онлайн, 2 = Трейлеры
     var selectedStudioFilter by remember { mutableStateOf("Все озвучки") }
-    // Default quality cap automatically adapts to TV screen (0 = all up to 4K on 4K TVs, 1080 on 1080p-only TVs!)
-    var qualityCapFilter by remember(tvCaps.is4kDisplay) {
-        mutableIntStateOf(if (tvCaps.is4kDisplay) 0 else 1080)
-    }
-    // AUTO_TV adapts automatically: DV+HDR+SDR on DV TVs, HDR10+SDR on Samsung/HDR10 TVs, SDR on SDR TVs!
+    // Always show ALL available qualities by default on every TV (4K, Full HD, HD, budget TVs & boxes),
+    // and use smart sorting below so 1080p/720p SDR sits at the top on Full HD TVs while 4K sits at the top on 4K TVs!
+    var qualityCapFilter by remember { mutableIntStateOf(0) }
     var dynamicRangeFilter by remember { mutableStateOf("AUTO_TV") } // "AUTO_TV", "SDR", "HDR", "ANY"
     var unlimitedNetworkMode by remember { mutableStateOf(false) }
 
@@ -751,8 +759,10 @@ private fun SourceAndVoicePickerOverlay(
         fun matchesRange(t: TorrentReleaseOption): Boolean = when (dynamicRangeFilter) {
             "AUTO_TV" -> when {
                 tvCaps.supportsDolbyVision -> true
-                tvCaps.anyHdrSupported -> t.videoType != "dolbyvision" || t.title.contains("HDR", ignoreCase = true)
-                else -> t.videoType == "sdr"
+                // On non-DV TVs (both HDR10 and regular SDR Full HD TVs), only skip pure single-layer Dolby Vision
+                // (which renders purple/green without DV hardware); keep ALL SDR and HDR10 releases!
+                else -> t.videoType != "dolbyvision" ||
+                    Regex("""\bHDR(?:10\+?)?\b""", RegexOption.IGNORE_CASE).containsMatchIn(t.title)
             }
             "SDR" -> t.videoType == "sdr"
             "HDR" -> t.videoType == "hdr" || t.videoType == "dolbyvision"
@@ -772,19 +782,45 @@ private fun SourceAndVoicePickerOverlay(
             val netOk = if (unlimitedNetworkMode) {
                 true
             } else {
-                val maxComfortBytes = if (details.isSeries) 145L * 1024 * 1024 * 1024 else 55L * 1024 * 1024 * 1024
-                t.seeds >= 2 && (t.sizeBytes <= 0L || t.sizeBytes <= maxComfortBytes)
+                val maxComfortBytes = if (details.isSeries) 160L * 1024 * 1024 * 1024 else 65L * 1024 * 1024 * 1024
+                t.seeds >= 1 && (t.sizeBytes <= 0L || t.sizeBytes <= maxComfortBytes)
             }
             studioOk && qualityOk && rangeOk && netOk
         }
-        // Graceful fallback if strict auto filter left 0 items on a niche release
-        if (base.isEmpty() && (!unlimitedNetworkMode || dynamicRangeFilter == "AUTO_TV" || (!tvCaps.is4kDisplay && qualityCapFilter == 1080))) {
+
+        val candidatePool = if (base.isEmpty() && (!unlimitedNetworkMode || dynamicRangeFilter == "AUTO_TV" || qualityCapFilter != 0)) {
             torrentList.filter { t ->
                 selectedStudioFilter == "Все озвучки" ||
                     t.studios.any { VoiceNormalizer.studioMatchesPreference(it, selectedStudioFilter) }
             }
         } else {
             base
+        }
+
+        // On Full HD / HD / SDR TVs (when user hasn't forced 4K filter), prioritize crisp 1080p/720p SDR releases at the top
+        // while still keeping 4K & HDR releases freely accessible right below!
+        if (!tvCaps.is4kDisplay && qualityCapFilter == 0) {
+            candidatePool.sortedWith(
+                compareBy<TorrentReleaseOption> { if (it.hasAdsWarning) 1 else 0 }
+                    .thenByDescending { item ->
+                        preferredStudio.isNotBlank() && item.studios.any { VoiceNormalizer.studioMatchesPreference(it, preferredStudio) }
+                    }
+                    .thenBy { item ->
+                        if (!tvCaps.anyHdrSupported && item.videoType != "sdr") 1 else 0
+                    }
+                    .thenBy { item ->
+                        when {
+                            item.qualityInt in 1000..1999 -> 0 // 1080p first on Full HD TV!
+                            item.qualityInt in 600..999 -> 1   // 720p / BDRip / HDRip second
+                            item.qualityInt < 600 -> 2         // SD / DVDRip third
+                            else -> 3                          // Heavy 4K still available right below
+                        }
+                    }
+                    .thenByDescending { if (it.seeds >= 5) 1 else 0 }
+                    .thenByDescending { it.seeds }
+            )
+        } else {
+            candidatePool
         }
     }
 
@@ -1287,25 +1323,66 @@ fun PersonFilmographyScreen(
     onBack: () -> Unit
 ) {
     val palette = LocalGlassPalette.current
+    val initialFocus = remember { FocusRequester() }
+    val backBtnFocus = remember { FocusRequester() }
+    val listState = rememberLazyListState()
+    var topFocused by remember { mutableStateOf(false) }
+    var topFocusTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(topFocused, topFocusTick) {
+        if (topFocused) {
+            withFrameNanos { }
+            if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                listState.scrollToItem(0, 0)
+            }
+        }
+    }
+
+    LaunchedEffect(isLoading, person?.id, person?.credits?.size) {
+        if (person != null) {
+            for (attempt in 0 until 8) {
+                withFrameNanos { }
+                val ok = if (person.credits.isNotEmpty()) {
+                    runCatching { initialFocus.requestFocus() }.isSuccess
+                } else {
+                    runCatching { backBtnFocus.requestFocus() }.isSuccess
+                }
+                if (ok) break
+                delay(30)
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.stageBg)
             .padding(horizontal = 36.dp, vertical = 24.dp)
     ) {
-        if (isLoading || person == null) {
-            CircularProgressIndicator(
-                color = palette.accentSky,
-                modifier = Modifier.align(Alignment.Center)
-            )
+        if (person == null) {
+            if (isLoading) {
+                CircularProgressIndicator(
+                    color = palette.accentSky,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
             return
         }
 
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(22.dp)) {
+        val movies = person.credits.filter { it.mediaType == "movie" }
+        val series = person.credits.filter { it.mediaType == "tv" }
+
+        LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(22.dp)) {
             item {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(22.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.onFocusChanged {
+                        if (it.hasFocus) {
+                            topFocused = true
+                            topFocusTick++
+                        }
+                    }
                 ) {
                     Box(
                         modifier = Modifier
@@ -1347,12 +1424,27 @@ fun PersonFilmographyScreen(
                             )
                         }
                     }
-                    LimioActionButton(text = "← Назад", primary = true, onClick = onBack)
+                    LimioActionButton(
+                        text = "← Назад",
+                        primary = true,
+                        modifier = Modifier.focusRequester(backBtnFocus),
+                        onClick = onBack
+                    )
                 }
             }
 
-            val movies = person.credits.filter { it.mediaType == "movie" }
-            val series = person.credits.filter { it.mediaType == "tv" }
+            if (isLoading && series.isEmpty() && movies.isEmpty()) {
+                item {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(top = 8.dp)
+                    ) {
+                        CircularProgressIndicator(color = palette.accentSky, modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                        Text("Загружаем фильмографию…", color = palette.textSecondary, fontSize = 13.5.sp)
+                    }
+                }
+            }
 
             if (series.isNotEmpty()) {
                 item {
@@ -1368,8 +1460,12 @@ fun PersonFilmographyScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            items(series, key = { it.mediaKey }) { card ->
-                                PosterMediaCard(card = card, onClick = { onSelectMedia(card) })
+                            itemsIndexed(series, key = { _, it -> it.mediaKey }) { idx, card ->
+                                PosterMediaCard(
+                                    card = card,
+                                    modifier = if (idx == 0) Modifier.focusRequester(initialFocus) else Modifier,
+                                    onClick = { onSelectMedia(card) }
+                                )
                             }
                         }
                     }
@@ -1390,8 +1486,12 @@ fun PersonFilmographyScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            items(movies, key = { it.mediaKey }) { card ->
-                                PosterMediaCard(card = card, onClick = { onSelectMedia(card) })
+                            itemsIndexed(movies, key = { _, it -> it.mediaKey }) { idx, card ->
+                                PosterMediaCard(
+                                    card = card,
+                                    modifier = if (series.isEmpty() && idx == 0) Modifier.focusRequester(initialFocus) else Modifier,
+                                    onClick = { onSelectMedia(card) }
+                                )
                             }
                         }
                     }

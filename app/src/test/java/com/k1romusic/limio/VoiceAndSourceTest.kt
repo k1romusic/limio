@@ -125,7 +125,8 @@ class VoiceAndSourceTest {
             [
               {"tracker":"mazepa","title":"Поділ / Severance (Сезон 2) (2025) WEB-DL 2160p HDR Ukr/Eng","magnet":"magnet:?xt=urn:btih:1111111111111111111111111111111111111111","size":40000000000,"sizeName":"38 GB","sid":25,"pir":2,"quality":2160,"videotype":"hdr","seasons":[2],"voices":[]},
               {"tracker":"rutracker","title":"Разделение / Severance / Сезон: 2 / Серии: 1-10 из 10 [2025, WEB-DL 2160p Dolby Vision HDR] Dolby Atmos","magnet":"magnet:?xt=urn:btih:2222222222222222222222222222222222222222","size":84000000000,"sizeName":"78.2 GB","sid":142,"pir":18,"quality":2160,"videotype":"hdr","seasons":[2],"voices":["Дубляж","Red Head Sound","HDRezka"]},
-              {"tracker":"rutor","title":"Разделение / Severance [S02] (2025) WEB-DL 1080p | LostFilm, Кубик в Кубе","magnet":"magnet:?xt=urn:btih:3333333333333333333333333333333333333333","size":22000000000,"sizeName":"20.5 GB","sid":64,"pir":5,"quality":1080,"videotype":"sdr","seasons":[2],"voices":["LostFilm","Кубик в Кубе"]}
+              {"tracker":"rutor","title":"Разделение / Severance [S02] (2025) WEB-DL 1080p | LostFilm, Кубик в Кубе","magnet":"magnet:?xt=urn:btih:3333333333333333333333333333333333333333","size":22000000000,"sizeName":"20.5 GB","sid":64,"pir":5,"quality":1080,"videotype":"sdr","seasons":[2],"voices":["LostFilm","Кубик в Кубе"]},
+              {"tracker":"kinozal","title":"Разделение / Severance [S02] (2025) HDRip-AVC | Дубляж","magnet":"magnet:?xt=urn:btih:4444444444444444444444444444444444444444","size":4500000000,"sizeName":"4.2 GB","sid":38,"pir":4,"quality":0,"videotype":"sdr","seasons":[2],"voices":["Дубляж"]}
             ]
         """.trimIndent()
 
@@ -155,13 +156,17 @@ class VoiceAndSourceTest {
 
         val agg = SourceAggregator()
         val parsed = agg.parseTorrentIndexerJson(sampleIndexerJson, details, seasonNumber = 2)
-        // Ukrainian-only mazepa tracker excluded; both Russian 4K DV/HDR and 1080p SDR releases retained!
-        assertEquals(2, parsed.size)
+        // Ukrainian-only mazepa tracker excluded; Russian 4K DV/HDR, 1080p SDR, and HDRip SDR releases all retained!
+        assertEquals(3, parsed.size)
         assertEquals("RuTracker", parsed[0].tracker)
         assertEquals("dolbyvision", parsed[0].videoType)
         assertTrue(parsed[0].studios.contains("Red Head Sound"))
         assertEquals("Rutor", parsed[1].tracker)
         assertEquals("sdr", parsed[1].videoType)
+        // HDRip MUST never be misclassified as HDR ("hdr") — it is a standard SDR rip!
+        assertEquals("Kinozal", parsed[2].tracker)
+        assertEquals("sdr", parsed[2].videoType)
+        assertEquals(720, parsed[2].qualityInt)
 
         // Verify episode selector inside multi-episode torrent pack
         val packFiles = listOf(
@@ -220,6 +225,8 @@ class VoiceAndSourceTest {
         assertTrue(samsungHdr10PlusTv.anyHdrSupported)
         assertTrue(samsungHdr10PlusTv.shouldFallbackDolbyVisionToHevc)
         assertTrue(samsungHdr10PlusTv.showMemcControls)
+        assertFalse(samsungHdr10PlusTv.hasHardwareMemcChip)
+        assertTrue(samsungHdr10PlusTv.memcSummary.contains("Не поддерживается"))
 
         // Mobile / Tablet -> hides TV MEMC clutter
         val tablet = dvSmartTv.copy(

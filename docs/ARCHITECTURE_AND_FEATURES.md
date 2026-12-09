@@ -1,7 +1,7 @@
-# LIMIO · Архитектура, функции и устройство проекта (v1.8.1)
+# LIMIO · Архитектура, функции и устройство проекта (v1.8.4)
 
 **Пакет**: `com.k1romusic.limio`  
-**Версия**: `1.8.1` (`versionCode = 17`)  
+**Версия**: `1.8.4` (`versionCode = 20`)  
 **Целевые платформы**: Android TV / Google TV (SDK 26–34, ARMv8a / ARMv7a), HDMI ТВ-приставки, планшеты и смартфоны Android  
 **Стек**: Kotlin 2.0 + Jetpack Compose (`1.7.5`) + `Media3 ExoPlayer 1.5.0` + `Jellyfin FFmpeg Audio Decoder` + `libtorrent4j 2.1.0`
 

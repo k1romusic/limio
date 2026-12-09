@@ -15,8 +15,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import com.k1romusic.limio.player.LimioPlayerScreen
 import com.k1romusic.limio.ui.CalmTvBringIntoViewSpec
 import com.k1romusic.limio.ui.DarkLiquidGlass
@@ -67,8 +69,18 @@ class MainActivity : ComponentActivity() {
             ) {
                 MaterialTheme(colorScheme = scheme) {
                     val route by vm.currentRoute.collectAsState()
+                    LaunchedEffect(route) {
+                        val crumb = when (val cr = route) {
+                            ScreenRoute.Browse -> "Browse:${vm.activeSection.value.name}"
+                            is ScreenRoute.Details -> "Details:${cr.mediaType}:${cr.mediaId}"
+                            is ScreenRoute.Person -> "Person:${cr.personId}"
+                            is ScreenRoute.Player -> "Player:${cr.request.mediaKey}:S${cr.request.seasonNumber}E${cr.request.episodeNumber}"
+                        }
+                        com.k1romusic.limio.util.LimioLogger.setScreenBreadcrumb(crumb)
+                    }
                     val person by vm.personDetails.collectAsState()
                     val loadingPerson by vm.isLoadingPerson.collectAsState()
+                    val browseStateHolder = rememberSaveableStateHolder()
 
                     BackHandler(enabled = route !is ScreenRoute.Browse) {
                         vm.navigateBack()
@@ -76,7 +88,9 @@ class MainActivity : ComponentActivity() {
 
                     when (val r = route) {
                         ScreenRoute.Browse -> {
-                            LimioBrowseRoot(vm = vm)
+                            browseStateHolder.SaveableStateProvider("limio_browse") {
+                                LimioBrowseRoot(vm = vm)
+                            }
                         }
 
                         is ScreenRoute.Details -> {
@@ -121,6 +135,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.k1romusic.limio.util.LimioLogger.setForegroundState(true)
         vm.updateManager.onActivityResumed(this)
     }
 

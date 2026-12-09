@@ -1,7 +1,7 @@
 #!/bin/bash
 # Автоматическая сборка, подпись и публикация OTA-обновления LIMIO «по воздуху»
-# 1) Закрытый исходный код -> приватный репозиторий k1romusic/limio
-# 2) Подписанный APK + version.json + remote_config.json -> витрина обновлений k1romusic/limio-updates
+# 1) Скоростное HTTPS-зеркало для ТВ в РФ без VPN -> k1ro-hosthatch (https://31-187-64-184.sslip.io:8443/limio/)
+# 2) Резервная витрина обновлений -> GitHub Releases k1romusic/limio-updates + закрытый код k1romusic/limio
 
 set -e
 
@@ -20,16 +20,42 @@ echo "=========================================================="
 echo " 🚀 Публикация обновления LIMIO v${VER_NAME} (code ${VER_CODE})"
 echo "=========================================================="
 
-./gradlew testDebugUnitTest assembleRelease --max-workers=4 --no-daemon
+./gradlew clean testDebugUnitTest lintVitalRelease assembleRelease --max-workers=4 --no-daemon
 
 mkdir -p release
 APK_NAME="LIMIO_v${VER_NAME}.apk"
 APK_PATH="release/${APK_NAME}"
 cp -f app/build/outputs/apk/release/app-release.apk "$APK_PATH"
+find release -maxdepth 1 -name "LIMIO_v*.apk" ! -name "$APK_NAME" -exec mv {} "$HOME/.Trash/" \; 2>/dev/null || true
+
+# Заводской бинарный контроль перед выкладкой на боевой сервер!
+chmod +x "$SCRIPT_DIR/verify_apk_factory.sh"
+"$SCRIPT_DIR/verify_apk_factory.sh" "$APK_PATH" "$VER_CODE" "$VER_NAME"
+
+# Сохраняем таблицу деобфускации R8 (mapping.txt) и резервную копию APK на внешний SSDHII до очистки build/
+if [ -d "/Volumes/SSDHII/Antigravity_Archive/tv_apps_2026" ]; then
+  find "/Volumes/SSDHII/Antigravity_Archive/tv_apps_2026" -maxdepth 1 -name "LIMIO_v*.apk" ! -name "$APK_NAME" -exec mv {} "$HOME/.Trash/" \; 2>/dev/null || true
+  cp -f "$APK_PATH" "/Volumes/SSDHII/Antigravity_Archive/tv_apps_2026/${APK_NAME}"
+  if [ -f "app/build/outputs/mapping/release/mapping.txt" ]; then
+    find "/Volumes/SSDHII/Antigravity_Archive/tv_apps_2026" -maxdepth 1 -name "LIMIO_mapping_v*.txt" ! -name "LIMIO_mapping_v${VER_NAME}.txt" -exec mv {} "$HOME/.Trash/" \; 2>/dev/null || true
+    cp -f "app/build/outputs/mapping/release/mapping.txt" "/Volumes/SSDHII/Antigravity_Archive/tv_apps_2026/LIMIO_mapping_v${VER_NAME}.txt"
+    echo "📦 Архив APK и R8 mapping.txt сохранены на /Volumes/SSDHII/Antigravity_Archive/tv_apps_2026/"
+  fi
+fi
 
 SHA256=$(shasum -a 256 "$APK_PATH" | awk '{print $1}')
 SIZE_BYTES=$(stat -f%z "$APK_PATH")
-APK_URL="https://github.com/k1romusic/limio-updates/releases/download/v${VER_NAME}/${APK_NAME}"
+
+VPS_BASE_URL="https://31-187-64-184.sslip.io:8443/limio"
+GH_APK_URL="https://github.com/k1romusic/limio-updates/releases/download/v${VER_NAME}/${APK_NAME}"
+
+if ssh -o BatchMode=yes -o ConnectTimeout=6 k1ro-hosthatch "mkdir -p /var/www/limio" >/dev/null 2>&1; then
+  APK_URL="${VPS_BASE_URL}/${APK_NAME}"
+  VPS_AVAILABLE=1
+else
+  APK_URL="$GH_APK_URL"
+  VPS_AVAILABLE=0
+fi
 
 python3 - "$VER_CODE" "$VER_NAME" "$APK_URL" "$SHA256" "$SIZE_BYTES" "$NOTES" <<'PY'
 import json, sys
@@ -52,44 +78,55 @@ manifest = {
 }
 with open("tools/version.json", "w", encoding="utf-8") as f:
     json.dump(manifest, f, ensure_ascii=False, indent=2)
+    f.write("\n")
 print("Сформирован манифест tools/version.json (SHA-256:", sha[:16] + "...)")
 PY
 
-# 1. Отправка исходников в ЗАКРЫТЫЙ репозиторий k1romusic/limio
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  git add -A
-  if ! git diff --cached --quiet; then
-    git commit -m "Release LIMIO v${VER_NAME} (code ${VER_CODE})"
+# 1. Публикация на скоростной HTTPS-сервер k1ro-hosthatch (работает мгновенно по SSH-ключу без лимитов GitHub)
+if [ "$VPS_AVAILABLE" = "1" ]; then
+  ssh -o BatchMode=yes k1ro-hosthatch "rm -f /var/www/limio/LIMIO_v*.apk"
+  scp -o BatchMode=yes "$APK_PATH" "tools/version.json" "tools/remote_config.json" k1ro-hosthatch:/var/www/limio/
+  ssh -o BatchMode=yes k1ro-hosthatch "chmod 644 /var/www/limio/*"
+  echo "✅ Опубликовано на основном HTTPS OTA-сервере: ${VPS_BASE_URL}/version.json"
+fi
+
+# 2. Резервная синхронизация с GitHub (если активна сессия gh)
+if gh auth status >/dev/null 2>&1; then
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git add -A
+    if ! git diff --cached --quiet; then
+      git commit -m "Release LIMIO v${VER_NAME} (code ${VER_CODE})"
+    fi
+    git push origin main || echo "⚠️ Не удалось отправить git push в k1romusic/limio"
   fi
-  git push origin main
-  echo "✅ Исходный код синхронизирован с закрытым репозиторием k1romusic/limio"
-fi
 
-# 2. Публикация APK и манифестов в GitHub Releases витрины k1romusic/limio-updates
-if gh release view "v${VER_NAME}" --repo k1romusic/limio-updates >/dev/null 2>&1; then
-  gh release upload "v${VER_NAME}" "$APK_PATH" "tools/version.json" "tools/remote_config.json" --clobber --repo k1romusic/limio-updates
-else
-  gh release create "v${VER_NAME}" "$APK_PATH" "tools/version.json" "tools/remote_config.json" \
-    --repo k1romusic/limio-updates \
-    --title "LIMIO v${VER_NAME}" \
-    --notes "$NOTES"
-fi
-
-# Обновляем резервные version.json и remote_config.json в ветке main k1romusic/limio-updates через GitHub API
-for fname in version.json remote_config.json; do
-  EXISTING_SHA=$(gh api "repos/k1romusic/limio-updates/contents/${fname}" --jq '.sha' 2>/dev/null || true)
-  B64_CONTENT=$(base64 -i "tools/${fname}" | tr -d '\n')
-  if [ -n "$EXISTING_SHA" ]; then
-    gh api --method PUT "repos/k1romusic/limio-updates/contents/${fname}" \
-      -f message="Update ${fname} for v${VER_NAME}" \
-      -f content="$B64_CONTENT" \
-      -f sha="$EXISTING_SHA" >/dev/null
+  if gh release view "v${VER_NAME}" --repo k1romusic/limio-updates >/dev/null 2>&1; then
+    gh release upload "v${VER_NAME}" "$APK_PATH" "tools/version.json" "tools/remote_config.json" --clobber --repo k1romusic/limio-updates
   else
-    gh api --method PUT "repos/k1romusic/limio-updates/contents/${fname}" \
-      -f message="Add ${fname} for v${VER_NAME}" \
-      -f content="$B64_CONTENT" >/dev/null
+    gh release create "v${VER_NAME}" "$APK_PATH" "tools/version.json" "tools/remote_config.json" \
+      --repo k1romusic/limio-updates \
+      --title "LIMIO v${VER_NAME}" \
+      --notes "$NOTES"
   fi
-done
+
+  for fname in version.json remote_config.json; do
+    EXISTING_SHA=$(gh api "repos/k1romusic/limio-updates/contents/${fname}" --jq '.sha' 2>/dev/null || true)
+    B64_CONTENT=$(base64 -i "tools/${fname}" | tr -d '\n')
+    if [ -n "$EXISTING_SHA" ]; then
+      gh api --method PUT "repos/k1romusic/limio-updates/contents/${fname}" \
+        -f message="Update ${fname} for v${VER_NAME}" \
+        -f content="$B64_CONTENT" \
+        -f sha="$EXISTING_SHA" >/dev/null
+    else
+      gh api --method PUT "repos/k1romusic/limio-updates/contents/${fname}" \
+        -f message="Add ${fname} for v${VER_NAME}" \
+        -f content="$B64_CONTENT" >/dev/null
+    fi
+  done
+  echo "✅ Резервная витрина GitHub k1romusic/limio-updates синхронизирована"
+else
+  echo "ℹ️ Сессия GitHub CLI (gh) сейчас не активна — обновление уже раздаётся со скоростного основного HTTPS-сервера."
+fi
 
 # Чистим временные сборочные кэши в Корзину
 TS=$(date +%s)
@@ -99,5 +136,5 @@ for d in .gradle .kotlin build app/build; do
   fi
 done
 
-echo "✅ Готово! Обновление LIMIO v${VER_NAME} уже доступно по воздуху на всех телевизорах:"
+echo "✅ Готово! Автообновление LIMIO v${VER_NAME} уже доступно по воздуху на всех телевизорах:"
 echo "   $APK_URL"

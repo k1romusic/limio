@@ -14,6 +14,7 @@ import com.k1romusic.limio.data.TrailerRepository
 import com.k1romusic.limio.update.LimioRemoteConfig
 import com.k1romusic.limio.update.LimioUpdateManager
 import com.k1romusic.limio.model.CatalogRow
+import com.k1romusic.limio.model.CastMember
 import com.k1romusic.limio.model.EpisodeItem
 import com.k1romusic.limio.model.MediaCard
 import com.k1romusic.limio.model.MediaDetails
@@ -21,6 +22,7 @@ import com.k1romusic.limio.model.NavSection
 import com.k1romusic.limio.model.OnlineStreamOption
 import com.k1romusic.limio.model.PersonDetails
 import com.k1romusic.limio.model.PlaybackRequest
+import com.k1romusic.limio.model.SeasonSummary
 import com.k1romusic.limio.model.TorrentReleaseOption
 import com.k1romusic.limio.model.TrailerItem
 import com.k1romusic.limio.model.TvChannel
@@ -29,11 +31,15 @@ import com.k1romusic.limio.util.LimioLogger
 import com.k1romusic.limio.util.TvCapabilities
 import com.k1romusic.limio.util.TvCapabilitiesDetector
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface ScreenRoute {
     data object Browse : ScreenRoute
@@ -66,12 +72,37 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     val activeSection: StateFlow<NavSection> = _activeSection.asStateFlow()
 
     private val sectionRowsCache = HashMap<NavSection, List<CatalogRow>>()
+    private val filteredCatalogCache = HashMap<String, List<MediaCard>>()
+    private val sectionFilterState = HashMap<NavSection, Pair<String, String>>()
+    private val lastFocusedBrowseKeys = HashMap<NavSection, String>()
+    private var sectionLoadJob: Job? = null
+    private var filteredLoadJob: Job? = null
+    private var tvLoadJob: Job? = null
+    private var prefetchJob: Job? = null
+    private var focusPrefetchJob: Job? = null
+    private var detailsLoadJob: Job? = null
+    private var seasonLoadJob: Job? = null
+    private var episodeSwitchJob: Job? = null
+    private var nextEpisodePrefetchJob: Job? = null
+    private val focusKeyEntityRegex = Regex("""(?:^|_)(movie|tv):(\d+)$""")
 
     private val _rows = MutableStateFlow<List<CatalogRow>>(emptyList())
     val rows: StateFlow<List<CatalogRow>> = _rows.asStateFlow()
 
     private val _isLoadingSection = MutableStateFlow(false)
     val isLoadingSection: StateFlow<Boolean> = _isLoadingSection.asStateFlow()
+
+    private val _catalogPresetId = MutableStateFlow("all")
+    val catalogPresetId: StateFlow<String> = _catalogPresetId.asStateFlow()
+
+    private val _catalogGenreId = MutableStateFlow("")
+    val catalogGenreId: StateFlow<String> = _catalogGenreId.asStateFlow()
+
+    private val _filteredCatalogCards = MutableStateFlow<List<MediaCard>>(emptyList())
+    val filteredCatalogCards: StateFlow<List<MediaCard>> = _filteredCatalogCards.asStateFlow()
+
+    private val _isLoadingFilteredCatalog = MutableStateFlow(false)
+    val isLoadingFilteredCatalog: StateFlow<Boolean> = _isLoadingFilteredCatalog.asStateFlow()
 
     // Search state
     private val _searchQuery = MutableStateFlow("")
@@ -147,7 +178,7 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         checkNewEpisodesForWatchedSeries()
         viewModelScope.launch {
             LimioRemoteConfig.refreshAsync(app.applicationContext)
-            updateManager.checkForUpdates(silent = true)
+            updateManager.checkForUpdates(silent = true, autoInstall = false)
         }
     }
 
@@ -164,40 +195,244 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun selectSection(section: NavSection) {
-        _activeSection.value = section
-        backStack.clear()
-        _currentRoute.value = ScreenRoute.Browse
+    fun rememberBrowseFocusKey(section: NavSection, itemKey: String) {
+        if (itemKey.isNotBlank()) {
+            lastFocusedBrowseKeys[section] = itemKey
+            val m = focusKeyEntityRegex.find(itemKey)
+            if (m != null) {
+                val mType = m.groupValues[1]
+                val mId = m.groupValues[2].toIntOrNull() ?: 0
+                if (mId > 0 && catalogRepo.getCachedDetails(mType, mId) == null) {
+                    focusPrefetchJob?.cancel()
+                    focusPrefetchJob = viewModelScope.launch {
+                        delay(360L)
+                        val det = catalogRepo.getMediaDetails(mType, mId)
+                        if (det != null && det.isSeries && det.seasons.isNotEmpty()) {
+                            val saved = storage.getHistoryEntry(det.mediaKey)
+                            val sNum = when {
+                                saved != null && det.seasons.any { it.seasonNumber == saved.seasonNumber } -> saved.seasonNumber
+                                det.seasons.any { it.seasonNumber == 1 } -> 1
+                                else -> det.seasons.first().seasonNumber
+                            }
+                            catalogRepo.getSeasonEpisodes(det.id, sNum)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-        if (section == NavSection.LIVE_TV) {
-            if (_tvChannels.value.isEmpty()) {
-                viewModelScope.launch {
-                    _isLoadingTv.value = true
-                    _tvChannels.value = iptvRepo.loadChannelsWithEpg()
-                    _isLoadingTv.value = false
+    fun getRememberedBrowseFocusKey(section: NavSection): String =
+        lastFocusedBrowseKeys[section].orEmpty()
+
+    fun reloadCurrentSection() {
+        val sec = _activeSection.value
+        if (sec == NavSection.LIVE_TV) {
+            reloadLiveTvChannels()
+            return
+        }
+        if (sec.supportsCatalogFilters && (_catalogPresetId.value != "all" || _catalogGenreId.value.isNotBlank())) {
+            val cacheKey = "${sec.name}|${_catalogPresetId.value}|${_catalogGenreId.value}"
+            filteredCatalogCache.remove(cacheKey)
+            refreshFilteredCatalogIfNeeded(sec)
+            return
+        }
+        sectionRowsCache.remove(sec)
+        loadCatalogSection(sec)
+    }
+
+    fun selectCatalogPreset(presetId: String) {
+        val sec = _activeSection.value
+        if (!sec.supportsCatalogFilters) return
+        if (_catalogPresetId.value == presetId) return
+        _catalogPresetId.value = presetId
+        sectionFilterState[sec] = presetId to _catalogGenreId.value
+        refreshFilteredCatalogIfNeeded(sec)
+    }
+
+    fun selectCatalogGenre(genreId: String) {
+        val sec = _activeSection.value
+        if (!sec.supportsCatalogFilters) return
+        if (_catalogGenreId.value == genreId) return
+        _catalogGenreId.value = genreId
+        sectionFilterState[sec] = _catalogPresetId.value to genreId
+        refreshFilteredCatalogIfNeeded(sec)
+    }
+
+    fun resetCatalogFilters() {
+        val sec = _activeSection.value
+        _catalogPresetId.value = "all"
+        _catalogGenreId.value = ""
+        sectionFilterState[sec] = "all" to ""
+        refreshFilteredCatalogIfNeeded(sec)
+    }
+
+    private fun refreshFilteredCatalogIfNeeded(section: NavSection) {
+        val preset = _catalogPresetId.value
+        val genre = _catalogGenreId.value
+        if (!section.supportsCatalogFilters || (preset == "all" && genre.isBlank())) {
+            filteredLoadJob?.cancel()
+            _isLoadingFilteredCatalog.value = false
+            _filteredCatalogCards.value = emptyList()
+            if (_rows.value.isEmpty() && !_isLoadingSection.value) {
+                val cached = sectionRowsCache[section]
+                if (!cached.isNullOrEmpty()) {
+                    _rows.value = cached
+                } else {
+                    loadCatalogSection(section)
                 }
             }
             return
         }
 
-        if (section == NavSection.SEARCH || section == NavSection.LIBRARY) return
+        val cacheKey = "${section.name}|$preset|$genre"
+        val cached = filteredCatalogCache[cacheKey]
+        if (!cached.isNullOrEmpty()) {
+            filteredLoadJob?.cancel()
+            _filteredCatalogCards.value = cached
+            _isLoadingFilteredCatalog.value = false
+            return
+        }
+
+        filteredLoadJob?.cancel()
+        _filteredCatalogCards.value = emptyList()
+        _isLoadingFilteredCatalog.value = true
+        filteredLoadJob = viewModelScope.launch {
+            val loaded = catalogRepo.loadFilteredCatalogCards(section, preset, genre)
+            if (loaded.isNotEmpty()) {
+                filteredCatalogCache[cacheKey] = loaded
+            }
+            if (_activeSection.value == section &&
+                _catalogPresetId.value == preset &&
+                _catalogGenreId.value == genre
+            ) {
+                _filteredCatalogCards.value = loaded
+                _isLoadingFilteredCatalog.value = false
+            }
+        }
+    }
+
+    fun reloadLiveTvChannels() {
+        tvLoadJob?.cancel()
+        tvLoadJob = viewModelScope.launch {
+            _isLoadingTv.value = true
+            _tvChannels.value = iptvRepo.loadChannelsWithEpg()
+            _isLoadingTv.value = false
+        }
+    }
+
+    fun selectSection(section: NavSection) {
+        val isSameOnBrowse = (_activeSection.value == section && _currentRoute.value == ScreenRoute.Browse)
+        _activeSection.value = section
+        backStack.clear()
+        _currentRoute.value = ScreenRoute.Browse
+
+        if (isSameOnBrowse) {
+            when (section) {
+                NavSection.SEARCH, NavSection.LIBRARY -> return
+                NavSection.LIVE_TV -> {
+                    if (_tvChannels.value.isNotEmpty() || (_isLoadingTv.value && tvLoadJob?.isActive == true)) return
+                }
+                else -> {
+                    if (_rows.value.isNotEmpty() ||
+                        (_isLoadingSection.value && sectionLoadJob?.isActive == true && sectionRowsCache[section].isNullOrEmpty())
+                    ) return
+                }
+            }
+        } else {
+            // Fresh tab switch from sidebar starts cleanly at the top-left of the chosen section
+            lastFocusedBrowseKeys.remove(section)
+            sectionFilterState[section] = "all" to ""
+            _catalogPresetId.value = "all"
+            _catalogGenreId.value = ""
+            filteredLoadJob?.cancel()
+            _isLoadingFilteredCatalog.value = false
+            _filteredCatalogCards.value = emptyList()
+        }
+
+        sectionLoadJob?.cancel()
+
+        if (section == NavSection.LIVE_TV) {
+            _isLoadingSection.value = false
+            if (_tvChannels.value.isEmpty() && !_isLoadingTv.value) {
+                reloadLiveTvChannels()
+            }
+            return
+        }
+
+        if (section == NavSection.SEARCH || section == NavSection.LIBRARY) {
+            _isLoadingSection.value = false
+            return
+        }
 
         val cached = sectionRowsCache[section]
         if (!cached.isNullOrEmpty()) {
             _rows.value = cached
+            _isLoadingSection.value = false
             return
         }
 
-        viewModelScope.launch {
-            _isLoadingSection.value = true
-            val loaded = catalogRepo.loadSectionRows(section)
-            if (loaded.isNotEmpty()) {
-                sectionRowsCache[section] = loaded
+        loadCatalogSection(section)
+    }
+
+    private fun loadCatalogSection(section: NavSection) {
+        sectionLoadJob?.cancel()
+        _rows.value = emptyList()
+        _isLoadingSection.value = true
+        sectionLoadJob = viewModelScope.launch {
+            // Stage 1: render the top 3 above-the-fold shelves as soon as they arrive (~200 ms)
+            val topRows = catalogRepo.loadSectionRows(section, maxRows = 3)
+            if (topRows.isNotEmpty() && _activeSection.value == section) {
+                _rows.value = topRows
+                _isLoadingSection.value = false
+            }
+            if (section == NavSection.HOME && topRows.isNotEmpty()) {
+                startBackgroundTabPrefetch()
+            }
+
+            // Stage 2: fill remaining shelves seamlessly using cached top-3 responses
+            val fullLoaded = catalogRepo.loadSectionRows(section)
+            val finalRows = fullLoaded.ifEmpty { topRows }
+            if (finalRows.isNotEmpty()) {
+                sectionRowsCache[section] = finalRows
             }
             if (_activeSection.value == section) {
-                _rows.value = loaded
+                _rows.value = finalRows
+                _isLoadingSection.value = false
             }
-            _isLoadingSection.value = false
+        }
+    }
+
+    private fun startBackgroundTabPrefetch() {
+        if (prefetchJob != null) return
+        prefetchJob = viewModelScope.launch {
+            delay(250L)
+            val batches = listOf(
+                listOf(NavSection.SERIES, NavSection.MOVIES),
+                listOf(NavSection.DORAMAS, NavSection.TRAILERS),
+                listOf(NavSection.ANNOUNCEMENTS, NavSection.ANIMATION, NavSection.SHOWS)
+            )
+            for (batch in batches) {
+                coroutineScope {
+                    batch.map { sec ->
+                        async {
+                            if (sectionRowsCache[sec].isNullOrEmpty() && _activeSection.value != sec) {
+                                val rows = catalogRepo.loadSectionRows(sec)
+                                if (rows.isNotEmpty() && sectionRowsCache[sec].isNullOrEmpty()) {
+                                    sectionRowsCache[sec] = rows
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                delay(120L)
+            }
+            if (_tvChannels.value.isEmpty() && !_isLoadingTv.value && _activeSection.value != NavSection.LIVE_TV) {
+                val chs = iptvRepo.loadChannelsWithEpg()
+                if (chs.isNotEmpty() && _tvChannels.value.isEmpty()) {
+                    _tvChannels.value = chs
+                }
+            }
         }
     }
 
@@ -217,34 +452,155 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun openDetails(mediaType: String, mediaId: Int) {
+    fun openDetails(mediaType: String, mediaId: Int, previewCard: MediaCard? = null) {
+        loadDetailsInternal(mediaType, mediaId, previewCard)
         pushRoute(ScreenRoute.Details(mediaType, mediaId))
-        loadDetailsInternal(mediaType, mediaId)
     }
 
-    private fun loadDetailsInternal(mediaType: String, mediaId: Int) {
+    private fun findPreviewDetailsInMemory(
+        mediaType: String,
+        mediaId: Int,
+        hintCard: MediaCard? = null
+    ): MediaDetails? {
+        catalogRepo.getCachedDetails(mediaType, mediaId)?.let { return it }
+
+        val targetKey = "$mediaType:$mediaId"
+        val prevDet = _activeDetails.value
+        val card: MediaCard? = hintCard
+            ?: _rows.value.asSequence().flatMap { it.items.asSequence() }.firstOrNull { it.mediaKey == targetKey }
+            ?: _filteredCatalogCards.value.firstOrNull { it.mediaKey == targetKey }
+            ?: _searchResults.value.firstOrNull { it.mediaKey == targetKey }
+            ?: storage.favorites.value.firstOrNull { it.mediaKey == targetKey }
+            ?: prevDet?.similar?.firstOrNull { it.mediaKey == targetKey }
+            ?: prevDet?.franchiseParts?.firstOrNull { it.mediaKey == targetKey }
+            ?: sectionRowsCache.values.asSequence().flatten().flatMap { it.items.asSequence() }.firstOrNull { it.mediaKey == targetKey }
+
+        if (card != null) {
+            val isTv = mediaType == "tv"
+            return MediaDetails(
+                id = card.id,
+                mediaType = mediaType,
+                title = card.title,
+                originalTitle = card.originalTitle,
+                year = card.year,
+                releaseDate = card.releaseDate,
+                rating = card.rating,
+                runtimeText = "",
+                countries = "",
+                genres = emptyList(),
+                tagline = "",
+                overview = card.overview,
+                posterUrl = card.posterUrl,
+                backdropUrl = card.backdropUrl,
+                imdbId = "",
+                statusText = "",
+                seasons = if (isTv) listOf(SeasonSummary(1, "Сезон 1", 1, card.releaseDate, card.posterUrl)) else emptyList(),
+                franchiseTitle = "",
+                franchiseParts = emptyList(),
+                cast = emptyList(),
+                similar = emptyList()
+            )
+        }
+
+        val hist = storage.history.value.firstOrNull { it.mediaKey == targetKey }
+        if (hist != null) {
+            val isTv = mediaType == "tv"
+            val sNum = hist.seasonNumber.coerceAtLeast(1)
+            return MediaDetails(
+                id = hist.id,
+                mediaType = mediaType,
+                title = hist.title,
+                originalTitle = hist.originalTitle,
+                year = hist.year,
+                releaseDate = hist.year,
+                rating = hist.rating,
+                runtimeText = "",
+                countries = "",
+                genres = emptyList(),
+                tagline = "",
+                overview = "",
+                posterUrl = hist.posterUrl,
+                backdropUrl = hist.backdropUrl,
+                imdbId = "",
+                statusText = "",
+                seasons = if (isTv) listOf(SeasonSummary(sNum, "Сезон $sNum", hist.episodeNumber.coerceAtLeast(1), "", hist.posterUrl)) else emptyList(),
+                franchiseTitle = "",
+                franchiseParts = emptyList(),
+                cast = emptyList(),
+                similar = emptyList()
+            )
+        }
+        return null
+    }
+
+    private fun loadDetailsInternal(mediaType: String, mediaId: Int, hintCard: MediaCard? = null) {
+        detailsLoadJob?.cancel()
+        seasonLoadJob?.cancel()
         _sourceSheetTarget.value = null
         _sources.value = null
-        _activeDetails.value = null
-        _seasonEpisodes.value = emptyList()
         _trailers.value = emptyList()
         _quickStartNotice.value = ""
 
-        viewModelScope.launch {
-            _isLoadingDetails.value = true
+        val cachedFull = catalogRepo.getCachedDetails(mediaType, mediaId)
+        if (cachedFull != null) {
+            _activeDetails.value = cachedFull
+            _isLoadingDetails.value = false
+            if (cachedFull.isSeries && cachedFull.seasons.isNotEmpty()) {
+                val saved = storage.getHistoryEntry(cachedFull.mediaKey)
+                val initialSeason = when {
+                    saved != null && cachedFull.seasons.any { it.seasonNumber == saved.seasonNumber } -> saved.seasonNumber
+                    cachedFull.seasons.any { it.seasonNumber == 1 } -> 1
+                    else -> cachedFull.seasons.first().seasonNumber
+                }
+                selectSeason(cachedFull.id, initialSeason)
+            } else {
+                _seasonEpisodes.value = emptyList()
+                _isLoadingEpisodes.value = false
+            }
+            viewModelScope.launch {
+                _isLoadingTrailers.value = true
+                _trailers.value = trailerRepo.loadTrailers(
+                    mediaKey = cachedFull.mediaKey,
+                    title = cachedFull.title,
+                    originalTitle = cachedFull.originalTitle,
+                    year = cachedFull.year,
+                    isSeries = cachedFull.isSeries,
+                    seasonNumber = 1
+                )
+                _isLoadingTrailers.value = false
+            }
+            return
+        }
+
+        // Instant optimistic shell: opens Details window in 0 ms with ZERO blocking progress-bar screen!
+        val optimistic = findPreviewDetailsInMemory(mediaType, mediaId, hintCard)
+        _activeDetails.value = optimistic
+        val initialPreviewSeason = if (mediaType == "tv") {
+            storage.getHistoryEntry("$mediaType:$mediaId")?.seasonNumber?.takeIf { it > 0 } ?: 1
+        } else 1
+        _selectedSeason.value = initialPreviewSeason
+        _seasonEpisodes.value = if (mediaType == "tv") {
+            catalogRepo.getCachedSeasonEpisodes(mediaId, initialPreviewSeason).orEmpty()
+        } else emptyList()
+
+        detailsLoadJob = viewModelScope.launch {
+            _isLoadingDetails.value = (optimistic == null)
             val det = catalogRepo.getMediaDetails(mediaType, mediaId)
-            _activeDetails.value = det
+            if (det != null) {
+                _activeDetails.value = det
+            }
             _isLoadingDetails.value = false
 
-            if (det != null) {
+            val finalDet = det ?: optimistic
+            if (finalDet != null) {
                 launch {
                     _isLoadingTrailers.value = true
                     _trailers.value = trailerRepo.loadTrailers(
-                        mediaKey = det.mediaKey,
-                        title = det.title,
-                        originalTitle = det.originalTitle,
-                        year = det.year,
-                        isSeries = det.isSeries,
+                        mediaKey = finalDet.mediaKey,
+                        title = finalDet.title,
+                        originalTitle = finalDet.originalTitle,
+                        year = finalDet.year,
+                        isSeries = finalDet.isSeries,
                         seasonNumber = 1
                     )
                     _isLoadingTrailers.value = false
@@ -265,7 +621,15 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectSeason(tvId: Int, seasonNum: Int) {
         _selectedSeason.value = seasonNum
-        viewModelScope.launch {
+        val cachedEps = catalogRepo.getCachedSeasonEpisodes(tvId, seasonNum)
+        if (!cachedEps.isNullOrEmpty()) {
+            seasonLoadJob?.cancel()
+            _seasonEpisodes.value = cachedEps
+            _isLoadingEpisodes.value = false
+            return
+        }
+        seasonLoadJob?.cancel()
+        seasonLoadJob = viewModelScope.launch {
             _isLoadingEpisodes.value = true
             _seasonEpisodes.value = catalogRepo.getSeasonEpisodes(tvId, seasonNum)
             _isLoadingEpisodes.value = false
@@ -278,17 +642,21 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openSourcePicker(seasonNumber: Int, episodeNumber: Int, defaultTab: Int = 1) {
-        val det = _activeDetails.value ?: return
+        val initialDet = _activeDetails.value ?: return
         _sourcePickerInitialTab.value = defaultTab
         _sourceSheetTarget.value = seasonNumber to episodeNumber
         _sources.value = AggregatedSources(emptyList(), emptyList())
         _isLoadingSources.value = true
-        val prefStudio = storage.getPreferredStudio(det.mediaKey)
+        val prefStudio = storage.getPreferredStudio(initialDet.mediaKey)
 
         // Stream results independently; unlock spinner as soon as active contour arrives!
         var onlineFinished = false
         var torrentFinished = false
         viewModelScope.launch {
+            if (initialDet.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
+                withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
+            }
+            val det = _activeDetails.value ?: initialDet
             val torr = sourceAggregator.loadTorrentsOnly(det, seasonNumber, prefStudio)
             val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
             _sources.value = cur.copy(torrents = torr)
@@ -296,6 +664,10 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
             if (torr.isNotEmpty() || onlineFinished) _isLoadingSources.value = false
         }
         viewModelScope.launch {
+            if (initialDet.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
+                withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
+            }
+            val det = _activeDetails.value ?: initialDet
             val online = sourceAggregator.loadOnlineOnly(det, seasonNumber, episodeNumber, prefStudio)
             val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
             _sources.value = cur.copy(onlineStreams = online)
@@ -468,13 +840,17 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
             _isQuickStarting.value = true
             _quickStartNotice.value = ""
             try {
-                val prefStudio = storage.getPreferredStudio(details.mediaKey)
-                val online = sourceAggregator.loadOnlineOnly(details, seasonNumber, episodeNumber, prefStudio)
+                if (details.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
+                    withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
+                }
+                val resolvedDetails = _activeDetails.value?.takeIf { it.mediaKey == details.mediaKey } ?: details
+                val prefStudio = storage.getPreferredStudio(resolvedDetails.mediaKey)
+                val online = sourceAggregator.loadOnlineOnly(resolvedDetails, seasonNumber, episodeNumber, prefStudio)
                 if (online.isNotEmpty()) {
-                    playOnlineStream(details, online.first(), seasonNumber, episodeNumber, resumeMs, allOnline = online)
+                    playOnlineStream(resolvedDetails, online.first(), seasonNumber, episodeNumber, resumeMs, allOnline = online)
                     return@launch
                 }
-                LimioLogger.warn("QUICK_PLAY", "No online streams yet for ${details.mediaKey} S${seasonNumber}E${episodeNumber}")
+                LimioLogger.warn("QUICK_PLAY", "No online streams yet for ${resolvedDetails.mediaKey} S${seasonNumber}E${episodeNumber}")
                 _quickStartNotice.value = "Онлайн-озвучка для этого релиза ещё не вышла."
             } finally {
                 _isQuickStarting.value = false
@@ -483,11 +859,30 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openPerson(personId: Int) {
+        val cached = catalogRepo.getCachedPerson(personId)
+        val castHint = _activeDetails.value?.cast?.firstOrNull { it.id == personId }
+        _personDetails.value = cached ?: castHint?.let {
+            PersonDetails(
+                id = it.id,
+                name = it.name,
+                biography = "",
+                photoUrl = it.photoUrl,
+                knownFor = it.role,
+                birthYear = "",
+                credits = emptyList()
+            )
+        }
         pushRoute(ScreenRoute.Person(personId))
-        _personDetails.value = null
+        if (cached != null) {
+            _isLoadingPerson.value = false
+            return
+        }
         viewModelScope.launch {
             _isLoadingPerson.value = true
-            _personDetails.value = catalogRepo.getPersonDetails(personId)
+            val loaded = catalogRepo.getPersonDetails(personId)
+            if (loaded != null) {
+                _personDetails.value = loaded
+            }
             _isLoadingPerson.value = false
         }
     }
@@ -543,6 +938,7 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
             lastKnownEpisode = _seasonEpisodes.value.count { it.isReleased }
         )
         pushRoute(ScreenRoute.Player(req))
+        ensurePlayerEpisodesAndPrefetchNext(details, seasonNumber, episodeNumber, option.studioName, isOnline = true)
     }
 
     fun playTorrentRelease(
@@ -589,6 +985,57 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
             lastKnownEpisode = _seasonEpisodes.value.count { it.isReleased }
         )
         pushRoute(ScreenRoute.Player(req))
+        ensurePlayerEpisodesAndPrefetchNext(details, seasonNumber, episodeNumber, primaryStudio, isOnline = false)
+    }
+
+    private fun ensurePlayerEpisodesAndPrefetchNext(
+        details: MediaDetails,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        preferredStudio: String,
+        isOnline: Boolean
+    ) {
+        if (!details.isSeries || seasonNumber <= 0) return
+        nextEpisodePrefetchJob?.cancel()
+        nextEpisodePrefetchJob = viewModelScope.launch {
+            var eps = _seasonEpisodes.value.takeIf {
+                it.isNotEmpty() && it.first().seasonNumber == seasonNumber
+            } ?: catalogRepo.getCachedSeasonEpisodes(details.id, seasonNumber).orEmpty()
+
+            if (eps.isEmpty() && details.id > 0) {
+                eps = catalogRepo.getSeasonEpisodes(details.id, seasonNumber)
+                if (eps.isNotEmpty()) {
+                    if (_selectedSeason.value == seasonNumber && _activeDetails.value?.id == details.id) {
+                        _seasonEpisodes.value = eps
+                    }
+                    val curPlayer = (_currentRoute.value as? ScreenRoute.Player)?.request
+                    if (curPlayer != null &&
+                        curPlayer.mediaKey == details.mediaKey &&
+                        curPlayer.seasonNumber == seasonNumber &&
+                        curPlayer.seasonEpisodes.isEmpty()
+                    ) {
+                        val epObj = eps.firstOrNull { it.episodeNumber == curPlayer.episodeNumber }
+                        _currentRoute.value = ScreenRoute.Player(
+                            curPlayer.copy(
+                                episodeTitle = curPlayer.episodeTitle.ifBlank { epObj?.name.orEmpty() },
+                                seasonEpisodes = eps,
+                                lastKnownEpisode = eps.count { it.isReleased }
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (isOnline) {
+                // Wait 5s so initial video playback buffers at maximum speed, then warm the next episode stream!
+                delay(5_000L)
+                val nextInSeason = eps.firstOrNull { it.episodeNumber == episodeNumber + 1 && it.isReleased }
+                if (nextInSeason != null) {
+                    val fullDet = catalogRepo.getCachedDetails(details.mediaType, details.id) ?: details
+                    sourceAggregator.loadOnlineOnly(fullDet, nextInSeason.seasonNumber, nextInSeason.episodeNumber, preferredStudio)
+                }
+            }
+        }
     }
 
     fun playExternalMagnet(magnetUri: String) {
@@ -635,9 +1082,12 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     fun switchEpisodeInPlayer(nextEpisode: EpisodeItem, preferredStudio: String) {
         val currentReq = (_currentRoute.value as? ScreenRoute.Player)?.request ?: return
         val det = _activeDetails.value
-        if (preferredStudio.isNotBlank()) {
-            storage.savePreferredStudio(currentReq.mediaKey, preferredStudio)
+        val studioPref = preferredStudio.ifBlank { currentReq.selectedStudio }
+        if (studioPref.isNotBlank()) {
+            storage.savePreferredStudio(currentReq.mediaKey, studioPref)
         }
+        val nextSubtitle = "Сезон ${nextEpisode.seasonNumber} · Серия ${nextEpisode.episodeNumber}" +
+            (nextEpisode.name.takeIf { it.isNotBlank() }?.let { " — $it" } ?: "")
 
         // If watching a multi-episode season torrent pack, reuse the same magnet for the next episode!
         if (currentReq.magnetUri.isNotBlank()) {
@@ -645,46 +1095,100 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
                 seasonNumber = nextEpisode.seasonNumber,
                 episodeNumber = nextEpisode.episodeNumber,
                 episodeTitle = nextEpisode.name,
-                subtitle = "Сезон ${nextEpisode.seasonNumber} · Серия ${nextEpisode.episodeNumber} — ${nextEpisode.name}",
+                subtitle = nextSubtitle,
                 streamUrl = "",
                 startPositionMs = 0L,
-                selectedStudio = preferredStudio
+                selectedStudio = studioPref
             )
             _currentRoute.value = ScreenRoute.Player(nextReq)
             return
         }
 
-        viewModelScope.launch {
-            val detResolved = det?.takeIf { it.id == currentReq.mediaId && it.mediaType == currentReq.mediaType }
+        // Fast path: if the next episode stream was already pre-fetched into memory cache, switch in 0 ms!
+        val cachedDet = det?.takeIf { it.id == currentReq.mediaId && it.mediaType == currentReq.mediaType && it.imdbId.isNotBlank() }
+            ?: catalogRepo.getCachedDetails(currentReq.mediaType, currentReq.mediaId)
+        val prewarmedStreams = if (cachedDet != null) {
+            sourceAggregator.getCachedOnlineStreams(cachedDet, nextEpisode.seasonNumber, nextEpisode.episodeNumber, studioPref)
+        } else null
+        val prewarmedBest = prewarmedStreams?.firstOrNull()
+        if (cachedDet != null && prewarmedBest != null) {
+            val fastNextReq = currentReq.copy(
+                seasonNumber = nextEpisode.seasonNumber,
+                episodeNumber = nextEpisode.episodeNumber,
+                episodeTitle = nextEpisode.name,
+                subtitle = nextSubtitle,
+                streamUrl = prewarmedBest.streamUrl,
+                dashUrl = prewarmedBest.dashUrl,
+                fallbackUrl = prewarmedBest.fallbackUrl,
+                startPositionMs = 0L,
+                selectedStudio = prewarmedBest.studioName,
+                selectedAudioFormat = prewarmedBest.audioFormatLabel,
+                preferredAudioTrackIndex = prewarmedBest.preferredAudioIndex,
+                knownStreamVoices = prewarmedBest.allVoicesInStream,
+                externalSubtitles = prewarmedBest.subtitles,
+                embeddedSkips = prewarmedBest.embeddedSkips,
+                alternativeStreams = prewarmedStreams,
+                headers = prewarmedBest.headers
+            )
+            _currentRoute.value = ScreenRoute.Player(fastNextReq)
+            ensurePlayerEpisodesAndPrefetchNext(cachedDet, nextEpisode.seasonNumber, nextEpisode.episodeNumber, prewarmedBest.studioName, isOnline = true)
+            return
+        }
+
+        // Immediate transition shell: stop the finished episode right away and display clean next-episode connection overlay
+        val loadingNextReq = currentReq.copy(
+            seasonNumber = nextEpisode.seasonNumber,
+            episodeNumber = nextEpisode.episodeNumber,
+            episodeTitle = nextEpisode.name,
+            subtitle = nextSubtitle,
+            streamUrl = "",
+            dashUrl = "",
+            fallbackUrl = "",
+            startPositionMs = 0L,
+            selectedStudio = studioPref,
+            externalSubtitles = emptyList(),
+            embeddedSkips = emptyList()
+        )
+        _currentRoute.value = ScreenRoute.Player(loadingNextReq)
+
+        episodeSwitchJob?.cancel()
+        episodeSwitchJob = viewModelScope.launch {
+            val detResolved = cachedDet
                 ?: if (currentReq.mediaId > 0) catalogRepo.getMediaDetails(currentReq.mediaType, currentReq.mediaId) else null
             if (detResolved != null) {
                 val streams = sourceAggregator.loadOnlineOnly(
                     details = detResolved,
                     seasonNumber = nextEpisode.seasonNumber,
                     episodeNumber = nextEpisode.episodeNumber,
-                    preferredStudio = preferredStudio
+                    preferredStudio = studioPref
                 )
                 val best = streams.firstOrNull()
                 if (best != null) {
-                    val nextReq = currentReq.copy(
-                        seasonNumber = nextEpisode.seasonNumber,
-                        episodeNumber = nextEpisode.episodeNumber,
-                        episodeTitle = nextEpisode.name,
-                        subtitle = "Сезон ${nextEpisode.seasonNumber} · Серия ${nextEpisode.episodeNumber} — ${nextEpisode.name}",
-                        streamUrl = best.streamUrl,
-                        dashUrl = best.dashUrl,
-                        fallbackUrl = best.fallbackUrl,
-                        startPositionMs = 0L,
-                        selectedStudio = best.studioName,
-                        selectedAudioFormat = best.audioFormatLabel,
-                        preferredAudioTrackIndex = best.preferredAudioIndex,
-                        knownStreamVoices = best.allVoicesInStream,
-                        externalSubtitles = best.subtitles,
-                        embeddedSkips = best.embeddedSkips,
-                        alternativeStreams = streams,
-                        headers = best.headers
-                    )
-                    _currentRoute.value = ScreenRoute.Player(nextReq)
+                    val activePlayerReq = (_currentRoute.value as? ScreenRoute.Player)?.request
+                    if (activePlayerReq != null &&
+                        activePlayerReq.mediaKey == currentReq.mediaKey &&
+                        activePlayerReq.seasonNumber == nextEpisode.seasonNumber &&
+                        activePlayerReq.episodeNumber == nextEpisode.episodeNumber
+                    ) {
+                        val resolvedReq = activePlayerReq.copy(
+                            streamUrl = best.streamUrl,
+                            dashUrl = best.dashUrl,
+                            fallbackUrl = best.fallbackUrl,
+                            startPositionMs = 0L,
+                            selectedStudio = best.studioName,
+                            selectedAudioFormat = best.audioFormatLabel,
+                            preferredAudioTrackIndex = best.preferredAudioIndex,
+                            knownStreamVoices = best.allVoicesInStream,
+                            externalSubtitles = best.subtitles,
+                            embeddedSkips = best.embeddedSkips,
+                            alternativeStreams = streams,
+                            headers = best.headers
+                        )
+                        _currentRoute.value = ScreenRoute.Player(resolvedReq)
+                        ensurePlayerEpisodesAndPrefetchNext(detResolved, nextEpisode.seasonNumber, nextEpisode.episodeNumber, best.studioName, isOnline = true)
+                    }
+                } else {
+                    LimioLogger.warn("NEXT_EP", "No online streams returned for ${detResolved.mediaKey} S${nextEpisode.seasonNumber}E${nextEpisode.episodeNumber}")
                 }
             }
         }

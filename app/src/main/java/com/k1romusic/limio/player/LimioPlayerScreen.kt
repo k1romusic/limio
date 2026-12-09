@@ -235,28 +235,43 @@ fun LimioPlayerScreen(
         tvCapabilities ?: TvCapabilitiesDetector.detect(context, activity)
     }
 
-    var activeStreamUrl by remember(request) { mutableStateOf(request.streamUrl) }
-    var activeFallbackUrl by remember(request) { mutableStateOf(request.fallbackUrl) }
-    var activeDashUrl by remember(request) { mutableStateOf(request.dashUrl) }
-    var activeHeaders by remember(request) { mutableStateOf(request.headers) }
-    var activeExternalSubs by remember(request) { mutableStateOf(request.externalSubtitles) }
-    var activeKnownVoices by remember(request) { mutableStateOf(request.knownStreamVoices) }
-    var preferredAudioIdx by remember(request) { mutableIntStateOf(request.preferredAudioTrackIndex) }
-    var triedFallbackUrl by remember(request) { mutableStateOf(false) }
-    var torrentStatus by remember(request) {
+    val episodeSessionKey = remember(
+        request.mediaKey,
+        request.seasonNumber,
+        request.episodeNumber,
+        request.magnetUri,
+        request.isLiveTv,
+        request.isTrailer
+    ) {
+        "${request.mediaKey}|S${request.seasonNumber}E${request.episodeNumber}|${request.magnetUri}|${request.isLiveTv}|${request.isTrailer}"
+    }
+
+    var activeStreamUrl by remember(episodeSessionKey) { mutableStateOf(request.streamUrl) }
+    var activeFallbackUrl by remember(episodeSessionKey) { mutableStateOf(request.fallbackUrl) }
+    var activeDashUrl by remember(episodeSessionKey) { mutableStateOf(request.dashUrl) }
+    var activeHeaders by remember(episodeSessionKey) { mutableStateOf(request.headers) }
+    var activeExternalSubs by remember(episodeSessionKey) { mutableStateOf(request.externalSubtitles) }
+    var activeKnownVoices by remember(episodeSessionKey) { mutableStateOf(request.knownStreamVoices) }
+    var preferredAudioIdx by remember(episodeSessionKey) { mutableIntStateOf(request.preferredAudioTrackIndex) }
+    var triedFallbackUrl by remember(episodeSessionKey) { mutableStateOf(false) }
+    var hasPreparedEpisodeStream by remember(episodeSessionKey) { mutableStateOf(false) }
+    var hasTriggeredEpisodeSwitch by remember(episodeSessionKey) { mutableStateOf(false) }
+    var nextEpCountdownSec by remember(episodeSessionKey) { mutableIntStateOf(0) }
+    var autoNextDismissed by remember(episodeSessionKey) { mutableStateOf(false) }
+    var torrentStatus by remember(episodeSessionKey) {
         mutableStateOf(
             if (request.magnetUri.isNotBlank() && request.streamUrl.isBlank()) {
                 TorrentStreamStatus(stageText = "Подготовка…")
             } else null
         )
     }
-    var playerError by remember(request) { mutableStateOf("") }
+    var playerError by remember(episodeSessionKey) { mutableStateOf("") }
 
-    var controlsVisible by remember { mutableStateOf(false) }
-    var userExplicitlyOpenedOsd by remember { mutableStateOf(false) }
+    var controlsVisible by remember(episodeSessionKey) { mutableStateOf(false) }
+    var userExplicitlyOpenedOsd by remember(episodeSessionKey) { mutableStateOf(false) }
     var lastInteractionTick by remember { mutableIntStateOf(0) }
-    var activeSheet by remember { mutableStateOf(PlayerSheet.NONE) }
-    var sheetOpenedFrom by remember { mutableStateOf(PlayerSheet.NONE) }
+    var activeSheet by remember(episodeSessionKey) { mutableStateOf(PlayerSheet.NONE) }
+    var sheetOpenedFrom by remember(episodeSessionKey) { mutableStateOf(PlayerSheet.NONE) }
 
     // HUD-less Quick Seek (+15s / -15s additive taps & 2x -> 4x -> 8x -> 16x hold acceleration)
     var quickSeekVisible by remember { mutableStateOf(false) }
@@ -271,40 +286,57 @@ fun LimioPlayerScreen(
     var quickSeekLastPreviewMs by remember { mutableLongStateOf(0L) }
     var quickSeekTick by remember { mutableIntStateOf(0) }
 
-    var wantsToPlay by remember(request) { mutableStateOf(true) }
-    var isActuallyPlaying by remember(request) { mutableStateOf(false) }
-    var isBuffering by remember { mutableStateOf(true) }
+    var wantsToPlay by remember(episodeSessionKey) { mutableStateOf(true) }
+    var isActuallyPlaying by remember(episodeSessionKey) { mutableStateOf(false) }
+    var isBuffering by remember(episodeSessionKey) { mutableStateOf(true) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var scaleMode by remember { mutableStateOf(ScreenScaleMode.FIT) }
-    var manualQualityOverride by remember(request) { mutableStateOf(false) }
+    var manualQualityOverride by remember(episodeSessionKey) { mutableStateOf(false) }
 
     var sleepChoice by remember { mutableStateOf(SleepTimerChoice.OFF) }
     var sleepDeadlineEpochMs by remember { mutableLongStateOf(0L) }
     var sleepRemainingMin by remember { mutableIntStateOf(0) }
     var sleepTriggeredBanner by remember { mutableStateOf(false) }
 
-    var currentPosMs by remember(request) { mutableLongStateOf(request.startPositionMs) }
-    var bufferedPosMs by remember(request) { mutableLongStateOf(0L) }
-    var durationMs by remember(request) { mutableLongStateOf(0L) }
-    var videoWidth by remember(request) { mutableIntStateOf(0) }
-    var videoHeight by remember(request) { mutableIntStateOf(0) }
-    var videoFrameRate by remember(request) { mutableFloatStateOf(23.976f) }
-    var videoCodecName by remember(request) { mutableStateOf("") }
-    var videoBitrateMbps by remember(request) { mutableFloatStateOf(0f) }
-    var audioCodecSummary by remember(request) { mutableStateOf("") }
-    var hasRenderedFirstFrame by remember(request) { mutableStateOf(false) }
+    var currentPosMs by remember(episodeSessionKey) { mutableLongStateOf(request.startPositionMs) }
+    var bufferedPosMs by remember(episodeSessionKey) { mutableLongStateOf(0L) }
+    var durationMs by remember(episodeSessionKey) { mutableLongStateOf(0L) }
+    var videoWidth by remember(episodeSessionKey) { mutableIntStateOf(0) }
+    var videoHeight by remember(episodeSessionKey) { mutableIntStateOf(0) }
+    var videoFrameRate by remember(episodeSessionKey) { mutableFloatStateOf(23.976f) }
+    var videoCodecName by remember(episodeSessionKey) { mutableStateOf("") }
+    var videoBitrateMbps by remember(episodeSessionKey) { mutableFloatStateOf(0f) }
+    var audioCodecSummary by remember(episodeSessionKey) { mutableStateOf("") }
+    var hasRenderedFirstFrame by remember(episodeSessionKey) { mutableStateOf(false) }
     var videoSurfaceRef by remember { mutableStateOf<SurfaceView?>(null) }
 
-    var chosenStudio by remember(request) { mutableStateOf(request.selectedStudio) }
-    var chosenAudioFormat by remember(request) { mutableStateOf(request.selectedAudioFormat) }
+    var chosenStudio by remember(episodeSessionKey) { mutableStateOf(request.selectedStudio) }
+    var chosenAudioFormat by remember(episodeSessionKey) { mutableStateOf(request.selectedAudioFormat) }
 
-    var audioChoices by remember { mutableStateOf<List<AudioTrackChoice>>(emptyList()) }
-    var videoChoices by remember { mutableStateOf<List<VideoTrackChoice>>(emptyList()) }
-    var subtitleChoices by remember { mutableStateOf<List<SubtitleChoice>>(emptyList()) }
-    var appliedInitialAudioPref by remember(request) { mutableStateOf(false) }
+    var audioChoices by remember(episodeSessionKey) { mutableStateOf<List<AudioTrackChoice>>(emptyList()) }
+    var videoChoices by remember(episodeSessionKey) { mutableStateOf<List<VideoTrackChoice>>(emptyList()) }
+    var subtitleChoices by remember(episodeSessionKey) { mutableStateOf<List<SubtitleChoice>>(emptyList()) }
+    var appliedInitialAudioPref by remember(episodeSessionKey) { mutableStateOf(false) }
 
-    var skipSegments by remember(request) { mutableStateOf(EpisodeSkipSegments()) }
-    var lastAutoSkippedAdStart by remember(request) { mutableLongStateOf(-1L) }
+    var skipSegments by remember(episodeSessionKey) {
+        mutableStateOf(SkipIntroRepository.fromEmbedded(request.embeddedSkips))
+    }
+    var lastAutoSkippedAdStart by remember(episodeSessionKey) { mutableLongStateOf(-1L) }
+
+    // When ViewModel finishes resolving an async next-episode stream within the same episodeSessionKey, adopt it cleanly!
+    LaunchedEffect(episodeSessionKey, request.streamUrl) {
+        if (request.streamUrl.isNotBlank() && activeStreamUrl.isBlank()) {
+            activeHeaders = request.headers
+            activeFallbackUrl = request.fallbackUrl
+            activeDashUrl = request.dashUrl
+            activeExternalSubs = request.externalSubtitles
+            activeKnownVoices = request.knownStreamVoices
+            preferredAudioIdx = request.preferredAudioTrackIndex
+            if (request.selectedStudio.isNotBlank()) chosenStudio = request.selectedStudio
+            if (request.selectedAudioFormat.isNotBlank()) chosenAudioFormat = request.selectedAudioFormat
+            activeStreamUrl = request.streamUrl
+        }
+    }
 
     val rootFocus = remember { FocusRequester() }
     val playPauseFocus = remember { FocusRequester() }
@@ -346,20 +378,25 @@ fun LimioPlayerScreen(
         }
     }
 
-    LaunchedEffect(request.imdbId, request.seasonNumber, request.episodeNumber, request.embeddedSkips) {
+    LaunchedEffect(episodeSessionKey, request.imdbId, request.embeddedSkips) {
         if (!request.isLiveTv && !request.isTrailer) {
-            skipSegments = SkipIntroRepository.resolveSegments(
-                imdbId = request.imdbId,
-                isSeries = request.mediaType == "tv" || request.seasonNumber > 0,
-                seasonNumber = request.seasonNumber,
-                episodeNumber = request.episodeNumber,
-                embeddedSkips = request.embeddedSkips
-            )
+            val fast = SkipIntroRepository.fromEmbedded(request.embeddedSkips)
+            skipSegments = fast
+            if (request.imdbId.startsWith("tt") && (fast.intro == null || fast.outro == null)) {
+                skipSegments = SkipIntroRepository.resolveSegments(
+                    imdbId = request.imdbId,
+                    isSeries = request.mediaType == "tv" || request.seasonNumber > 0,
+                    seasonNumber = request.seasonNumber,
+                    episodeNumber = request.episodeNumber,
+                    embeddedSkips = request.embeddedSkips
+                )
+            }
         }
     }
 
-    LaunchedEffect(request.magnetUri) {
+    LaunchedEffect(request.magnetUri, request.seasonNumber, request.episodeNumber) {
         if (request.magnetUri.isNotBlank() && activeStreamUrl.isBlank()) {
+            torrentStatus = TorrentStreamStatus(stageText = "Подготовка серии…")
             val localUrl = LimioTorrentStreamer.startStream(
                 context = context,
                 magnetUri = request.magnetUri,
@@ -377,10 +414,22 @@ fun LimioPlayerScreen(
         }
     }
 
-    // Keep hardware tunneling OFF by default so pause/play and live audio/video track switches
-    // never stall on 32-bit TV MediaCodec HALs, while keeping 60Hz native refresh for TV MEMC!
-    val trackSelector = remember(context, tvCaps) {
-        DefaultTrackSelector(context).apply {
+    // Automatically fall back Dolby Vision -> HEVC HDR10/SDR EITHER when user selected "MEMC: Макс"
+    // OR automatically whenever the connected TV does NOT support Dolby Vision (e.g. Samsung HDR10+ or SDR TVs)!
+    val forceHdr10ForMemc = (motionMode == MotionMode.MEMC_STANDARD) || tvCaps.shouldFallbackDolbyVisionToHevc
+
+    val httpFactory = remember {
+        DefaultHttpDataSource.Factory()
+            .setUserAgent(LimioNetwork.USER_AGENT)
+            .setAllowCrossProtocolRedirects(true)
+    }
+
+    val exoPlayer = remember(forceHdr10ForMemc) {
+        httpFactory.setDefaultRequestProperties(activeHeaders)
+
+        // Each ExoPlayer instance MUST own its exclusive DefaultTrackSelector so releasing an older
+        // player never clears bandwidthMeter on a shared TrackSelector (ERROR_CODE_FAILED_RUNTIME_CHECK)!
+        val trackSelector = DefaultTrackSelector(context).apply {
             val builder = buildUponParameters()
                 .setTunnelingEnabled(false)
                 .setPreferredAudioLanguage("ru")
@@ -399,17 +448,6 @@ fun LimioPlayerScreen(
             }
             parameters = builder.build()
         }
-    }
-
-    // Automatically fall back Dolby Vision -> HEVC HDR10/SDR EITHER when user selected "MEMC: Макс"
-    // OR automatically whenever the connected TV does NOT support Dolby Vision (e.g. Samsung HDR10+ or SDR TVs)!
-    val forceHdr10ForMemc = (motionMode == MotionMode.MEMC_STANDARD) || tvCaps.shouldFallbackDolbyVisionToHevc
-
-    val exoPlayer = remember(activeHeaders, forceHdr10ForMemc) {
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(LimioNetwork.USER_AGENT)
-            .setAllowCrossProtocolRedirects(true)
-            .setDefaultRequestProperties(activeHeaders)
 
         val codecSelector = if (forceHdr10ForMemc) {
             // In "MEMC: Макс" mode, decode hybrid Dolby Vision streams via hardware HEVC Main10 HDR10
@@ -442,8 +480,18 @@ fun LimioPlayerScreen(
             .setInitialBitrateEstimate(28_000_000L)
             .build()
 
+        val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val isLowRamBox = am?.isLowRamDevice == true || (am?.memoryClass ?: 256) <= 128
+        val targetBufferBytes = if (isLowRamBox) 24 * 1024 * 1024 else 48 * 1024 * 1024
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(14_000, 45_000, 1_500, 3_000)
+            .setBufferDurationsMs(
+                if (isLowRamBox) 10_000 else 14_000,
+                if (isLowRamBox) 24_000 else 40_000,
+                1_500,
+                3_000
+            )
+            .setTargetBufferBytes(targetBufferBytes)
+            .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
         val movieAudioAttrs = AudioAttributes.Builder()
@@ -474,10 +522,61 @@ fun LimioPlayerScreen(
         exoPlayer.setPlaybackSpeed(playbackSpeed)
     }
 
-    LaunchedEffect(activeStreamUrl, activeExternalSubs, exoPlayer) {
-        if (activeStreamUrl.isBlank()) return@LaunchedEffect
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                if (exoPlayer.isPlaying || exoPlayer.playWhenReady) {
+                    exoPlayer.playWhenReady = false
+                    exoPlayer.pause()
+                    wantsToPlay = false
+                }
+                if (!request.isLiveTv && exoPlayer.currentPosition > 2_000L) {
+                    onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L), chosenStudio, chosenAudioFormat)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val prevReleasedEpisode = remember(request.seasonEpisodes, request.episodeNumber) {
+        request.seasonEpisodes.lastOrNull { it.episodeNumber < request.episodeNumber && it.isReleased }
+    }
+    val nextReleasedEpisode = remember(request.seasonEpisodes, request.episodeNumber) {
+        request.seasonEpisodes.firstOrNull { it.episodeNumber == request.episodeNumber + 1 && it.isReleased }
+    }
+
+    val switchToNextEpisodeOnce: () -> Boolean = {
+        val nextEp = nextReleasedEpisode
+        if (nextEp != null && !hasTriggeredEpisodeSwitch) {
+            hasTriggeredEpisodeSwitch = true
+            onSaveProgress(currentPosMs, durationMs, chosenStudio, chosenAudioFormat)
+            onSwitchEpisode(nextEp, chosenStudio)
+            true
+        } else {
+            false
+        }
+    }
+
+    LaunchedEffect(episodeSessionKey, activeStreamUrl, activeHeaders, activeExternalSubs, exoPlayer) {
+        if (activeStreamUrl.isBlank()) {
+            if (!hasPreparedEpisodeStream && exoPlayer.mediaItemCount > 0) {
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+            }
+            return@LaunchedEffect
+        }
+        httpFactory.setDefaultRequestProperties(activeHeaders)
         playerError = ""
-        val resumeAt = currentPosMs.coerceAtLeast(request.startPositionMs)
+        val resumeAt = if (!hasPreparedEpisodeStream) {
+            request.startPositionMs
+        } else {
+            currentPosMs.coerceAtLeast(request.startPositionMs)
+        }
+        hasPreparedEpisodeStream = true
 
         val itemBuilder = MediaItem.Builder().setUri(activeStreamUrl)
         if (activeExternalSubs.isNotEmpty()) {
@@ -491,13 +590,14 @@ fun LimioPlayerScreen(
             itemBuilder.setSubtitleConfigurations(subConfigs)
         }
 
-        LimioLogger.info("PLAYER", "Opening stream (${request.title} | studio=$chosenStudio): ${activeStreamUrl.take(96)}")
-        exoPlayer.setMediaItem(itemBuilder.build())
-        if (resumeAt > 3_000L && !request.isLiveTv) {
-            exoPlayer.seekTo(resumeAt)
-        }
+        val initialPosMs = if (resumeAt > 3_000L && !request.isLiveTv) resumeAt else 0L
+        LimioLogger.info("PLAYER", "Opening stream (${request.title} S${request.seasonNumber}E${request.episodeNumber} | studio=$chosenStudio): ${activeStreamUrl.take(96)}")
+        exoPlayer.setMediaItem(itemBuilder.build(), initialPosMs)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = wantsToPlay
+        if (wantsToPlay) {
+            exoPlayer.play()
+        }
     }
 
     val togglePlayPause: () -> Unit = {
@@ -524,7 +624,7 @@ fun LimioPlayerScreen(
         }
     }
 
-    DisposableEffect(exoPlayer, request) {
+    DisposableEffect(exoPlayer, episodeSessionKey) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 // Keep wantsToPlay decoupled from transient buffering so the Play/Pause button NEVER flip-flops!
@@ -539,20 +639,16 @@ fun LimioPlayerScreen(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 wantsToPlay = exoPlayer.playWhenReady && playbackState != Player.STATE_ENDED
-                if (playbackState == Player.STATE_ENDED && !request.isLiveTv) {
-                    onSaveProgress(exoPlayer.duration, exoPlayer.duration, chosenStudio, chosenAudioFormat)
+                if (playbackState == Player.STATE_ENDED && !request.isLiveTv && hasPreparedEpisodeStream) {
+                    val dur = exoPlayer.duration.coerceAtLeast(durationMs)
+                    onSaveProgress(dur, dur, chosenStudio, chosenAudioFormat)
                     if (sleepChoice == SleepTimerChoice.END_OF_FILE) {
                         sleepChoice = SleepTimerChoice.OFF
                         sleepTriggeredBanner = true
                         controlsVisible = true
                         return
                     }
-                    val nextEp = request.seasonEpisodes.firstOrNull {
-                        it.episodeNumber == request.episodeNumber + 1 && it.isReleased
-                    }
-                    if (nextEp != null) {
-                        onSwitchEpisode(nextEp, chosenStudio)
-                    } else {
+                    if (!switchToNextEpisodeOnce()) {
                         onClose()
                     }
                 }
@@ -692,18 +788,47 @@ fun LimioPlayerScreen(
             }
             exoPlayer.clearVideoFrameMetadataListener(frameListener)
             exoPlayer.removeListener(listener)
+        }
+    }
+
+    // Release ExoPlayer STRICTLY ONLY when the ExoPlayer instance itself leaves composition (never on episode switch!)
+    DisposableEffect(exoPlayer) {
+        onDispose {
             exoPlayer.release()
         }
     }
 
-    LaunchedEffect(exoPlayer, request, skipSegments, sleepChoice, sleepDeadlineEpochMs) {
+    LaunchedEffect(exoPlayer, episodeSessionKey, skipSegments, sleepChoice, sleepDeadlineEpochMs, nextReleasedEpisode) {
         var tick = 0
+        var tailStallTicks = 0
         while (true) {
-            if (activeStreamUrl.isNotBlank() && exoPlayer.playbackState != Player.STATE_IDLE) {
+            if (hasPreparedEpisodeStream && activeStreamUrl.isNotBlank() && exoPlayer.playbackState != Player.STATE_IDLE) {
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                 currentPosMs = pos
                 bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(pos)
                 durationMs = exoPlayer.duration.coerceAtLeast(0L)
+
+                // Guard against HLS/DASH tail-segment buffering hangs in the final 1.2s of an episode
+                if (!request.isLiveTv && !request.isTrailer &&
+                    durationMs >= 60_000L &&
+                    pos >= (durationMs - 1_200L) &&
+                    sleepChoice != SleepTimerChoice.END_OF_FILE
+                ) {
+                    if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                        if (!switchToNextEpisodeOnce() && !hasTriggeredEpisodeSwitch) {
+                            onClose()
+                        }
+                    } else if (isBuffering && nextReleasedEpisode != null) {
+                        tailStallTicks++
+                        if (tailStallTicks >= 3) {
+                            switchToNextEpisodeOnce()
+                        }
+                    } else {
+                        tailStallTicks = 0
+                    }
+                } else {
+                    tailStallTicks = 0
+                }
             }
             val pos = currentPosMs
 
@@ -737,14 +862,50 @@ fun LimioPlayerScreen(
         }
     }
 
-    val prevReleasedEpisode = remember(request.seasonEpisodes, request.episodeNumber) {
-        request.seasonEpisodes.lastOrNull { it.episodeNumber < request.episodeNumber && it.isReleased }
-    }
-    val nextReleasedEpisode = remember(request.seasonEpisodes, request.episodeNumber) {
-        request.seasonEpisodes.firstOrNull { it.episodeNumber == request.episodeNumber + 1 && it.isReleased }
+    val inEndCreditsWindow = remember(currentPosMs, durationMs, skipSegments, nextReleasedEpisode, request.isLiveTv, request.isTrailer) {
+        if (request.isLiveTv || request.isTrailer || nextReleasedEpisode == null) {
+            false
+        } else {
+            val outro = skipSegments.outro
+            (outro != null && currentPosMs >= outro.startMs) ||
+                (outro == null && durationMs >= 180_000L && currentPosMs >= (durationMs - 20_000L))
+        }
     }
 
-    val activeSkipPrompt: ActiveSkipPrompt? = remember(currentPosMs, skipSegments, nextReleasedEpisode, request.isLiveTv, request.isTrailer) {
+    LaunchedEffect(episodeSessionKey, inEndCreditsWindow, autoNextDismissed, sleepChoice) {
+        if (inEndCreditsWindow && !autoNextDismissed && nextReleasedEpisode != null && sleepChoice != SleepTimerChoice.END_OF_FILE) {
+            var rem = 8
+            nextEpCountdownSec = rem
+            while (rem > 0) {
+                delay(1_000L)
+                if (!inEndCreditsWindow || autoNextDismissed || hasTriggeredEpisodeSwitch) {
+                    nextEpCountdownSec = 0
+                    return@LaunchedEffect
+                }
+                if (wantsToPlay) {
+                    rem--
+                    nextEpCountdownSec = rem
+                }
+            }
+            if (inEndCreditsWindow && !autoNextDismissed && wantsToPlay) {
+                switchToNextEpisodeOnce()
+            }
+        } else {
+            nextEpCountdownSec = 0
+        }
+    }
+
+    val activeSkipPrompt: ActiveSkipPrompt? = remember(
+        currentPosMs,
+        durationMs,
+        skipSegments,
+        nextReleasedEpisode,
+        inEndCreditsWindow,
+        nextEpCountdownSec,
+        autoNextDismissed,
+        request.isLiveTv,
+        request.isTrailer
+    ) {
         if (request.isLiveTv || request.isTrailer) return@remember null
         val intro = skipSegments.intro
         val recap = skipSegments.recap
@@ -755,9 +916,31 @@ fun LimioPlayerScreen(
                 ActiveSkipPrompt(label = "Пропустить повтор · OK", targetMs = recap.endMs)
             intro != null && currentPosMs in intro.startMs..(intro.endMs - 1_500L) ->
                 ActiveSkipPrompt(label = "Пропустить заставку · OK", targetMs = intro.endMs)
-            outro != null && nextReleasedEpisode != null && currentPosMs >= outro.startMs ->
-                ActiveSkipPrompt(label = "Следующая серия · OK", targetMs = outro.endMs, switchToNextEpisode = true)
+            inEndCreditsWindow && nextReleasedEpisode != null -> {
+                val label = if (!autoNextDismissed && nextEpCountdownSec > 0) {
+                    "Следующая серия ($nextEpCountdownSec) · OK"
+                } else {
+                    "Следующая серия · OK"
+                }
+                ActiveSkipPrompt(label = label, targetMs = outro?.endMs ?: durationMs, switchToNextEpisode = true)
+            }
             else -> null
+        }
+    }
+
+    val triggerActiveSkipPrompt: () -> Boolean = {
+        val prompt = activeSkipPrompt
+        if (prompt != null) {
+            if (prompt.switchToNextEpisode && nextReleasedEpisode != null) {
+                switchToNextEpisodeOnce()
+            } else {
+                exoPlayer.seekTo(prompt.targetMs)
+                currentPosMs = prompt.targetMs
+                controlsVisible = false
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -920,11 +1103,15 @@ fun LimioPlayerScreen(
         }
     }
 
-    LaunchedEffect(activeSkipPrompt != null) {
+    LaunchedEffect(activeSkipPrompt != null, activeSkipPrompt?.switchToNextEpisode, controlsVisible, activeSheet) {
         if (!controlsVisible && activeSheet == PlayerSheet.NONE) {
             withFrameNanos { }
             if (activeSkipPrompt != null) {
                 runCatching { skipPromptFocus.requestFocus() }
+                delay(45L)
+                if (!controlsVisible && activeSheet == PlayerSheet.NONE) {
+                    runCatching { skipPromptFocus.requestFocus() }
+                }
             } else {
                 runCatching { rootFocus.requestFocus() }
             }
@@ -976,6 +1163,31 @@ fun LimioPlayerScreen(
                     return@onKeyEvent true
                 }
 
+                // Dedicated hardware Next/Previous Episode & Menu/Info keys on TV Box / AirMouse remotes
+                if (native.keyCode == AndroidKeyEvent.KEYCODE_MEDIA_NEXT) {
+                    if (native.action == AndroidKeyEvent.ACTION_UP && native.repeatCount == 0) {
+                        switchToNextEpisodeOnce()
+                    }
+                    return@onKeyEvent true
+                }
+                if (native.keyCode == AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+                    if (native.action == AndroidKeyEvent.ACTION_UP && native.repeatCount == 0) {
+                        prevReleasedEpisode?.let { prev ->
+                            onSaveProgress(currentPosMs, durationMs, chosenStudio, chosenAudioFormat)
+                            onSwitchEpisode(prev, chosenStudio)
+                        }
+                    }
+                    return@onKeyEvent true
+                }
+                if (native.keyCode == AndroidKeyEvent.KEYCODE_MENU || native.keyCode == AndroidKeyEvent.KEYCODE_INFO) {
+                    if (native.action == AndroidKeyEvent.ACTION_UP && native.repeatCount == 0) {
+                        commitPendingQuickSeekImmediately()
+                        userExplicitlyOpenedOsd = true
+                        controlsVisible = !controlsVisible
+                    }
+                    return@onKeyEvent true
+                }
+
                 // Dedicated hardware Rewind / Fast-Forward media keys ALWAYS use HUD-less Quick Seek!
                 if (native.keyCode == AndroidKeyEvent.KEYCODE_MEDIA_REWIND) {
                     if (controlsVisible && activeSheet == PlayerSheet.NONE) controlsVisible = false
@@ -1005,9 +1217,16 @@ fun LimioPlayerScreen(
                         }
                         AndroidKeyEvent.KEYCODE_DPAD_CENTER,
                         AndroidKeyEvent.KEYCODE_ENTER,
-                        AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        AndroidKeyEvent.KEYCODE_NUMPAD_ENTER,
+                        AndroidKeyEvent.KEYCODE_BUTTON_A -> {
                             if (activeSkipPrompt != null) {
-                                false
+                                // Fallback guarantee: if root Box holds focus instead of SkipOverlayButton,
+                                // pressing OK still triggers Skip Intro / Next Episode 100% of the time!
+                                if (native.action == AndroidKeyEvent.ACTION_UP && native.repeatCount == 0) {
+                                    commitPendingQuickSeekImmediately()
+                                    triggerActiveSkipPrompt()
+                                }
+                                true
                             } else {
                                 if (native.action == AndroidKeyEvent.ACTION_UP) {
                                     commitPendingQuickSeekImmediately()
@@ -1242,15 +1461,7 @@ fun LimioPlayerScreen(
                 SkipOverlayButton(
                     text = prompt.label,
                     modifier = if (!controlsVisible) Modifier.focusRequester(skipPromptFocus) else Modifier,
-                    onClick = {
-                        if (prompt.switchToNextEpisode && nextReleasedEpisode != null) {
-                            onSaveProgress(currentPosMs, durationMs, chosenStudio, chosenAudioFormat)
-                            onSwitchEpisode(nextReleasedEpisode, chosenStudio)
-                        } else {
-                            exoPlayer.seekTo(prompt.targetMs)
-                            controlsVisible = false
-                        }
-                    }
+                    onClick = { triggerActiveSkipPrompt() }
                 )
             }
         }
@@ -1319,7 +1530,7 @@ fun LimioPlayerScreen(
                         val subStatus = buildList {
                             if (chosenStudio.isNotBlank() && !request.isTrailer) add(chosenStudio)
                             if (videoHeight > 0) add("${videoHeight}p")
-                            if (tvCaps.showMemcControls && motionMode != MotionMode.CINEMA_24P) add(motionMode.shortBadge)
+                            if (tvCaps.hasHardwareMemcChip && motionMode != MotionMode.CINEMA_24P) add(motionMode.shortBadge)
                             if (playbackSpeed != 1.0f) add("${playbackSpeed}x")
                             if (sleepChoice == SleepTimerChoice.END_OF_FILE) add("Сон: в конце")
                             else if (sleepChoice.minutes > 0 && sleepRemainingMin > 0) add("Сон: $sleepRemainingMin мин")
@@ -1418,12 +1629,7 @@ fun LimioPlayerScreen(
                                 CircleIconButton(
                                     icon = Icons.Rounded.SkipNext,
                                     enabled = nextReleasedEpisode != null,
-                                    onClick = {
-                                        nextReleasedEpisode?.let { next ->
-                                            onSaveProgress(currentPosMs, durationMs, chosenStudio, chosenAudioFormat)
-                                            onSwitchEpisode(next, chosenStudio)
-                                        }
-                                    }
+                                    onClick = { switchToNextEpisodeOnce() }
                                 )
                             }
                         }
@@ -1478,7 +1684,7 @@ fun LimioPlayerScreen(
                                 }
                             )
 
-                            if (tvCaps.showMemcControls) {
+                            if (tvCaps.hasHardwareMemcChip) {
                                 CircleIconButton(
                                     icon = Icons.Rounded.MotionPhotosAuto,
                                     activeDot = motionMode != MotionMode.CINEMA_24P,
@@ -1615,8 +1821,12 @@ fun LimioPlayerScreen(
                                     if (tvCaps.showMemcControls) {
                                         SheetMenuRow(
                                             title = "Уплавнялка ТВ (MEMC)",
-                                            value = memcVal,
-                                            onClick = onCycleMotionMode
+                                            value = if (tvCaps.hasHardwareMemcChip) memcVal else "Не поддерживается",
+                                            onClick = {
+                                                if (tvCaps.hasHardwareMemcChip) {
+                                                    onCycleMotionMode()
+                                                }
+                                            }
                                         )
                                     }
                                     SheetMenuRow(

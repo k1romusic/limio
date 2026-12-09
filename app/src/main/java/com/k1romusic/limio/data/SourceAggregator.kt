@@ -41,6 +41,24 @@ class SourceAggregator {
             "http://jacred.freebie.tom.ru/api/v1.0/torrents"
         )
         private val EXCLUDED_UKR_TRACKERS = setOf("mazepa", "toloka", "hurtom")
+        private const val ONLINE_CACHE_TTL_MS = 5 * 60 * 1000L
+    }
+
+    private val onlineEpisodeCache = LinkedHashMap<String, Pair<Long, List<OnlineStreamOption>>>(24, 0.75f, true)
+
+    fun getCachedOnlineStreams(
+        details: MediaDetails,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        preferredStudio: String
+    ): List<OnlineStreamOption>? {
+        val key = "${details.mediaKey}|S${seasonNumber}E${episodeNumber}"
+        val now = System.currentTimeMillis()
+        val raw = synchronized(onlineEpisodeCache) {
+            val hit = onlineEpisodeCache[key]
+            if (hit != null && (now - hit.first) < ONLINE_CACHE_TTL_MS) hit.second else null
+        } ?: return null
+        return sortOnlineStreams(raw, preferredStudio)
     }
 
     suspend fun loadSources(
@@ -86,6 +104,10 @@ class SourceAggregator {
         episodeNumber: Int,
         preferredStudio: String
     ): List<OnlineStreamOption> = coroutineScope {
+        getCachedOnlineStreams(details, seasonNumber, episodeNumber, preferredStudio)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { return@coroutineScope it }
+
         val jobs = buildList {
             if (details.imdbId.isNotBlank()) {
                 add(async { withTimeoutOrNull(4_500L) { fetchMultiAudioEmbedStreams(details, seasonNumber, episodeNumber) }.orEmpty() })
@@ -105,19 +127,34 @@ class SourceAggregator {
             seenStudioProvider.add(key)
         }
 
-        deduped.sortedWith(
-            compareBy<OnlineStreamOption> {
-                // Clean ad-free versions ALWAYS go first; ad-warned versions stay available at the bottom!
-                if (it.hasAdsWarning) 1 else 0
-            }.thenByDescending {
-                VoiceNormalizer.studioMatchesPreference(it.studioName, preferredStudio)
-            }.thenByDescending {
-                it.qualityLabel.contains("4K") || it.qualityLabel.contains("1080p")
-            }.thenBy {
-                studioPriorityRank(it.studioName)
+        if (deduped.isNotEmpty()) {
+            val cacheKey = "${details.mediaKey}|S${seasonNumber}E${episodeNumber}"
+            synchronized(onlineEpisodeCache) {
+                if (onlineEpisodeCache.size >= 30) {
+                    onlineEpisodeCache.keys.firstOrNull()?.let { onlineEpisodeCache.remove(it) }
+                }
+                onlineEpisodeCache[cacheKey] = System.currentTimeMillis() to deduped
             }
-        )
+        }
+
+        sortOnlineStreams(deduped, preferredStudio)
     }
+
+    private fun sortOnlineStreams(
+        streams: List<OnlineStreamOption>,
+        preferredStudio: String
+    ): List<OnlineStreamOption> = streams.sortedWith(
+        compareBy<OnlineStreamOption> {
+            // Clean ad-free versions ALWAYS go first; ad-warned versions stay available at the bottom!
+            if (it.hasAdsWarning) 1 else 0
+        }.thenByDescending {
+            VoiceNormalizer.studioMatchesPreference(it.studioName, preferredStudio)
+        }.thenByDescending {
+            it.qualityLabel.contains("4K") || it.qualityLabel.contains("1080p")
+        }.thenBy {
+            studioPriorityRank(it.studioName)
+        }
+    )
 
     private fun studioPriorityRank(studioName: String): Int {
         val lower = studioName.lowercase(Locale.ROOT)
@@ -701,13 +738,23 @@ class SourceAggregator {
 
             val warnLabel = VoiceNormalizer.detectContentWarning(rawTitle, rawVoices)
             val studios = VoiceNormalizer.extractStudiosFromRelease(rawVoices, rawTitle)
-            val qInt = o.optInt("quality", 1080)
+            val rawQ = o.optInt("quality", 0)
+            val qInt = when {
+                rawQ >= 2000 || Regex("""\b(?:2160p|4K|UHD)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawTitle) -> 2160
+                rawQ in 1000..1999 || Regex("""\b(?:1080[pi]|BDRemux)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawTitle) -> 1080
+                rawQ in 600..999 || Regex("""\b(?:720p|BDRip|HDRip|WEB-DLRip|WEBRip)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawTitle) -> maxOf(rawQ, 720)
+                rawQ > 0 -> rawQ
+                else -> 1080
+            }
             val rawVType = o.optString("videotype", "sdr").lowercase(Locale.ROOT)
+            val isExplicitDv = rawVType.contains("dolby") || rawVType == "dv" ||
+                rawTitle.contains("Dolby Vision", ignoreCase = true) ||
+                Regex("""\b(?:DoVi|DV)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawTitle)
+            val isExplicitHdr = Regex("""\bHDR(?:10\+?)?\b|\bHLG\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawVType) ||
+                Regex("""\bHDR(?:10\+?)?\b|\bHLG\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawTitle)
             val normalizedVType = when {
-                rawVType.contains("dolby") || rawVType == "dv" ||
-                    rawTitle.contains("Dolby Vision", ignoreCase = true) ||
-                    Regex("""\bDV\b""").containsMatchIn(rawTitle) -> "dolbyvision"
-                rawVType.contains("hdr") || rawTitle.contains("HDR", ignoreCase = true) -> "hdr"
+                isExplicitDv -> "dolbyvision"
+                isExplicitHdr -> "hdr"
                 else -> "sdr"
             }
             val sizeBytes = o.optDouble("size", 0.0).toLong()
