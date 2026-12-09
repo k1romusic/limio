@@ -15,6 +15,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performKeyPress
@@ -60,7 +61,7 @@ class PlayerDpadControlsTest {
     @get:Rule
     val composeRule = createComposeRule()
 
-    private val screenshotDir = File("/Users/denis/.gemini/antigravity/brain/4a2c4343-cd92-4d04-b044-cce58903cdea")
+    private val screenshotDir: File? = System.getProperty("limio.test.screenshots")?.takeIf { it.isNotBlank() }?.let(::File)
 
     private fun sendRemoteKey(rule: ComposeContentTestRule, keyCode: Int, advanceMs: Long = 160L) {
         val now = android.os.SystemClock.uptimeMillis()
@@ -75,14 +76,15 @@ class PlayerDpadControlsTest {
     }
 
     private fun captureRootPng(activity: Activity?, fileName: String) {
-        if (activity == null || !screenshotDir.exists()) return
+        val dir = screenshotDir ?: return
+        if (activity == null || !dir.exists()) return
         runCatching {
             val view = activity.window.decorView
             if (view.width > 0 && view.height > 0) {
                 val bmp = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(bmp)
                 view.draw(canvas)
-                FileOutputStream(File(screenshotDir, fileName)).use { out ->
+                FileOutputStream(File(dir, fileName)).use { out ->
                     bmp.compress(Bitmap.CompressFormat.PNG, 92, out)
                 }
             }
@@ -1250,5 +1252,104 @@ class PlayerDpadControlsTest {
         }
         assertEquals(3, activeEpState.intValue)
         assertEquals(listOf(2, 3), switchedHistory)
+    }
+
+    @Test
+    fun autoPlaysImmediatelyAcrossSeriesVoiceSwitchTrailerAndLiveTv() {
+        composeRule.mainClock.autoAdvance = false
+
+        val seriesReq = PlaybackRequest(
+            mediaKey = "tv:95396",
+            mediaId = 95396,
+            mediaType = "tv",
+            title = "Разделение",
+            subtitle = "Сезон 1 · Серия 1 — Первая серия",
+            originalTitle = "Severance",
+            posterUrl = "",
+            backdropUrl = "",
+            year = "2025",
+            rating = 8.8,
+            imdbId = "",
+            seasonNumber = 1,
+            episodeNumber = 1,
+            episodeTitle = "Первая серия",
+            // Non-blank streamUrl triggers synchronous exoPlayer.setMediaItem() + exoPlayer.prepare() on mount!
+            streamUrl = "https://127.0.0.1:65530/test_series_s1e1.m3u8",
+            selectedStudio = "Red Head Sound",
+            selectedAudioFormat = "5.1"
+        )
+
+        val trailerReq = PlaybackRequest(
+            mediaKey = "movie:78",
+            mediaId = 78,
+            mediaType = "movie",
+            title = "Бегущий по лезвию",
+            subtitle = "Трейлер · Русский трейлер",
+            originalTitle = "Blade Runner",
+            posterUrl = "",
+            backdropUrl = "",
+            year = "1982",
+            rating = 8.1,
+            imdbId = "",
+            streamUrl = "https://127.0.0.1:65530/test_trailer_1080p.m3u8",
+            isTrailer = true,
+            selectedStudio = "Русский трейлер"
+        )
+
+        val liveTvReq = PlaybackRequest(
+            mediaKey = "tv_live:kino_tv",
+            mediaId = 0,
+            mediaType = "live",
+            title = "Кино ТВ HD",
+            subtitle = "Сейчас в эфире: Премьера",
+            originalTitle = "",
+            posterUrl = "",
+            backdropUrl = "",
+            year = "",
+            rating = 0.0,
+            imdbId = "",
+            streamUrl = "https://127.0.0.1:65530/test_live_channel.m3u8",
+            isLiveTv = true
+        )
+
+        val currentReqState = androidx.compose.runtime.mutableStateOf(seriesReq)
+
+        composeRule.setContent {
+            LimioPlayerScreen(
+                request = currentReqState.value,
+                motionMode = MotionMode.MEMC_AUTO,
+                onCycleMotionMode = {},
+                onSaveProgress = { _, _, _, _ -> },
+                onSwitchEpisode = { _, _ -> },
+                onClose = {}
+            )
+        }
+
+        // 1. Series / Voice-Picker launch with non-blank streamUrl: prepare() MUST keep autoplay ON ("Пауза" active, NOT "Воспроизвести")!
+        composeRule.mainClock.advanceTimeBy(350L)
+        Thread.sleep(80L)
+        composeRule.mainClock.advanceTimeBy(250L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 200L)
+        composeRule.onNodeWithContentDescription("Пауза").assertIsDisplayed()
+
+        // 2. Manual user pause flips button to "Воспроизвести", and pressing OK again resumes ("Пауза")
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 200L)
+        composeRule.onNodeWithContentDescription("Воспроизвести").assertIsDisplayed()
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 200L)
+        composeRule.onNodeWithContentDescription("Пауза").assertIsDisplayed()
+
+        // 3. Switching to Trailer tab request auto-plays immediately even if previous session was paused
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 150L) // pause first
+        composeRule.onNodeWithContentDescription("Воспроизвести").assertIsDisplayed()
+        composeRule.runOnIdle { currentReqState.value = trailerReq }
+        composeRule.mainClock.advanceTimeBy(350L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 200L)
+        composeRule.onNodeWithContentDescription("Пауза").assertIsDisplayed()
+
+        // 4. Switching to Live TV channel request auto-plays immediately
+        composeRule.runOnIdle { currentReqState.value = liveTvReq }
+        composeRule.mainClock.advanceTimeBy(350L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 200L)
+        composeRule.onNodeWithContentDescription("Пауза").assertIsDisplayed()
     }
 }

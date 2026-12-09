@@ -287,6 +287,7 @@ fun LimioPlayerScreen(
     var quickSeekTick by remember { mutableIntStateOf(0) }
 
     var wantsToPlay by remember(episodeSessionKey) { mutableStateOf(true) }
+    var userPausedManually by remember(episodeSessionKey) { mutableStateOf(false) }
     var isActuallyPlaying by remember(episodeSessionKey) { mutableStateOf(false) }
     var isBuffering by remember(episodeSessionKey) { mutableStateOf(true) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
@@ -506,6 +507,9 @@ fun LimioPlayerScreen(
             .setLoadControl(loadControl)
             .setAudioAttributes(movieAudioAttrs, true)
             .build()
+            .apply {
+                playWhenReady = !userPausedManually && !sleepTriggeredBanner
+            }
     }
 
     LaunchedEffect(motionMode, videoFrameRate, videoSurfaceRef, exoPlayer) {
@@ -527,9 +531,11 @@ fun LimioPlayerScreen(
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
                 if (exoPlayer.isPlaying || exoPlayer.playWhenReady) {
+                    userPausedManually = true
                     exoPlayer.playWhenReady = false
                     exoPlayer.pause()
                     wantsToPlay = false
+                    controlsVisible = true
                 }
                 if (!request.isLiveTv && exoPlayer.currentPosition > 2_000L) {
                     onSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L), chosenStudio, chosenAudioFormat)
@@ -571,11 +577,17 @@ fun LimioPlayerScreen(
         }
         httpFactory.setDefaultRequestProperties(activeHeaders)
         playerError = ""
-        val resumeAt = if (!hasPreparedEpisodeStream) {
+        val isInitialEpisodeLoad = !hasPreparedEpisodeStream
+        val resumeAt = if (isInitialEpisodeLoad) {
             request.startPositionMs
         } else {
             currentPosMs.coerceAtLeast(request.startPositionMs)
         }
+        if (isInitialEpisodeLoad && !sleepTriggeredBanner) {
+            userPausedManually = false
+        }
+        val shouldAutoPlay = !userPausedManually && !sleepTriggeredBanner
+        wantsToPlay = shouldAutoPlay
         hasPreparedEpisodeStream = true
 
         val itemBuilder = MediaItem.Builder().setUri(activeStreamUrl)
@@ -591,11 +603,14 @@ fun LimioPlayerScreen(
         }
 
         val initialPosMs = if (resumeAt > 3_000L && !request.isLiveTv) resumeAt else 0L
-        LimioLogger.info("PLAYER", "Opening stream (${request.title} S${request.seasonNumber}E${request.episodeNumber} | studio=$chosenStudio): ${activeStreamUrl.take(96)}")
+        LimioLogger.info("PLAYER", "Opening stream (${request.title} S${request.seasonNumber}E${request.episodeNumber} | studio=$chosenStudio | autoPlay=$shouldAutoPlay): ${activeStreamUrl.take(96)}")
+        // Set playWhenReady BEFORE setMediaItem/prepare so synchronous onPlaybackStateChanged(STATE_BUFFERING)
+        // inside prepare() never observes a stale playWhenReady=false and cancels autoplay!
+        exoPlayer.playWhenReady = shouldAutoPlay
         exoPlayer.setMediaItem(itemBuilder.build(), initialPosMs)
         exoPlayer.prepare()
-        exoPlayer.playWhenReady = wantsToPlay
-        if (wantsToPlay) {
+        if (shouldAutoPlay) {
+            exoPlayer.playWhenReady = true
             exoPlayer.play()
         }
     }
@@ -603,23 +618,25 @@ fun LimioPlayerScreen(
     val togglePlayPause: () -> Unit = {
         lastInteractionTick++
         if (exoPlayer.playbackState == Player.STATE_ENDED) {
+            userPausedManually = false
+            wantsToPlay = true
             exoPlayer.seekTo(0L)
             exoPlayer.playWhenReady = true
             exoPlayer.play()
-            wantsToPlay = true
             LimioLogger.info("PLAYER_UI", "Restarted ended stream via Play/Pause")
         } else {
-            val nextPlay = !exoPlayer.playWhenReady
+            val nextPlay = !wantsToPlay
+            userPausedManually = !nextPlay
+            wantsToPlay = nextPlay
             exoPlayer.playWhenReady = nextPlay
             if (nextPlay) {
-                if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                if (exoPlayer.playbackState == Player.STATE_IDLE && activeStreamUrl.isNotBlank()) {
                     exoPlayer.prepare()
                 }
                 exoPlayer.play()
             } else {
                 exoPlayer.pause()
             }
-            wantsToPlay = nextPlay
             LimioLogger.info("PLAYER_UI", "Toggled Play/Pause -> playWhenReady=$nextPlay (state=${exoPlayer.playbackState})")
         }
     }
@@ -629,26 +646,57 @@ fun LimioPlayerScreen(
             override fun onIsPlayingChanged(playing: Boolean) {
                 // Keep wantsToPlay decoupled from transient buffering so the Play/Pause button NEVER flip-flops!
                 isActuallyPlaying = playing
-                if (playing) sleepTriggeredBanner = false
+                if (playing) {
+                    sleepTriggeredBanner = false
+                    if (!userPausedManually) {
+                        wantsToPlay = true
+                    }
+                }
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                wantsToPlay = playWhenReady && exoPlayer.playbackState != Player.STATE_ENDED
+                if (playWhenReady) {
+                    if (exoPlayer.playbackState != Player.STATE_ENDED || !hasPreparedEpisodeStream) {
+                        wantsToPlay = true
+                    }
+                } else if (
+                    userPausedManually ||
+                    sleepTriggeredBanner ||
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                ) {
+                    if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                    ) {
+                        userPausedManually = true
+                        controlsVisible = true
+                    }
+                    wantsToPlay = false
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
-                wantsToPlay = exoPlayer.playWhenReady && playbackState != Player.STATE_ENDED
+                if (playbackState == Player.STATE_READY && hasPreparedEpisodeStream && !userPausedManually && !sleepTriggeredBanner) {
+                    wantsToPlay = true
+                    if (!exoPlayer.playWhenReady) {
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                    }
+                }
                 if (playbackState == Player.STATE_ENDED && !request.isLiveTv && hasPreparedEpisodeStream) {
                     val dur = exoPlayer.duration.coerceAtLeast(durationMs)
                     onSaveProgress(dur, dur, chosenStudio, chosenAudioFormat)
                     if (sleepChoice == SleepTimerChoice.END_OF_FILE) {
+                        userPausedManually = true
+                        wantsToPlay = false
                         sleepChoice = SleepTimerChoice.OFF
                         sleepTriggeredBanner = true
                         controlsVisible = true
                         return
                     }
                     if (!switchToNextEpisodeOnce()) {
+                        wantsToPlay = false
                         onClose()
                     }
                 }
@@ -835,6 +883,7 @@ fun LimioPlayerScreen(
             if (sleepChoice.minutes > 0 && sleepDeadlineEpochMs > 0L) {
                 val leftMs = sleepDeadlineEpochMs - System.currentTimeMillis()
                 if (leftMs <= 0L) {
+                    userPausedManually = true
                     exoPlayer.playWhenReady = false
                     exoPlayer.pause()
                     wantsToPlay = false
@@ -1283,7 +1332,18 @@ fun LimioPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        val showLoader = (activeStreamUrl.isBlank() || isBuffering) && playerError.isBlank()
+        // Pure black Compose shutter ABOVE SurfaceView until MediaCodec renders frame #1:
+        // prevents Amlogic/MediaTek YUV limited-range Y=16 dark-grey SurfaceView flash before video begins,
+        // and leaves composition completely once hasRenderedFirstFrame == true (preserving zero-overlay HWC Sideband!).
+        if (!hasRenderedFirstFrame && playerError.isBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            )
+        }
+
+        val showLoader = (activeStreamUrl.isBlank() || isBuffering || (!hasRenderedFirstFrame && wantsToPlay)) && playerError.isBlank()
         if (showLoader) {
             val tStat = torrentStatus
             if (tStat != null && request.magnetUri.isNotBlank()) {
@@ -1382,7 +1442,7 @@ fun LimioPlayerScreen(
                         )
                     }
                 }
-            } else {
+            } else if (isBuffering) {
                 // Mid-playback brief rebuffer: keep minimal so video stays unobstructed
                 CircularProgressIndicator(
                     color = Color.White.copy(alpha = 0.82f),
@@ -1605,6 +1665,7 @@ fun LimioPlayerScreen(
 
                             CircleIconButton(
                                 icon = if (wantsToPlay) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (wantsToPlay) "Пауза" else "Воспроизвести",
                                 size = 54.dp,
                                 iconSize = 28.dp,
                                 prominent = true,
@@ -1845,7 +1906,11 @@ fun LimioPlayerScreen(
                                         title = "Начать сначала",
                                         value = "",
                                         onClick = {
+                                            userPausedManually = false
+                                            wantsToPlay = true
                                             exoPlayer.seekTo(0L)
+                                            exoPlayer.playWhenReady = true
+                                            exoPlayer.play()
                                             currentPosMs = 0L
                                             activeSheet = PlayerSheet.NONE
                                             controlsVisible = false
@@ -1858,8 +1923,11 @@ fun LimioPlayerScreen(
                                             onClick = {
                                                 activeSheet = PlayerSheet.NONE
                                                 runCatching {
+                                                    userPausedManually = true
+                                                    exoPlayer.playWhenReady = false
                                                     exoPlayer.pause()
                                                     wantsToPlay = false
+                                                    controlsVisible = true
                                                     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                                                         setDataAndType(Uri.parse(activeStreamUrl), "video/*")
                                                         putExtra("title", request.title)
@@ -1918,6 +1986,12 @@ fun LimioPlayerScreen(
                                                     chosenStudio = choice.studioTitle
                                                     chosenAudioFormat = choice.formatDetail
                                                     audioChoices = extractAudioChoices(exoPlayer.currentTracks, activeKnownVoices)
+                                                    if (!sleepTriggeredBanner) {
+                                                        userPausedManually = false
+                                                        wantsToPlay = true
+                                                        exoPlayer.playWhenReady = true
+                                                        exoPlayer.play()
+                                                    }
                                                     onSaveProgress(currentPosMs, durationMs, chosenStudio, chosenAudioFormat)
                                                     LimioLogger.info("PLAYER_UI", "Switched muxed studio -> ${choice.studioTitle}")
                                                     activeSheet = PlayerSheet.NONE
@@ -1954,6 +2028,10 @@ fun LimioPlayerScreen(
                                                     triedFallbackUrl = false
                                                     activeDashUrl = alt.dashUrl
                                                     activeFallbackUrl = alt.fallbackUrl
+                                                    if (!sleepTriggeredBanner) {
+                                                        userPausedManually = false
+                                                        wantsToPlay = true
+                                                    }
                                                     if (alt.subtitles.isNotEmpty()) activeExternalSubs = alt.subtitles
                                                     if (alt.headers.isNotEmpty()) activeHeaders = alt.headers
                                                     if (alt.streamUrl == activeStreamUrl && exoPlayer.currentTracks.groups.isNotEmpty()) {
@@ -1962,6 +2040,10 @@ fun LimioPlayerScreen(
                                                             ?: parsed.firstOrNull { VoiceNormalizer.studioMatchesPreference(it.studioTitle, alt.studioName) }
                                                         if (match != null) {
                                                             selectAudioTrack(exoPlayer, exoPlayer.currentTracks, match.groupIndex, match.trackIndex)
+                                                        }
+                                                        if (!sleepTriggeredBanner) {
+                                                            exoPlayer.playWhenReady = true
+                                                            exoPlayer.play()
                                                         }
                                                     } else {
                                                         activeStreamUrl = alt.streamUrl
@@ -2260,6 +2342,7 @@ fun LimioPlayerScreen(
 private fun CircleIconButton(
     icon: ImageVector,
     modifier: Modifier = Modifier,
+    contentDescription: String? = null,
     size: Dp = 44.dp,
     iconSize: Dp = 22.dp,
     prominent: Boolean = false,
@@ -2297,7 +2380,7 @@ private fun CircleIconButton(
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = null,
+                contentDescription = contentDescription,
                 tint = tint,
                 modifier = Modifier.size(iconSize)
             )
@@ -3011,27 +3094,32 @@ private fun applyTvMotionPipeline(
         }
         if (sameResModes.isEmpty()) return
 
-        val targetMode = if (mode == MotionMode.CINEMA_24P && videoFps > 20f) {
-            sameResModes.minByOrNull { m ->
+        if (mode == MotionMode.CINEMA_24P && videoFps > 20f) {
+            val targetMode = sameResModes.minByOrNull { m ->
                 val ratio = m.refreshRate / videoFps
                 val nearestMultiple = kotlin.math.round(ratio).coerceAtLeast(1f)
                 abs(m.refreshRate - videoFps * nearestMultiple)
             }
-        } else {
-            sameResModes.maxByOrNull { it.refreshRate }
-        }
-
-        if (targetMode != null && targetMode.modeId != currentMode.modeId) {
+            if (targetMode != null && targetMode.modeId != currentMode.modeId) {
+                val params = activity.window.attributes
+                params.preferredDisplayModeId = targetMode.modeId
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    params.preferMinimalPostProcessing = false
+                }
+                activity.window.attributes = params
+                LimioLogger.info(
+                    "MEMC",
+                    "Switched TV display mode to ${targetMode.physicalWidth}x${targetMode.physicalHeight}@${targetMode.refreshRate}Hz | cadence=${videoFps}fps | ${mode.id}"
+                )
+            }
+        } else if (activity.window.attributes.preferredDisplayModeId != 0) {
             val params = activity.window.attributes
-            params.preferredDisplayModeId = targetMode.modeId
+            params.preferredDisplayModeId = 0
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 params.preferMinimalPostProcessing = false
             }
             activity.window.attributes = params
-            LimioLogger.info(
-                "MEMC",
-                "Switched TV display mode to ${targetMode.physicalWidth}x${targetMode.physicalHeight}@${targetMode.refreshRate}Hz | cadence=${videoFps}fps | ${mode.id}"
-            )
+            LimioLogger.info("MEMC", "Restored TV system default display mode | cadence=${videoFps}fps | ${mode.id}")
         } else {
             LimioLogger.info(
                 "MEMC",

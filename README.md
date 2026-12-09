@@ -1,13 +1,13 @@
-# LIMIO · by K1RO MUSIC (v1.8.8)
+# LIMIO · by K1RO MUSIC (v1.8.9)
 
-Нативный онлайн-кинотеатр и `4K HDR` торрент-стример «всё-в-одном» для **Android TV / Google TV / ТВ-приставок**, а также планшетов и смартфонов ARM (`com.k1romusic.limio`, `v1.8.8`, `versionCode = 25`) со встроенным **автообновлением по воздуху (OTA)** и **удалённым обновлением зеркал**.
+Нативный онлайн-кинотеатр и `4K HDR` торрент-стример «всё-в-одном» для **Android TV / Google TV / ТВ-приставок**, а также планшетов и смартфонов ARM (`com.k1romusic.limio`, `v1.8.9`, `versionCode = 26`) со встроенным **автообновлением по воздуху (OTA)** и **удалённым обновлением зеркал**.
 
 ---
 
 ## Структура папки проекта
 
 - `app/` — исходный код на Kotlin + Jetpack Compose + `Media3 ExoPlayer 1.5.0` + `FFmpeg Audio` + `libtorrent4j`, а также автотесты пульта (`PlayerDpadControlsTest.kt`, `VoiceAndSourceTest.kt`).
-- `release/LIMIO_v1.8.8.apk` — готовый релизный установочный APK (~34 МБ), подписанный постоянным ключом `limio-release.jks`.
+- `release/LIMIO_v1.8.9.apk` — готовый релизный установочный APK (~34 МБ), подписанный постоянным ключом `limio-release.jks`.
 - `tools/publish_update.sh` — скрипт публикации новой версии в один клик (собирает и подписывает APK, считает `SHA-256`, отправляет исходники в закрытый GitHub-репозиторий `k1romusic/limio` и выкладывает обновление по воздуху в `k1romusic/limio-updates`).
 - `tools/remote_config.json` — горячий конфиг зеркал каталога, онлайн-балансеров и торрент-индексаторов (обновляется на всех ТВ без переустановки APK).
 - `docs/ARCHITECTURE_AND_FEATURES.md` — подробное описание архитектуры, модулей, гибридного онлайн/торрент-движка и ТВ-интерфейса.
@@ -17,7 +17,7 @@
 
 ---
 
-## Главные возможности v1.8.8
+## Главные возможности v1.8.9
 
 - **Автообновления «по воздуху» (OTA) и горячий конфиг зеркал**: при запуске приложение проверяет новую версию в GitHub Releases, показывает окно обновления с описанием изменений, скачивает и проверяет `SHA-256` подпись APK прямо на ТВ. Списки зеркал (`remote_config.json`) обновляются в фоне вообще без переустановки программы.
 
@@ -37,7 +37,7 @@
 export JAVA_HOME="/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 ./gradlew clean testDebugUnitTest assembleRelease --max-workers=4 --no-daemon
-cp app/build/outputs/apk/release/app-release.apk release/LIMIO_v1.8.8.apk
+cp app/build/outputs/apk/release/app-release.apk release/LIMIO_v1.8.9.apk
 
 # Или выпустить обновление сразу для всех телевизоров друзей одной командой:
 ./tools/publish_update.sh "Описание новых функций"
@@ -49,7 +49,7 @@ ADB="$HOME/Library/Android/sdk/platform-tools/adb"
 TV_IP="192.168.1.116:5555"
 
 "$ADB" connect "$TV_IP"
-"$ADB" -s "$TV_IP" install -r release/LIMIO_v1.8.8.apk
+"$ADB" -s "$TV_IP" install -r release/LIMIO_v1.8.9.apk
 "$ADB" -s "$TV_IP" shell monkey -p com.k1romusic.limio -c android.intent.category.LEANBACK_LAUNCHER 1
 
 # Чтение внутреннего лога диагностики (включая [TV_CAPS] и [MEMC]):
