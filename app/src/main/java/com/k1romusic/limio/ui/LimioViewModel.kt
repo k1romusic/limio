@@ -238,6 +238,15 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     fun getRememberedBrowseFocusKey(section: NavSection): String =
         lastFocusedBrowseKeys[section].orEmpty()
 
+    private val shelfScrollOffsets = HashMap<String, Pair<Int, Int>>()
+
+    fun saveShelfScroll(section: NavSection, rowId: String, firstIndex: Int, scrollOffset: Int) {
+        shelfScrollOffsets["${section.name}|$rowId"] = firstIndex to scrollOffset
+    }
+
+    fun getShelfScroll(section: NavSection, rowId: String): Pair<Int, Int> =
+        shelfScrollOffsets["${section.name}|$rowId"] ?: (0 to 0)
+
     fun reloadCurrentSection() {
         val sec = _activeSection.value
         if (sec == NavSection.LIVE_TV) {
@@ -355,6 +364,7 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             // Fresh tab switch from sidebar starts cleanly at the top-left of the chosen section
             lastFocusedBrowseKeys.remove(section)
+            shelfScrollOffsets.keys.removeAll { it.startsWith("${section.name}|") }
             sectionFilterState[section] = "all" to ""
             _catalogPresetId.value = "all"
             _catalogGenreId.value = ""

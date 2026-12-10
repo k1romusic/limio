@@ -1,6 +1,8 @@
 package com.k1romusic.limio.ui
 
 import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -46,13 +48,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onKeyEvent
@@ -199,13 +204,19 @@ fun rememberFluidFocusScale(focused: Boolean, focusedScale: Float = 1.048f): Sta
     )
 }
 
+private val SilkyTvScrollAnimationSpec: AnimationSpec<Float> =
+    tween(durationMillis = 225, easing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f))
+
 /**
  * Replaces Android TV's default 30%-pivot TvBringIntoViewSpec, which otherwise shifts the screen
  * vertically even when moving horizontally between already-visible buttons (e.g. "Продолжить" -> "Торренты")!
- * Scrolls ONLY when the focused item is actually clipped outside the viewport edges.
+ * Scrolls ONLY when the focused item is actually clipped outside the viewport edges, using a non-oscillating Bezier glide.
  */
 @OptIn(ExperimentalFoundationApi::class)
 val CalmTvBringIntoViewSpec = object : BringIntoViewSpec {
+    @Deprecated("Overrides BringIntoViewSpec animation")
+    override val scrollAnimationSpec: AnimationSpec<Float> = SilkyTvScrollAnimationSpec
+
     override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
         if (containerSize <= 0f) return 0f
         val trailingEdge = offset + size
@@ -214,6 +225,32 @@ val CalmTvBringIntoViewSpec = object : BringIntoViewSpec {
             offset < 0f && trailingEdge > containerSize -> 0f
             offset < 0f -> offset
             else -> trailingEdge - containerSize
+        }
+    }
+}
+
+/**
+ * Smooth vertical shelf scrolling spec for Catalog & Library LazyColumns:
+ * - Includes 11% top headroom so scrolling UP reveals the shelf title Text above the poster in ONE single
+ *   continuous Bezier glide (zero two-stage `scrollToItem` teleport jerks!).
+ * - Includes 8% bottom headroom so scaled focused posters + year text never clip against the bottom TV bezel.
+ * - Returns 0f whenever the active shelf is already inside the comfort zone (0px twitch on horizontal moves!).
+ */
+@OptIn(ExperimentalFoundationApi::class)
+val SmoothVerticalCatalogBringIntoViewSpec = object : BringIntoViewSpec {
+    @Deprecated("Overrides BringIntoViewSpec animation")
+    override val scrollAnimationSpec: AnimationSpec<Float> = SilkyTvScrollAnimationSpec
+
+    override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
+        if (containerSize <= 0f) return 0f
+        val topHeadroom = (containerSize * 0.11f).coerceAtMost(132f)
+        val bottomHeadroom = (containerSize * 0.08f).coerceAtMost(96f)
+        val trailingEdge = offset + size
+        return when {
+            offset >= topHeadroom && trailingEdge <= (containerSize - bottomHeadroom) -> 0f
+            offset < topHeadroom && trailingEdge > (containerSize - bottomHeadroom) -> 0f
+            offset < topHeadroom -> offset - topHeadroom
+            else -> trailingEdge - (containerSize - bottomHeadroom)
         }
     }
 }
@@ -587,6 +624,8 @@ fun PosterMediaCard(
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
     val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.052f)
+    val cardShape = RoundedCornerShape(16.dp)
+    val borderCol = if (focused) palette.focusBorder else palette.glassSubtleBorder
 
     Column(
         modifier = modifier
@@ -595,13 +634,7 @@ fun PosterMediaCard(
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
     ) {
-        Surface(
-            color = palette.cardPlaceholder,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(
-                width = if (focused) 2.5.dp else 1.dp,
-                color = if (focused) palette.focusBorder else palette.glassSubtleBorder
-            ),
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
@@ -610,69 +643,79 @@ fun PosterMediaCard(
                     scaleX = s
                     scaleY = s
                 }
-        ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                if (card.posterUrl.isNotBlank()) {
-                    LimioRemoteImage(
-                        url = card.posterUrl,
-                        contentDescription = card.title,
-                        contentScale = ContentScale.Crop,
-                        maxPixelDim = 520,
-                        modifier = Modifier.fillMaxSize()
+                .clip(cardShape)
+                .background(palette.cardPlaceholder)
+                .drawWithContent {
+                    drawContent()
+                    val cr = CornerRadius(16.dp.toPx(), 16.dp.toPx())
+                    val strokeW = if (focused) 2.4.dp.toPx() else 1.dp.toPx()
+                    drawRoundRect(
+                        color = borderCol,
+                        cornerRadius = cr,
+                        style = Stroke(width = strokeW)
                     )
-                } else {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = card.title.take(2).uppercase(Locale.ROOT),
-                            color = palette.accentSky,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
                 }
-
-                // Frosted rating pill top-left (zero-RenderNode drawRoundRect Box instead of Surface clip!)
-                if (card.rating > 0.1) {
-                    val pillShape = RoundedCornerShape(8.dp)
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(7.dp)
-                            .background(Color(0xBF090D16), pillShape)
-                            .border(0.5.dp, Color(0x38FFFFFF), pillShape)
-                    ) {
-                        Text(
-                            text = String.format(Locale.US, "★ %.1f", card.rating),
-                            color = Color(0xFFF8FAFC),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
+        ) {
+            if (card.posterUrl.isNotBlank()) {
+                LimioRemoteImage(
+                    url = card.posterUrl,
+                    contentDescription = card.title,
+                    contentScale = ContentScale.Crop,
+                    maxPixelDim = 520,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = card.title.take(2).uppercase(Locale.ROOT),
+                        color = palette.accentSky,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
+            }
 
-                val topBadge = card.badge.ifBlank { if (card.mediaType == "tv") "СЕРИАЛ" else "" }
-                if (topBadge.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(7.dp)
-                            .background(
-                                if (card.badge.isNotBlank()) Color(0xD90284C7) else Color(0xB80F172A),
-                                RoundedCornerShape(8.dp)
-                            )
-                    ) {
-                        Text(
-                            text = topBadge,
-                            color = Color.White,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            // Frosted rating pill top-left (zero-RenderNode drawRoundRect Box instead of Surface clip!)
+            if (card.rating > 0.1) {
+                val pillShape = RoundedCornerShape(8.dp)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                        .background(Color(0xBF090D16), pillShape)
+                        .border(0.5.dp, Color(0x38FFFFFF), pillShape)
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "★ %.1f", card.rating),
+                        color = Color(0xFFF8FAFC),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            val topBadge = card.badge.ifBlank { if (card.mediaType == "tv") "СЕРИАЛ" else "" }
+            if (topBadge.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(7.dp)
+                        .background(
+                            if (card.badge.isNotBlank()) Color(0xD90284C7) else Color(0xB80F172A),
+                            RoundedCornerShape(8.dp)
                         )
-                    }
+                ) {
+                    Text(
+                        text = topBadge,
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
                 }
             }
         }
@@ -682,7 +725,7 @@ fun PosterMediaCard(
             text = card.title,
             color = if (focused) palette.accentSky else palette.textPrimary,
             fontSize = 13.sp,
-            fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

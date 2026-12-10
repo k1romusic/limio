@@ -5,7 +5,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -17,7 +18,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -51,8 +51,8 @@ object LimioImageCache {
     // Bounded decode concurrency: leaves CPU & memory bus headroom for 60 fps Compose UI on quad-core Cortex-A35/A53 boxes
     private val decodeSemaphore = Semaphore(3)
 
-    // 28 MB default RAM cache cap (dynamically tuned via configureForDevice for 1 GB..4 GB TV boxes)
-    private val memoryCache = object : LruCache<String, CachedImg>(28 * 1024) {
+    // 48 MB default RAM cache cap (dynamically tuned via configureForDevice: 12 MB on 1GB sticks, up to 68 MB on 4K TVs)
+    private val memoryCache = object : LruCache<String, CachedImg>(48 * 1024) {
         override fun sizeOf(key: String, value: CachedImg): Int = value.sizeKb.coerceAtLeast(1)
     }
 
@@ -63,8 +63,9 @@ object LimioImageCache {
             // 1 GB – 1.5 GB TV sticks: keep poster cache lean (12 MB) per Android TV Low-RAM guidelines
             12 * 1024
         } else {
-            // ~15% of app heap, clamped to 18..36 MB (never calling System.gc() so zRAM never thrashes)
-            ((memClassMb * 1024) * 15 / 100).coerceIn(18 * 1024, 36 * 1024)
+            // Modern 2GB..4GB+ TVs & 4K Smart TVs: 28..68 MB holds ~300 RGB_565 posters in RAM so vertical
+            // shelf scrolling NEVER evicts upper shelves or flashes dark placeholders on scroll-back!
+            ((memClassMb * 1024) * 25 / 100).coerceIn(28 * 1024, 68 * 1024)
         }
         synchronized(memoryCache) {
             memoryCache.resize(targetKb)
@@ -86,13 +87,45 @@ object LimioImageCache {
         return synchronized(memoryCache) { memoryCache.get(url) }?.image
     }
 
+    fun effectiveMaxPixelDim(context: Context, requestedMaxDim: Int): Int {
+        val screenW = context.resources.displayMetrics.widthPixels
+        return if (screenW in 1..2000 && requestedMaxDim in 420..800) {
+            (requestedMaxDim * 0.75f).toInt().coerceAtLeast(360)
+        } else {
+            requestedMaxDim
+        }
+    }
+
+    data class LoadedImageResult(val bitmap: ImageBitmap, val fromNetwork: Boolean)
+
     suspend fun loadBitmap(cacheRoot: File, rawUrl: String, maxPixelDim: Int = 960): ImageBitmap? =
+        loadBitmapDetailed(cacheRoot, rawUrl, maxPixelDim)?.bitmap
+
+    /**
+     * Background shelf pre-warmer: decodes and GPU-prepares (`prepareToDraw`) upcoming shelf posters into
+     * RAM ahead of D-Pad scrolling so entering shelves render on Frame 0 with zero flicker or pop-in!
+     */
+    suspend fun prefetchUrls(context: Context, urls: List<String>, requestedMaxDim: Int = 520) =
+        withContext(Dispatchers.IO) {
+            val cacheDir = context.cacheDir
+            val targetDim = effectiveMaxPixelDim(context, requestedMaxDim)
+            for (u in urls) {
+                if (u.isBlank()) continue
+                if (getFromMemory(u) != null) continue
+                loadBitmapDetailed(cacheDir, u, targetDim)
+            }
+        }
+
+    suspend fun loadBitmapDetailed(cacheRoot: File, rawUrl: String, maxPixelDim: Int = 960): LoadedImageResult? =
         withContext(Dispatchers.IO) {
             if (rawUrl.isBlank()) return@withContext null
-            synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let { return@withContext it.image }
+            synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let {
+                return@withContext LoadedImageResult(it.image, fromNetwork = false)
+            }
 
             val diskDir = File(cacheRoot, "limio_img_v2").apply { mkdirs() }
             val diskFile = File(diskDir, sha1Hex(rawUrl))
+            var downloadedFromNet = false
 
             val bytes: ByteArray? = if (diskFile.exists() && diskFile.length() > 256L) {
                 runCatching { diskFile.readBytes() }.getOrNull()
@@ -107,6 +140,7 @@ object LimioImageCache {
                     }
                 }
                 if (fetched != null) {
+                    downloadedFromNet = true
                     runCatching {
                         diskFile.writeBytes(fetched)
                         pruneDiskIfNeeded(diskDir)
@@ -119,17 +153,22 @@ object LimioImageCache {
 
             val decoded = decodeSemaphore.withPermit {
                 synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let { return@withPermit null }
-                decodeDownsampled(bytes, maxPixelDim)
+                decodeDownsampled(bytes, maxPixelDim)?.also { bmp ->
+                    // Pre-upload pixel buffer to hwui GPU texture cache on IO thread so RenderThread NEVER stalls mid-scroll!
+                    runCatching { bmp.prepareToDraw() }
+                }
             }
             if (decoded == null) {
-                return@withContext synchronized(memoryCache) { memoryCache.get(rawUrl) }?.image
+                return@withContext synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let {
+                    LoadedImageResult(it.image, fromNetwork = false)
+                }
             }
             val imgBitmap = decoded.asImageBitmap()
             val kb = (decoded.allocationByteCount / 1024).coerceAtLeast(1)
             synchronized(memoryCache) {
                 memoryCache.put(rawUrl, CachedImg(imgBitmap, kb))
             }
-            imgBitmap
+            LoadedImageResult(imgBitmap, fromNetwork = downloadedFromNet)
         }
 
     private fun buildMirrorCandidates(url: String): List<String> {
@@ -185,22 +224,29 @@ fun LimioRemoteImage(
 ) {
     val context = LocalContext.current
     val initialMemHit = remember(url) { LimioImageCache.getFromMemory(url) }
-    val wasInRamInitially = remember(url) { initialMemHit != null }
     var bitmap by remember(url) { mutableStateOf(initialMemHit) }
+    val fadeAnim = remember(url) { Animatable(if (initialMemHit != null) 1f else 0f) }
 
-    // Scale texture decode target to actual display density so 1080p TV boxes don't waste Mali-G31 bandwidth
     val effectiveMaxDim = remember(context, maxPixelDim) {
-        val screenW = context.resources.displayMetrics.widthPixels
-        if (screenW in 1..2000 && maxPixelDim in 420..800) {
-            (maxPixelDim * 0.75f).toInt().coerceAtLeast(360)
-        } else {
-            maxPixelDim
-        }
+        LimioImageCache.effectiveMaxPixelDim(context, maxPixelDim)
     }
 
     LaunchedEffect(url) {
         if (bitmap == null && url.isNotBlank()) {
-            bitmap = LimioImageCache.loadBitmap(context.cacheDir, url, effectiveMaxDim)
+            val res = LimioImageCache.loadBitmapDetailed(context.cacheDir, url, effectiveMaxDim)
+            if (res != null) {
+                if (!res.fromNetwork) {
+                    // Disk/RAM cache hit: snap immediately to 1f before setting bitmap so scrolling NEVER flashes!
+                    fadeAnim.snapTo(1f)
+                    bitmap = res.bitmap
+                } else {
+                    fadeAnim.snapTo(0f)
+                    bitmap = res.bitmap
+                    fadeAnim.animateTo(1f, tween(durationMillis = 170, easing = FastOutSlowInEasing))
+                }
+            }
+        } else if (bitmap != null && fadeAnim.value < 1f) {
+            fadeAnim.snapTo(1f)
         }
     }
 
@@ -208,31 +254,14 @@ fun LimioRemoteImage(
     Box(modifier = modifier.background(palette.cardPlaceholder)) {
         val bmp = bitmap
         if (bmp != null) {
-            if (wasInRamInitially) {
-                // Zero graphicsLayer / RenderNode alpha buffer when already cached in RAM!
-                Image(
-                    bitmap = bmp,
-                    contentDescription = contentDescription,
-                    contentScale = contentScale,
-                    modifier = Modifier.matchParentSize()
-                )
-            } else {
-                val alpha by animateFloatAsState(
-                    targetValue = 1f,
-                    animationSpec = tween(160),
-                    label = "imgFade"
-                )
-                Image(
-                    bitmap = bmp,
-                    contentDescription = contentDescription,
-                    contentScale = contentScale,
-                    modifier = if (alpha < 0.99f) {
-                        Modifier.matchParentSize().alpha(alpha)
-                    } else {
-                        Modifier.matchParentSize()
-                    }
-                )
-            }
+            // Pass alpha directly to DrawScope Image shader (ZERO .alpha() offscreen RenderNode layer creation/teardown flicker!)
+            Image(
+                bitmap = bmp,
+                contentDescription = contentDescription,
+                contentScale = contentScale,
+                alpha = fadeAnim.value,
+                modifier = Modifier.matchParentSize()
+            )
         }
     }
 }
