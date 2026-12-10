@@ -450,18 +450,24 @@ class DeviceMatrixStabilityTest {
         assertEquals("▲ 140 · Мгновенный старт", fastBadge)
         assertTrue(fastGreen)
 
-        // 6. Google TV soft-pivot vertical scroll spec invariants (540dp TV viewport, 265dp poster shelf)
+        // 6. Google TV continuous linear-pivot vertical scroll spec invariants (1080p & 4K physical pixel viewports)
+        // Mathematically proves ZERO mid-flight step discontinuities across every single pixel from +900 to -500!
         val spec = com.k1romusic.limio.ui.SmoothVerticalCatalogBringIntoViewSpec
-        // Row 0 below top header stays completely uncropped (0f)
-        assertEquals(0f, spec.calculateScrollDistance(offset = 186f, size = 265f, containerSize = 540f), 0.01f)
-        // Moving DOWN to Row 1 glides cleanly to the consistent 16% upper cinema anchor (86.4f)
-        val downScroll = spec.calculateScrollDistance(offset = 469f, size = 265f, containerSize = 540f)
-        assertEquals(469f - (540f * 0.16f), downScroll, 0.5f)
-        // Horizontal move on an already-anchored shelf returns exact 0f (zero vertical twitch!)
-        assertEquals(0f, spec.calculateScrollDistance(offset = 540f * 0.16f, size = 265f, containerSize = 540f), 0.01f)
-        // Moving UP to upper shelf glides smoothly to 14% topPivot (75.6f)
-        val upScroll = spec.calculateScrollDistance(offset = -197f, size = 265f, containerSize = 540f)
-        assertEquals(-197f - (540f * 0.14f), upScroll, 0.5f)
+        val pivot1080 = 1080f * 0.40f // 432.0px (~216dp)
+        var prevDist = spec.calculateScrollDistance(offset = 900f, size = 512f, containerSize = 1080f)
+        for (px in 899 downTo -500) {
+            val d = spec.calculateScrollDistance(offset = px.toFloat(), size = 512f, containerSize = 1080f)
+            val jump = kotlin.math.abs(d - prevDist)
+            assertTrue("Brick-wall discontinuity detected at offset=$px: prev=$prevDist, cur=$d, jump=$jump", jump <= 2.6f)
+            prevDist = d
+        }
+        // Horizontal move on an anchored shelf returns exact 0f (zero vertical twitch!)
+        assertEquals(0f, spec.calculateScrollDistance(offset = pivot1080, size = 512f, containerSize = 1080f), 0.01f)
+        // Moving DOWN to Row 1 glides smoothly by exact (offset - pivot) on both 1080p and 4K viewports
+        assertEquals(912f - pivot1080, spec.calculateScrollDistance(offset = 912f, size = 512f, containerSize = 1080f), 0.5f)
+        assertEquals(1824f - (2160f * 0.40f), spec.calculateScrollDistance(offset = 1824f, size = 1024f, containerSize = 2160f), 0.5f)
+        // Moving UP to an upper shelf glides smoothly by exact (offset - pivot)
+        assertEquals(-184f - pivot1080, spec.calculateScrollDistance(offset = -184f, size = 512f, containerSize = 1080f), 0.5f)
 
         // 7. ViewModel populates healthy alternativeTorrents for auto-failover while excluding partial series packs
         val app = ApplicationProvider.getApplicationContext<Application>()

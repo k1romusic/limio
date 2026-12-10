@@ -1,5 +1,7 @@
 package com.k1romusic.limio.model
 
+import androidx.compose.runtime.Immutable
+
 enum class NavSection(val title: String, val subtitle: String) {
     SEARCH("Поиск", "Название фильма, сериала, актёр или голосовой поиск"),
     HOME("Главная", "Продолжить просмотр и лучшие новинки"),
@@ -189,6 +191,7 @@ data class SubtitleTrackOption(
     val language: String = "ru"
 )
 
+@Immutable
 data class MediaCard(
     val id: Int,
     val mediaType: String, // "movie" or "tv"
@@ -205,6 +208,7 @@ data class MediaCard(
     val mediaKey: String get() = "$mediaType:$id"
 }
 
+@Immutable
 data class CatalogRow(
     val id: String,
     val title: String,
@@ -326,6 +330,7 @@ data class TorrentReleaseOption(
     val warningLabel: String = ""
 )
 
+@Immutable
 data class WatchHistoryEntry(
     val mediaKey: String,
     val id: Int,
@@ -349,6 +354,7 @@ data class WatchHistoryEntry(
     val updatedAt: Long
 )
 
+@Immutable
 data class TvProgramItem(
     val title: String,
     val startEpochMs: Long,
@@ -356,6 +362,7 @@ data class TvProgramItem(
     val description: String = ""
 )
 
+@Immutable
 data class TvChannel(
     val id: String,
     val name: String,

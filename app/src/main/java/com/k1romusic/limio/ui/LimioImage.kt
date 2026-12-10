@@ -58,8 +58,20 @@ object LimioImageCache {
 
     private data class CachedImg(val image: ImageBitmap, val sizeKb: Int)
 
+    // Global user-interaction cooldown stamp: updated directly from D-Pad key/scroll events with
+    // ZERO Compose state invalidations so background image decoding & ambient effects yield immediately!
+    @Volatile
+    private var lastScrollInteractionMs: Long = 0L
+
+    fun notifyScrollActivity() {
+        lastScrollInteractionMs = System.currentTimeMillis()
+    }
+
+    fun isRecentlyScrolling(cooldownMs: Long = 550L): Boolean =
+        (System.currentTimeMillis() - lastScrollInteractionMs) < cooldownMs
+
     // Bounded decode concurrency: leaves CPU & memory bus headroom for 60/120 fps Compose UI on 4-core TV SoCs
-    private val decodeSemaphore = Semaphore(3)
+    private val decodeSemaphore = Semaphore(2)
 
     // Sticky live mirror + penalty box so dead/blocked TMDB mirrors never stall every poster by 2.5-4s
     @Volatile
@@ -142,24 +154,10 @@ object LimioImageCache {
     ) = withContext(Dispatchers.IO) {
         val cacheDir = context.cacheDir
         val targetDim = effectiveMaxPixelDim(context, requestedMaxDim)
-        var lastPausedMs = 0L
         for (u in urls) {
             if (u.isBlank() || getFromMemory(u) != null) continue
-            while (shouldPause()) {
-                lastPausedMs = System.currentTimeMillis()
-                kotlinx.coroutines.delay(140L)
-            }
-            // Wait out a 450ms post-scroll cooldown so rapid consecutive D-Pad clicks NEVER contend
-            // with background BitmapFactory.decodeByteArray + prepareToDraw GPU texture uploads!
-            if (lastPausedMs > 0L) {
-                val sinceScrollMs = System.currentTimeMillis() - lastPausedMs
-                if (sinceScrollMs < 450L) {
-                    kotlinx.coroutines.delay(450L - sinceScrollMs)
-                    if (shouldPause()) {
-                        lastPausedMs = System.currentTimeMillis()
-                        continue
-                    }
-                }
+            while (shouldPause() || isRecentlyScrolling(650L)) {
+                kotlinx.coroutines.delay(160L)
             }
             loadBitmapDetailed(cacheDir, u, targetDim)
         }
@@ -350,10 +348,21 @@ fun LimioRemoteImage(
     maxPixelDim: Int = 640,
     drawPlaceholder: Boolean = true
 ) {
+    val palette = if (drawPlaceholder) LocalGlassPalette.current else null
+    val placeholderColor = palette?.cardPlaceholder
+
+    // ULTRA-FAST RAM-HIT PATH: zero Animatable, zero LaunchedEffect, zero coroutine, zero overdraw!
+    val memHit = remember(url) { LimioImageCache.getFromMemory(url) }
+    if (memHit != null) {
+        Canvas(modifier = modifier) {
+            drawBlitImage(memHit, contentScale, 1f)
+        }
+        return
+    }
+
     val context = LocalContext.current
-    val initialMemHit = remember(url) { LimioImageCache.getFromMemory(url) }
-    var bitmap by remember(url) { mutableStateOf(initialMemHit) }
-    val fadeAnim = remember(url) { Animatable(if (initialMemHit != null) 1f else 0f) }
+    var bitmap by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    val fadeAnim = remember(url) { Animatable(0f) }
 
     val effectiveMaxDim = remember(context, maxPixelDim) {
         LimioImageCache.effectiveMaxPixelDim(context, maxPixelDim)
@@ -361,71 +370,82 @@ fun LimioRemoteImage(
 
     LaunchedEffect(url) {
         if (bitmap == null && url.isNotBlank()) {
+            // Brief yield if user is flying down a shelf so skipped cards cancel before touching disk/decoder
+            if (LimioImageCache.isRecentlyScrolling(180L)) {
+                kotlinx.coroutines.delay(90L)
+            }
             val res = LimioImageCache.loadBitmapDetailed(context.cacheDir, url, effectiveMaxDim)
             if (res != null) {
-                if (!res.fromNetwork) {
-                    // Disk/RAM cache hit: snap immediately to 1f before setting bitmap so scrolling NEVER flashes!
+                if (!res.fromNetwork || LimioImageCache.isRecentlyScrolling(400L)) {
+                    // Disk/RAM hit or active scroll: snap directly to 1f (ZERO mid-scroll fade redraws!)
                     fadeAnim.snapTo(1f)
                     bitmap = res.bitmap
                 } else {
                     fadeAnim.snapTo(0f)
                     bitmap = res.bitmap
-                    fadeAnim.animateTo(1f, tween(durationMillis = 160, easing = FastOutSlowInEasing))
+                    fadeAnim.animateTo(1f, tween(durationMillis = 140, easing = FastOutSlowInEasing))
                 }
             }
-        } else if (bitmap != null && fadeAnim.value < 1f) {
-            fadeAnim.snapTo(1f)
         }
     }
 
-    val baseMod = if (drawPlaceholder) {
-        val palette = LocalGlassPalette.current
-        modifier.background(palette.cardPlaceholder)
-    } else {
-        modifier
-    }
-
-    // Pure Draw-Phase Canvas blit: `fadeAnim.value` is read STRICTLY inside DrawScope ->
-    // 0 recompositions during the 160ms fade-in AND 0 offscreen RenderNode alpha layers!
-    Canvas(modifier = baseMod) {
-        val bmp = bitmap ?: return@Canvas
-        val dstW = size.width
-        val dstH = size.height
-        val srcW = bmp.width
-        val srcH = bmp.height
-        if (dstW <= 0f || dstH <= 0f || srcW <= 0 || srcH <= 0) return@Canvas
+    // Pure Draw-Phase Canvas blit: placeholder is drawn ONLY when bitmap == null (ZERO overdraw once loaded!)
+    Canvas(modifier = modifier) {
+        val bmp = bitmap
+        if (bmp == null) {
+            if (placeholderColor != null) {
+                drawRect(color = placeholderColor)
+            }
+            return@Canvas
+        }
         val a = fadeAnim.value.coerceIn(0f, 1f)
-        if (a <= 0.004f) return@Canvas
-
-        if (contentScale == ContentScale.Fit) {
-            val scale = min(dstW / srcW.toFloat(), dstH / srcH.toFloat())
-            val outW = (srcW * scale).roundToInt().coerceAtLeast(1)
-            val outH = (srcH * scale).roundToInt().coerceAtLeast(1)
-            val dx = ((dstW - outW) * 0.5f).roundToInt()
-            val dy = ((dstH - outH) * 0.5f).roundToInt()
-            drawImage(
-                image = bmp,
-                dstOffset = IntOffset(dx, dy),
-                dstSize = IntSize(outW, outH),
-                alpha = a,
-                filterQuality = FilterQuality.Low
-            )
-        } else {
-            // ContentScale.Crop (center-cropped integer source rect -> single hardware drawImage pass, zero extra clip!)
-            val scale = max(dstW / srcW.toFloat(), dstH / srcH.toFloat())
-            val cropSrcW = (dstW / scale).roundToInt().coerceIn(1, srcW)
-            val cropSrcH = (dstH / scale).roundToInt().coerceIn(1, srcH)
-            val sx = ((srcW - cropSrcW) / 2).coerceAtLeast(0)
-            val sy = ((srcH - cropSrcH) / 2).coerceAtLeast(0)
-            drawImage(
-                image = bmp,
-                srcOffset = IntOffset(sx, sy),
-                srcSize = IntSize(cropSrcW, cropSrcH),
-                dstOffset = IntOffset.Zero,
-                dstSize = IntSize(dstW.roundToInt().coerceAtLeast(1), dstH.roundToInt().coerceAtLeast(1)),
-                alpha = a,
-                filterQuality = FilterQuality.Low
-            )
+        if (a < 0.995f && placeholderColor != null) {
+            drawRect(color = placeholderColor)
         }
+        if (a > 0.004f) {
+            drawBlitImage(bmp, contentScale, a)
+        }
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBlitImage(
+    bmp: ImageBitmap,
+    contentScale: ContentScale,
+    alpha: Float
+) {
+    val dstW = size.width
+    val dstH = size.height
+    val srcW = bmp.width
+    val srcH = bmp.height
+    if (dstW <= 0f || dstH <= 0f || srcW <= 0 || srcH <= 0) return
+
+    if (contentScale == ContentScale.Fit) {
+        val scale = min(dstW / srcW.toFloat(), dstH / srcH.toFloat())
+        val outW = (srcW * scale).roundToInt().coerceAtLeast(1)
+        val outH = (srcH * scale).roundToInt().coerceAtLeast(1)
+        val dx = ((dstW - outW) * 0.5f).roundToInt()
+        val dy = ((dstH - outH) * 0.5f).roundToInt()
+        drawImage(
+            image = bmp,
+            dstOffset = IntOffset(dx, dy),
+            dstSize = IntSize(outW, outH),
+            alpha = alpha,
+            filterQuality = FilterQuality.Low
+        )
+    } else {
+        val scale = max(dstW / srcW.toFloat(), dstH / srcH.toFloat())
+        val cropSrcW = (dstW / scale).roundToInt().coerceIn(1, srcW)
+        val cropSrcH = (dstH / scale).roundToInt().coerceIn(1, srcH)
+        val sx = ((srcW - cropSrcW) / 2).coerceAtLeast(0)
+        val sy = ((srcH - cropSrcH) / 2).coerceAtLeast(0)
+        drawImage(
+            image = bmp,
+            srcOffset = IntOffset(sx, sy),
+            srcSize = IntSize(cropSrcW, cropSrcH),
+            dstOffset = IntOffset.Zero,
+            dstSize = IntSize(dstW.roundToInt().coerceAtLeast(1), dstH.roundToInt().coerceAtLeast(1)),
+            alpha = alpha,
+            filterQuality = FilterQuality.Low
+        )
     }
 }

@@ -116,7 +116,7 @@ fun DetailsScreen(vm: LimioViewModel) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(palette.stageBg),
+                    .background(palette.stageBgColor),
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -156,7 +156,7 @@ fun DetailsScreen(vm: LimioViewModel) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.stageBg)
+            .background(palette.stageBgColor)
     ) {
         // Full-bleed atmospheric backdrop with smooth Liquid Glass vignette
         if (det.backdropUrl.isNotBlank()) {

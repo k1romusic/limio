@@ -27,3 +27,7 @@
 7. **Ресурсы Mac (16 ГБ RAM) и уборка:**
    - Запуск Gradle строго с `--max-workers=4 --no-daemon`.
    - После любых проверок на приставке или эмуляторе (`/Volumes/SSDHII/K1RO-Models/android-emulator`) обязательно гасить `qemu` и `adb kill-server`, проверяя отсутствие висячих процессов через `ps`, а сборочные кэши убирать в `~/.Trash`.
+8. **Маршрутизация моделей Gemini 4 (Android / TV APK):**
+   - Основная разработка фич, Media3, Compose UI и фиксы — **`Gemini 4 Neon (High)`** (или `Orchestrator`: `Neon High` + `Hydrogen High`); **`Carbon`** для повседневной сборки APK не использовать.
+   - Перед публикацией релиза (`publish_update.sh`) — прогонять чистый аудит через субагента **`release-auditor`** (`model: pro`) или в новом чате на **`Gemini 4 Neon (Extra)`**.
+   - Рутинные правки строк, ресурсов, типовых тестов — **`Gemini 4 Hydrogen (High)`** или субагент **`fast-worker`** (`model: flash`).

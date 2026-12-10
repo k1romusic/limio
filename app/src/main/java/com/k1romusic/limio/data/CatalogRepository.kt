@@ -38,7 +38,9 @@ class CatalogRepository {
             "https://nmapi.duckdns.org/3",
             "https://api.themoviedb.org/3"
         )
-        private const val POSTER_BASE = "http://nmtmdb.duckdns.org/t/p/w500"
+        // w342 (342x513px) exceeds 1080p TV 148dp card native pixels (296x444px) while cutting
+        // decode time, GPU texture upload bandwidth, and RAM footprint by >2.1x during 60 FPS scroll!
+        private const val POSTER_BASE = "http://nmtmdb.duckdns.org/t/p/w342"
         private const val BACKDROP_BASE = "http://nmtmdb.duckdns.org/t/p/w1280"
         private const val PROFILE_BASE = "http://nmtmdb.duckdns.org/t/p/w342"
         private const val STILL_BASE = "http://nmtmdb.duckdns.org/t/p/w500"
