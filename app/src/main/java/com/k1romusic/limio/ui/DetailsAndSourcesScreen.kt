@@ -23,10 +23,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -96,8 +96,8 @@ fun DetailsScreen(vm: LimioViewModel) {
     val favorites by vm.storage.favorites.collectAsStateWithLifecycle()
     val tvCaps by vm.tvCapabilities.collectAsStateWithLifecycle()
 
-    val detailsPrefetchStrategy = remember { LazyListPrefetchStrategy(nestedPrefetchItemCount = 6) }
-    val listState = rememberLazyListState(prefetchStrategy = detailsPrefetchStrategy)
+    val detailsCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.85f, behindFraction = 0.45f) }
+    val listState = rememberLazyListState(cacheWindow = detailsCacheWindow)
     val primaryBtnFocus = remember { FocusRequester() }
     val torrentBtnFocus = remember { FocusRequester() }
     var openedPickerViaTorrents by remember { mutableStateOf(false) }
@@ -744,6 +744,7 @@ private fun EpisodeCardItem(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SourceAndVoicePickerOverlay(
     details: MediaDetails,
@@ -1147,7 +1148,11 @@ private fun SourceAndVoicePickerOverlay(
                         }
                     }
                 } else {
+                    val pickerCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.85f, behindFraction = 0.45f) }
+                    val pickerListState = rememberLazyListState(cacheWindow = pickerCacheWindow)
+                    CompositionLocalProvider(LocalBringIntoViewSpec provides SmoothVerticalCatalogBringIntoViewSpec) {
                     LazyColumn(
+                        state = pickerListState,
                         contentPadding = PaddingValues(vertical = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(9.dp),
                         modifier = Modifier
@@ -1264,6 +1269,7 @@ private fun SourceAndVoicePickerOverlay(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -1428,6 +1434,29 @@ internal fun extractPartialTorrentMaxEpisode(rawTitle: String, totalReleasedInSe
     return null
 }
 
+private val SourceRowShape = RoundedCornerShape(14.dp)
+private val SourceBadgeShape = RoundedCornerShape(8.dp)
+
+/**
+ * Honest bitrate-and-seed-aware speed indicator for torrent releases:
+ * Prevents sluggish 60-80 GB BDRemuxes with 20 stale indexer seeds from being mislabeled "Мгновенный старт",
+ * while well-seeded streams (e.g. 10 GB / 30+ seeds or 42 GB / 60+ seeds) keep instant-start classification.
+ */
+internal fun classifyTorrentSpeed(torrent: TorrentReleaseOption): Pair<String, Boolean> {
+    val seeds = torrent.seeds
+    val sizeGb = if (torrent.sizeBytes > 0L) torrent.sizeBytes / (1024.0 * 1024.0 * 1024.0) else 0.0
+    return when {
+        (seeds >= 25 && sizeGb <= 26.0) || (seeds >= 55 && sizeGb <= 52.0) || seeds >= 90 ->
+            "▲ $seeds · Мгновенный старт" to true
+        (seeds >= 10 && sizeGb <= 36.0) || seeds >= 25 ->
+            "▲ $seeds · Хорошая скорость" to true
+        seeds >= 8 && sizeGb > 36.0 ->
+            "▲ $seeds · Тяжёлый файл · быстрый Wi-Fi" to false
+        else ->
+            "▲ $seeds · Мало раздающих" to false
+    }
+}
+
 @Composable
 private fun OnlineStreamRowItem(
     option: OnlineStreamOption,
@@ -1439,7 +1468,7 @@ private fun OnlineStreamRowItem(
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
     val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.015f)
-    val shape = RoundedCornerShape(14.dp)
+    val shape = SourceRowShape
 
     Surface(
         color = when {
@@ -1519,7 +1548,7 @@ private fun TorrentRowItem(
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
     val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.015f)
-    val shape = RoundedCornerShape(14.dp)
+    val shape = SourceRowShape
 
     Surface(
         color = when {
@@ -1588,7 +1617,7 @@ private fun TorrentRowItem(
             Column(horizontalAlignment = Alignment.End) {
                 Surface(
                     color = if (focused) palette.focusText.copy(alpha = 0.12f) else palette.accentFill,
-                    shape = RoundedCornerShape(8.dp)
+                    shape = SourceBadgeShape
                 ) {
                     Text(
                         text = torrent.videoBadge,
@@ -1599,14 +1628,12 @@ private fun TorrentRowItem(
                     )
                 }
                 Spacer(Modifier.height(5.dp))
-                val speedText = when {
-                    torrent.seeds >= 20 -> "▲ ${torrent.seeds} · Мгновенный старт"
-                    torrent.seeds >= 5 -> "▲ ${torrent.seeds} · Хорошая скорость"
-                    else -> "▲ ${torrent.seeds} · Мало раздающих"
+                val (speedText, isFastGreen) = remember(torrent.seeds, torrent.sizeBytes) {
+                    classifyTorrentSpeed(torrent)
                 }
                 Text(
                     text = speedText,
-                    color = if (focused) palette.focusText else if (torrent.seeds >= 5) palette.seedGreen else palette.textSecondary,
+                    color = if (focused) palette.focusText else if (isFastGreen) palette.seedGreen else palette.textSecondary,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold
                 )

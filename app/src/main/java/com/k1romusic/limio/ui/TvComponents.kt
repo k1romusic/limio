@@ -1,6 +1,7 @@
 package com.k1romusic.limio.ui
 
 import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -39,15 +40,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusEventModifierNode
+import androidx.compose.ui.focus.FocusState
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -59,14 +60,20 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.onKeyEvent
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyInputModifierNode
+import androidx.compose.ui.input.pointer.SuspendingPointerInputModifierNode
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.node.DelegatingNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.SemanticsModifierNode
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -79,6 +86,7 @@ import com.k1romusic.limio.model.TrailerItem
 import com.k1romusic.limio.model.WatchHistoryEntry
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.PI
@@ -185,6 +193,11 @@ val LocalGlassPalette = compositionLocalOf { DarkLiquidGlass }
  */
 val LocalFluidMotion = compositionLocalOf { true }
 
+private val PosterCardShape = RoundedCornerShape(16.dp)
+private val PosterBadgeShape = RoundedCornerShape(8.dp)
+private val ActionBtnShape = RoundedCornerShape(14.dp)
+private val PosterRatingTextStyle = TextStyle(fontFeatureSettings = "tnum")
+
 /**
  * GPU-only spring focus scale state: read `.value` strictly inside `Modifier.graphicsLayer { ... }`
  * so focus transitions run on the RenderThread at 60/120 FPS with ZERO recomposition or layout passes!
@@ -195,7 +208,7 @@ fun rememberFluidFocusScale(focused: Boolean, focusedScale: Float = 1.048f): Sta
     return animateFloatAsState(
         targetValue = if (fluid && focused) focusedScale else 1f,
         animationSpec = if (fluid) {
-            spring(dampingRatio = 0.82f, stiffness = 540f)
+            spring(dampingRatio = 0.84f, stiffness = 480f)
         } else {
             snap()
         },
@@ -204,18 +217,47 @@ fun rememberFluidFocusScale(focused: Boolean, focusedScale: Float = 1.048f): Sta
 }
 
 /**
- * Google TV / Material 3 Expressive critically-damped spring scroll spec:
- * Unlike fixed-duration `tween` (which resets its velocity curve on every rapid D-Pad tap or key-repeat
- * and creates a "surge -> brake -> surge" sawtooth stutter), a critically-damped `spring` (dampingRatio = 1.0f)
- * preserves physical scroll velocity seamlessly across consecutive D-Pad presses with ZERO bounce overshoot!
+ * Zero-recomposition focus scale for high-frequency LazyColumn/LazyRow cards:
+ * Reads `focusedState.value` strictly inside a `snapshotFlow` coroutine -> focusing/unfocusing
+ * a poster card triggers ZERO recomposition of `PosterMediaCard` or its `LimioRemoteImage`!
  */
-private val SilkyTvScrollAnimationSpec: AnimationSpec<Float> =
-    spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 660f)
+@Composable
+fun rememberZeroRecompFocusScale(
+    focusedState: State<Boolean>,
+    focusedScale: Float = 1.052f
+): State<Float> {
+    val fluid = LocalFluidMotion.current
+    val anim = remember { Animatable(1f) }
+    LaunchedEffect(fluid, focusedScale) {
+        snapshotFlow { focusedState.value }
+            .distinctUntilChanged()
+            .collect { isFocused ->
+                val target = if (fluid && isFocused) focusedScale else 1f
+                if (fluid) {
+                    anim.animateTo(
+                        targetValue = target,
+                        animationSpec = spring(dampingRatio = 0.84f, stiffness = 480f)
+                    )
+                } else {
+                    anim.snapTo(target)
+                }
+            }
+    }
+    return anim.asState()
+}
+
+/**
+ * Google TV / Apple tvOS cinema critically-damped spring scroll spec (`dampingRatio = 1.0f, stiffness = 260f`):
+ * Eliminates the harsh 2-frame pixel jump of stiff `660f` springs on 60 Hz TVs and carries seamless
+ * physical velocity across consecutive or held D-Pad UP/DOWN presses with ZERO bounce overshoot!
+ */
+internal val SilkyTvScrollAnimationSpec: AnimationSpec<Float> =
+    spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 260f)
 
 /**
  * Replaces Android TV's default 30%-pivot TvBringIntoViewSpec, which otherwise shifts the screen
  * vertically even when moving horizontally between already-visible buttons (e.g. "Продолжить" -> "Торренты")!
- * Scrolls ONLY when the focused item is actually clipped outside the viewport edges, using a non-oscillating Bezier glide.
+ * Scrolls ONLY when the focused item is actually clipped outside the viewport edges, using our silky spring glide.
  */
 @OptIn(ExperimentalFoundationApi::class)
 val CalmTvBringIntoViewSpec = object : BringIntoViewSpec {
@@ -235,11 +277,12 @@ val CalmTvBringIntoViewSpec = object : BringIntoViewSpec {
 }
 
 /**
- * Smooth vertical shelf scrolling spec for Catalog & Library LazyColumns:
- * - Includes 11% top headroom so scrolling UP reveals the shelf title Text above the poster in ONE single
- *   continuous Bezier glide (zero two-stage `scrollToItem` teleport jerks!).
- * - Includes 8% bottom headroom so scaled focused posters + year text never clip against the bottom TV bezel.
- * - Returns 0f whenever the active shelf is already inside the comfort zone (0px twitch on horizontal moves!).
+ * Google TV soft-pivot vertical scroll spec for Catalog shelves, Movie grids & Library LazyColumns:
+ * - Preserves uncropped top headers & filter bars on Row 0 (returns 0f while already inside `[14% .. 88%]`).
+ * - When stepping DOWN to a movie shelf or grid row (`size >= 34%` of viewport), glides it smoothly to the
+ *   consistent `16%` upper cinema anchor so every single `DPAD_DOWN` / `DPAD_UP` advances by one uniform,
+ *   liquid shelf stride with continuous critically-damped momentum (ZERO "0px -> giant jump" stutter!).
+ * - Returns 0f during horizontal moves within the same shelf (zero vertical twitch!).
  */
 @OptIn(ExperimentalFoundationApi::class)
 val SmoothVerticalCatalogBringIntoViewSpec = object : BringIntoViewSpec {
@@ -248,26 +291,23 @@ val SmoothVerticalCatalogBringIntoViewSpec = object : BringIntoViewSpec {
 
     override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
         if (containerSize <= 0f) return 0f
-        val topHeadroom = (containerSize * 0.11f).coerceAtMost(132f)
-        val bottomHeadroom = (containerSize * 0.08f).coerceAtMost(96f)
+        val topPivot = (containerSize * 0.14f).coerceAtMost(120f)
+        val downAnchor = (containerSize * 0.16f).coerceAtMost(128f)
+        val comfortBottom = containerSize - (containerSize * 0.12f).coerceAtMost(104f)
         val trailingEdge = offset + size
         return when {
-            offset >= topHeadroom && trailingEdge <= (containerSize - bottomHeadroom) -> 0f
-            offset < topHeadroom && trailingEdge > (containerSize - bottomHeadroom) -> 0f
-            offset < topHeadroom -> offset - topHeadroom
-            else -> trailingEdge - (containerSize - bottomHeadroom)
+            offset >= topPivot && trailingEdge <= comfortBottom -> 0f
+            offset < topPivot && trailingEdge > comfortBottom -> 0f
+            offset < topPivot -> offset - topPivot
+            size >= containerSize * 0.34f && size <= (comfortBottom - downAnchor) -> offset - downAnchor
+            else -> trailingEdge - comfortBottom
         }
     }
 }
 
 /**
- * Single-FocusTarget TV click modifier:
- * Places onKeyEvent ABOVE focusable() so D-Pad OK/Enter ALWAYS reaches this node first
- * (consumes ACTION_DOWN so parent containers never steal it, fires cleanly once on ACTION_UP),
- * and uses pointerInput for touch/mouse without adding a duplicate FocusTargetNode.
- */
-/**
- * Single-FocusTarget TV click + optional long-click modifier:
+ * Zero-allocation `Modifier.Node` TV click + optional long-click modifier (replaces `Modifier.composed {}`):
+ * - ZERO sub-composition materialization, ZERO `rememberCoroutineScope()`, ZERO `mutableStateOf` per card!
  * - Short OK/Enter fires [onClick] cleanly on ACTION_UP (requires prior ACTION_DOWN while focused so
  *   newly opened modals never accidentally click when the user releases a long-press!).
  * - Holding OK >= 480ms (or hardware key-repeat >= 1) or pressing MENU/DEL fires [onLongClick].
@@ -275,108 +315,156 @@ val SmoothVerticalCatalogBringIntoViewSpec = object : BringIntoViewSpec {
 fun Modifier.tvClickable(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null
-): Modifier = composed {
-    val currentOnClick by rememberUpdatedState(onClick)
-    val currentOnLongClick by rememberUpdatedState(onLongClick)
-    val scope = rememberCoroutineScope()
-    var sawDownWhileFocused by remember { mutableStateOf(false) }
-    var longPressConsumed by remember { mutableStateOf(false) }
-    var holdJob by remember { mutableStateOf<Job?>(null) }
+): Modifier = this
+    .then(TvClickableElement(onClick = onClick, onLongClick = onLongClick))
+    .focusable()
 
-    this
-        .onFocusChanged { st ->
-            if (!st.isFocused) {
-                sawDownWhileFocused = false
-                longPressConsumed = false
-                holdJob?.cancel()
-                holdJob = null
-            }
+private data class TvClickableElement(
+    val onClick: () -> Unit,
+    val onLongClick: (() -> Unit)?
+) : ModifierNodeElement<TvClickableNode>() {
+    override fun create(): TvClickableNode = TvClickableNode(onClick, onLongClick)
+
+    override fun update(node: TvClickableNode) {
+        node.updateCallbacks(onClick, onLongClick)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "tvClickable"
+        properties["hasLongClick"] = onLongClick != null
+    }
+}
+
+private class TvClickableNode(
+    var onClick: () -> Unit,
+    var onLongClick: (() -> Unit)?
+) : DelegatingNode(), KeyInputModifierNode, FocusEventModifierNode, SemanticsModifierNode {
+
+    private var sawDownWhileFocused = false
+    private var longPressConsumed = false
+    private var holdJob: Job? = null
+    private var lastHasLongClick = onLongClick != null
+
+    private val pointerInputNode = delegate(
+        SuspendingPointerInputModifierNode {
+            detectTapGestures(
+                onTap = { onClick() },
+                onLongPress = if (onLongClick != null) {
+                    { onLongClick?.invoke() }
+                } else null
+            )
         }
-        .semantics(mergeDescendants = true) {
-            role = Role.Button
-            onClick {
-                currentOnClick()
+    )
+
+    fun updateCallbacks(newOnClick: () -> Unit, newOnLongClick: (() -> Unit)?) {
+        onClick = newOnClick
+        onLongClick = newOnLongClick
+        val hasLong = newOnLongClick != null
+        if (hasLong != lastHasLongClick) {
+            lastHasLongClick = hasLong
+            pointerInputNode.resetPointerInputHandler()
+        }
+    }
+
+    override fun onDetach() {
+        holdJob?.cancel()
+        holdJob = null
+        sawDownWhileFocused = false
+        longPressConsumed = false
+    }
+
+    override fun onFocusEvent(focusState: FocusState) {
+        if (!focusState.isFocused) {
+            sawDownWhileFocused = false
+            longPressConsumed = false
+            holdJob?.cancel()
+            holdJob = null
+        }
+    }
+
+    override val shouldMergeDescendantSemantics: Boolean
+        get() = true
+
+    override fun SemanticsPropertyReceiver.applySemantics() {
+        role = Role.Button
+        onClick {
+            this@TvClickableNode.onClick()
+            true
+        }
+        val longHandler = this@TvClickableNode.onLongClick
+        if (longHandler != null) {
+            onLongClick {
+                this@TvClickableNode.onLongClick?.invoke()
                 true
             }
-            if (currentOnLongClick != null) {
-                onLongClick {
-                    currentOnLongClick?.invoke()
-                    true
-                }
-            }
         }
-        .onKeyEvent { ev ->
-            val native = ev.nativeKeyEvent
-            val code = native.keyCode
-            val longHandler = currentOnLongClick
-            if (longHandler != null && (
-                    code == AndroidKeyEvent.KEYCODE_MENU ||
-                    code == AndroidKeyEvent.KEYCODE_DEL ||
-                    code == AndroidKeyEvent.KEYCODE_FORWARD_DEL
-                )
-            ) {
-                return@onKeyEvent when (native.action) {
-                    AndroidKeyEvent.ACTION_DOWN -> true
-                    AndroidKeyEvent.ACTION_UP -> {
-                        if (native.repeatCount == 0) longHandler()
-                        true
-                    }
-                    else -> false
-                }
-            }
+    }
 
-            val isConfirm = code == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
-                code == AndroidKeyEvent.KEYCODE_ENTER ||
-                code == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER ||
-                code == AndroidKeyEvent.KEYCODE_BUTTON_A
-            if (!isConfirm) return@onKeyEvent false
+    override fun onPreKeyEvent(event: KeyEvent): Boolean = false
 
-            when (native.action) {
-                AndroidKeyEvent.ACTION_DOWN -> {
-                    if (native.repeatCount == 0) {
-                        sawDownWhileFocused = true
-                        longPressConsumed = false
-                        holdJob?.cancel()
-                        if (longHandler != null) {
-                            holdJob = scope.launch {
-                                delay(480L)
-                                if (sawDownWhileFocused && !longPressConsumed) {
-                                    longPressConsumed = true
-                                    longHandler()
-                                }
-                            }
-                        }
-                    } else if (native.repeatCount >= 1 && sawDownWhileFocused && !longPressConsumed && longHandler != null) {
-                        holdJob?.cancel()
-                        holdJob = null
-                        longPressConsumed = true
-                        longHandler()
-                    }
-                    true
-                }
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        val native = event.nativeKeyEvent
+        val code = native.keyCode
+        val longHandler = onLongClick
+        if (longHandler != null && (
+                code == AndroidKeyEvent.KEYCODE_MENU ||
+                code == AndroidKeyEvent.KEYCODE_DEL ||
+                code == AndroidKeyEvent.KEYCODE_FORWARD_DEL
+            )
+        ) {
+            return when (native.action) {
+                AndroidKeyEvent.ACTION_DOWN -> true
                 AndroidKeyEvent.ACTION_UP -> {
-                    holdJob?.cancel()
-                    holdJob = null
-                    val shouldClick = sawDownWhileFocused && !longPressConsumed && native.repeatCount == 0
-                    sawDownWhileFocused = false
-                    longPressConsumed = false
-                    if (shouldClick) {
-                        currentOnClick()
-                    }
+                    if (native.repeatCount == 0) longHandler()
                     true
                 }
                 else -> false
             }
         }
-        .pointerInput(currentOnLongClick != null) {
-            detectTapGestures(
-                onTap = { currentOnClick() },
-                onLongPress = if (currentOnLongClick != null) {
-                    { currentOnLongClick?.invoke() }
-                } else null
-            )
+
+        val isConfirm = code == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
+            code == AndroidKeyEvent.KEYCODE_ENTER ||
+            code == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER ||
+            code == AndroidKeyEvent.KEYCODE_BUTTON_A
+        if (!isConfirm) return false
+
+        return when (native.action) {
+            AndroidKeyEvent.ACTION_DOWN -> {
+                if (native.repeatCount == 0) {
+                    sawDownWhileFocused = true
+                    longPressConsumed = false
+                    holdJob?.cancel()
+                    if (longHandler != null) {
+                        holdJob = coroutineScope.launch {
+                            delay(480L)
+                            if (sawDownWhileFocused && !longPressConsumed) {
+                                longPressConsumed = true
+                                onLongClick?.invoke()
+                            }
+                        }
+                    }
+                } else if (native.repeatCount >= 1 && sawDownWhileFocused && !longPressConsumed && longHandler != null) {
+                    holdJob?.cancel()
+                    holdJob = null
+                    longPressConsumed = true
+                    longHandler()
+                }
+                true
+            }
+            AndroidKeyEvent.ACTION_UP -> {
+                holdJob?.cancel()
+                holdJob = null
+                val shouldClick = sawDownWhileFocused && !longPressConsumed && native.repeatCount == 0
+                sawDownWhileFocused = false
+                longPressConsumed = false
+                if (shouldClick) {
+                    onClick()
+                }
+                true
+            }
+            else -> true
         }
-        .focusable()
+    }
 }
 
 fun Modifier.liquidGlassPanel(
@@ -395,6 +483,7 @@ fun Modifier.liquidGlassPanel(
 fun AmbientAtmosphereOverlay(
     theme: AtmosphereTheme,
     paused: Boolean = false,
+    isPausedProvider: (() -> Boolean)? = null,
     modifier: Modifier = Modifier
 ) {
     if (theme == AtmosphereTheme.NONE) return
@@ -403,11 +492,24 @@ fun AmbientAtmosphereOverlay(
     var timeSec by remember { mutableFloatStateOf(0f) }
     val particleCount = if (fluidMotion) 20 else 12
 
-    LaunchedEffect(theme, fluidMotion, paused) {
+    LaunchedEffect(theme, fluidMotion, paused, isPausedProvider) {
         if (paused) return@LaunchedEffect
-        val baseOffsetSec = timeSec
-        val startNs = withFrameNanos { it }
+        var baseOffsetSec = timeSec
+        var startNs = withFrameNanos { it }
+        var wasDynamicPaused = false
         while (true) {
+            if (isPausedProvider?.invoke() == true) {
+                if (!wasDynamicPaused) {
+                    wasDynamicPaused = true
+                    baseOffsetSec = timeSec
+                }
+                delay(48L)
+                continue
+            }
+            if (wasDynamicPaused) {
+                wasDynamicPaused = false
+                startNs = withFrameNanos { it }
+            }
             // Pace subtle ~20px/s ambient drift at 30 Hz so SurfaceFlinger & 4K GPU memory bus keep
             // maximum headroom for 60/120 Hz D-Pad focus spring animations!
             delay(32L)
@@ -595,7 +697,7 @@ fun LimioActionButton(
 
     Surface(
         color = bg,
-        shape = RoundedCornerShape(14.dp),
+        shape = ActionBtnShape,
         border = BorderStroke(if (focused) 2.dp else 1.dp, borderCol),
         modifier = modifier
             .graphicsLayer {
@@ -626,16 +728,27 @@ fun PosterMediaCard(
     onClick: () -> Unit
 ) {
     val palette = LocalGlassPalette.current
-    var focused by remember { mutableStateOf(false) }
-    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.052f)
-    val cardShape = RoundedCornerShape(16.dp)
-    val borderCol = if (focused) palette.focusBorder else palette.glassSubtleBorder
+    // Keep focus inside a State holder NOT read in this outer composition body ->
+    // moving D-Pad focus between cards triggers ZERO recomposition of PosterMediaCard, LimioRemoteImage, or badges!
+    val focusedState = remember { mutableStateOf(false) }
+    val scaleState = rememberZeroRecompFocusScale(focusedState, focusedScale = 1.052f)
+    val ratingText = remember(card.rating) {
+        if (card.rating > 0.1) String.format(Locale.US, "★ %.1f", card.rating) else ""
+    }
+    val topBadge = remember(card.badge, card.mediaType) {
+        card.badge.ifBlank { if (card.mediaType == "tv") "СЕРИАЛ" else "" }
+    }
+    val fallbackInitials = remember(card.title) { card.title.take(2).uppercase(Locale.ROOT) }
 
     Column(
         modifier = modifier
             .width(width)
             .padding(vertical = 2.dp)
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged {
+                if (focusedState.value != it.isFocused) {
+                    focusedState.value = it.isFocused
+                }
+            }
             .tvClickable(onClick)
     ) {
         Box(
@@ -646,16 +759,17 @@ fun PosterMediaCard(
                     val s = scaleState.value
                     scaleX = s
                     scaleY = s
-                    shape = cardShape
+                    shape = PosterCardShape
                     clip = true
                 }
                 .background(palette.cardPlaceholder)
                 .drawWithContent {
                     drawContent()
+                    val isFoc = focusedState.value
                     val cr = CornerRadius(16.dp.toPx(), 16.dp.toPx())
-                    val strokeW = if (focused) 2.4.dp.toPx() else 1.dp.toPx()
+                    val strokeW = if (isFoc) 2.4.dp.toPx() else 1.dp.toPx()
                     drawRoundRect(
-                        color = borderCol,
+                        color = if (isFoc) palette.focusBorder else palette.glassSubtleBorder,
                         cornerRadius = cr,
                         style = Stroke(width = strokeW)
                     )
@@ -676,7 +790,7 @@ fun PosterMediaCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = card.title.take(2).uppercase(Locale.ROOT),
+                        text = fallbackInitials,
                         color = palette.accentSky,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold
@@ -685,27 +799,25 @@ fun PosterMediaCard(
             }
 
             // Frosted rating pill top-left (zero-RenderNode drawRoundRect Box instead of Surface clip!)
-            if (card.rating > 0.1) {
-                val pillShape = RoundedCornerShape(8.dp)
+            if (ratingText.isNotEmpty()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(7.dp)
-                        .background(Color(0xBF090D16), pillShape)
-                        .border(0.5.dp, Color(0x38FFFFFF), pillShape)
+                        .background(Color(0xBF090D16), PosterBadgeShape)
+                        .border(0.5.dp, Color(0x38FFFFFF), PosterBadgeShape)
                 ) {
                     Text(
-                        text = String.format(Locale.US, "★ %.1f", card.rating),
+                        text = ratingText,
                         color = Color(0xFFF8FAFC),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                        style = PosterRatingTextStyle,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
             }
 
-            val topBadge = card.badge.ifBlank { if (card.mediaType == "tv") "СЕРИАЛ" else "" }
             if (topBadge.isNotBlank()) {
                 Box(
                     modifier = Modifier
@@ -713,7 +825,7 @@ fun PosterMediaCard(
                         .padding(7.dp)
                         .background(
                             if (card.badge.isNotBlank()) Color(0xD90284C7) else Color(0xB80F172A),
-                            RoundedCornerShape(8.dp)
+                            PosterBadgeShape
                         )
                 ) {
                     Text(
@@ -728,13 +840,10 @@ fun PosterMediaCard(
         }
 
         Spacer(Modifier.height(7.dp))
-        Text(
-            text = card.title,
-            color = if (focused) palette.accentSky else palette.textPrimary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+        PosterCardTitleText(
+            title = card.title,
+            focusedState = focusedState,
+            palette = palette
         )
         if (card.year.isNotBlank()) {
             Text(
@@ -745,6 +854,22 @@ fun PosterMediaCard(
             )
         }
     }
+}
+
+@Composable
+private fun PosterCardTitleText(
+    title: String,
+    focusedState: State<Boolean>,
+    palette: GlassPalette
+) {
+    Text(
+        text = title,
+        color = if (focusedState.value) palette.accentSky else palette.textPrimary,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
 }
 
 @Composable

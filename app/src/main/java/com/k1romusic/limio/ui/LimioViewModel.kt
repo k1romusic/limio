@@ -256,7 +256,7 @@ class LimioViewModel(
                 if (mId > 0 && catalogRepo.getCachedDetails(mType, mId) == null) {
                     focusPrefetchJob?.cancel()
                     focusPrefetchJob = viewModelScope.launch {
-                        delay(360L)
+                        delay(700L)
                         val det = catalogRepo.getMediaDetails(mType, mId)
                         if (det != null && det.isSeries && det.seasons.isNotEmpty()) {
                             val saved = storage.getHistoryEntry(det.mediaKey)
@@ -1102,6 +1102,29 @@ class LimioViewModel(
         if (primaryStudio.isNotBlank()) {
             storage.savePreferredStudio(details.mediaKey, primaryStudio)
         }
+        val releasedCount = _seasonEpisodes.value.count { it.isReleased }
+        val backupTorrents = _sources.value?.torrents.orEmpty()
+            .filter { cand ->
+                cand.id != torrent.id &&
+                    cand.magnet.isNotBlank() &&
+                    cand.magnet != torrent.magnet &&
+                    !cand.hasAdsWarning &&
+                    cand.seeds >= 5 &&
+                    (!details.isSeries || episodeNumber <= 1 || run {
+                        val cap = extractPartialTorrentMaxEpisode(cand.title, releasedCount)
+                        cap == null || cap >= episodeNumber
+                    })
+            }
+            .sortedWith(
+                compareByDescending<TorrentReleaseOption> { cand ->
+                    primaryStudio.isNotBlank() && cand.studios.any {
+                        com.k1romusic.limio.data.VoiceNormalizer.studioMatchesPreference(it, primaryStudio)
+                    }
+                }.thenByDescending { cand ->
+                    sourceAggregator.isHealthyStreamingTorrent(cand)
+                }.thenByDescending { it.seeds }
+            )
+            .take(4)
         _sourceSheetTarget.value = null
 
         val req = PlaybackRequest(
@@ -1121,6 +1144,7 @@ class LimioViewModel(
             episodeTitle = epObj?.name.orEmpty(),
             seasonEpisodes = if (details.isSeries) _seasonEpisodes.value else emptyList(),
             magnetUri = torrent.magnet,
+            alternativeTorrents = backupTorrents,
             startPositionMs = resumeMs,
             selectedStudio = primaryStudio,
             selectedAudioFormat = torrent.audioFormatBadge,

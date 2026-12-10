@@ -41,7 +41,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -51,7 +50,9 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -102,6 +103,7 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
@@ -162,7 +164,9 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
     val context = LocalContext.current
 
     var curtainOpen by rememberSaveable { mutableStateOf(false) }
-    var isCatalogScrolling by remember { mutableStateOf(false) }
+    // State holder NOT read in LimioBrowseRoot composition -> ZERO root recompositions on scroll start/stop!
+    val isCatalogScrollingState = remember { mutableStateOf(false) }
+    val setCatalogScrolling: (Boolean) -> Unit = remember { { scrolling -> isCatalogScrollingState.value = scrolling } }
     val curtainProgressState = animateFloatAsState(
         targetValue = if (curtainOpen) 1f else 0f,
         animationSpec = if (fluidMotion) {
@@ -347,11 +351,12 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                         .onFocusChanged { stageChildHasFocus = it.hasFocus }
                 ) {
                     when (activeSection) {
-                        NavSection.SEARCH -> SearchPane(vm, stageFallbackFocus, resumeStageFocus)
+                        NavSection.SEARCH -> SearchPane(vm, stageFallbackFocus, resumeStageFocus, curtainOpen)
                         NavSection.LIVE_TV -> LiveTvPane(
                             vm = vm,
                             stageFallbackFocus = stageFallbackFocus,
                             resumeStageFocus = resumeStageFocus,
+                            curtainOpen = curtainOpen,
                             needsFallbackAnchor = !stageChildHasFocus
                         )
                         NavSection.LIBRARY -> LibraryPane(
@@ -360,7 +365,7 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                             resumeStageFocus = resumeStageFocus,
                             curtainOpen = curtainOpen,
                             needsFallbackAnchor = !stageChildHasFocus,
-                            onScrollingChanged = { isCatalogScrolling = it },
+                            onScrollingChanged = setCatalogScrolling,
                             onManageHistoryEntry = { historyActionTarget = it },
                             onRequestClearAllHistory = { confirmClearAllHistory = true }
                         )
@@ -371,7 +376,7 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                             resumeStageFocus = resumeStageFocus,
                             curtainOpen = curtainOpen,
                             needsFallbackAnchor = !stageChildHasFocus,
-                            onScrollingChanged = { isCatalogScrolling = it },
+                            onScrollingChanged = setCatalogScrolling,
                             onManageHistoryEntry = { historyActionTarget = it }
                         )
                     }
@@ -379,10 +384,11 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             }
         }
 
-        // Subtle 60/120 fps Seasonal/Ambient Atmosphere (pauses during curtain slide AND list scroll so 100% 4K GPU bandwidth goes to posters!)
+        // Subtle 60/120 fps Seasonal/Ambient Atmosphere (pauses during curtain slide AND list scroll via zero-recomp provider!)
         AmbientAtmosphereOverlay(
             theme = atmosphereTheme,
-            paused = isCurtainAnimating || isCatalogScrolling || anyModalOpen
+            paused = isCurtainAnimating || anyModalOpen,
+            isPausedProvider = { isCatalogScrollingState.value }
         )
 
         // Draw-phase backdrop scrim (0 offscreen alpha layers, 0 recompositions during fade!)
@@ -1149,9 +1155,10 @@ private fun CatalogShelvesPane(
     val filteredCards by vm.filteredCatalogCards.collectAsStateWithLifecycle()
     val isLoadingFiltered by vm.isLoadingFilteredCatalog.collectAsStateWithLifecycle()
     val history by vm.storage.history.collectAsStateWithLifecycle()
-    // Pre-compose all 7 visible horizontal shelf cards across idle frames ahead of vertical scrolling!
-    val shelfPrefetchStrategy = remember { LazyListPrefetchStrategy(nestedPrefetchItemCount = 7) }
-    val columnState = rememberLazyListState(prefetchStrategy = shelfPrefetchStrategy)
+    // Compose 1.9.5 Bidirectional Cache Window: pre-composes 1 full viewport ahead AND retains 0.55 viewport
+    // behind so scrolling BOTH down and back UP through movie shelves/grids never disposes & re-composes rows!
+    val verticalCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 1.0f, behindFraction = 0.55f) }
+    val columnState = rememberLazyListState(cacheWindow = verticalCacheWindow)
     val historyRowState = rememberLazyListState()
     var activeHorizontalScrolls by remember(section) { mutableIntStateOf(0) }
     val anyShelfScrolling by remember {
@@ -1170,17 +1177,23 @@ private fun CatalogShelvesPane(
         onDispose { onScrollingChanged(false) }
     }
 
-    // Background shelf poster pre-warmer: decodes & GPU-prepares off-screen shelves into RAM ahead of scrolling
-    // while yielding automatically whenever any vertical or horizontal D-Pad scroll is in flight!
-    LaunchedEffect(rows, section) {
-        if (rows.isEmpty()) return@LaunchedEffect
+    // Background poster pre-warmer for BOTH shelves AND filtered movie grids: decodes & GPU-prepares
+    // upcoming posters into RAM ahead of scrolling while yielding automatically during D-Pad glides!
+    LaunchedEffect(rows, filteredCards, section) {
+        if (rows.isEmpty() && filteredCards.isEmpty()) return@LaunchedEffect
         delay(320L)
         val isTrailerTab = section == NavSection.TRAILERS
         val urlsToPrewarm = buildList {
-            for (shelf in rows.take(10)) {
-                for (card in shelf.items.take(8)) {
-                    val u = if (isTrailerTab) card.backdropUrl.ifBlank { card.posterUrl } else card.posterUrl
-                    if (u.isNotBlank()) add(u)
+            if (filteredCards.isNotEmpty()) {
+                for (card in filteredCards.take(48)) {
+                    if (card.posterUrl.isNotBlank()) add(card.posterUrl)
+                }
+            } else {
+                for (shelf in rows.take(10)) {
+                    for (card in shelf.items.take(8)) {
+                        val u = if (isTrailerTab) card.backdropUrl.ifBlank { card.posterUrl } else card.posterUrl
+                        if (u.isNotBlank()) add(u)
+                    }
                 }
             }
         }
@@ -1205,13 +1218,19 @@ private fun CatalogShelvesPane(
         }
     }
 
-    // Smooth single-curve reveal of top section header when returning all the way up to Row 0 (ZERO mid-scroll scrollToItem teleports!)
+    // Smooth single-curve reveal of top section header when returning all the way up to Row 0 (matching spring curve!)
     var topRegionFocused by remember(section) { mutableStateOf(false) }
     var topRegionFocusTick by remember(section) { mutableIntStateOf(0) }
 
     LaunchedEffect(topRegionFocused, topRegionFocusTick) {
-        if (topRegionFocused && (columnState.firstVisibleItemIndex != 0 || columnState.firstVisibleItemScrollOffset != 0)) {
-            columnState.animateScrollToItem(0, 0)
+        if (topRegionFocused) {
+            val firstIdx = columnState.firstVisibleItemIndex
+            val firstOff = columnState.firstVisibleItemScrollOffset
+            if (firstIdx == 0 && firstOff > 0) {
+                columnState.animateScrollBy(-firstOff.toFloat(), SilkyTvScrollAnimationSpec)
+            } else if (firstIdx > 0) {
+                columnState.animateScrollToItem(0, 0)
+            }
         }
     }
 
@@ -1624,7 +1643,8 @@ private fun CatalogShelvesPane(
                         LazyRow(
                             state = rowState,
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.focusRestorer()
                         ) {
                             itemsIndexed(
                                 items = row.items,
@@ -1744,24 +1764,37 @@ private fun FeaturedSpotlightBanner(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SearchPane(
     vm: LimioViewModel,
     stageFallbackFocus: FocusRequester,
-    resumeStageFocus: FocusRequester
+    resumeStageFocus: FocusRequester,
+    curtainOpen: Boolean = false
 ) {
     val palette = LocalGlassPalette.current
     val query by vm.searchQuery.collectAsStateWithLifecycle()
     val results by vm.searchResults.collectAsStateWithLifecycle()
     val isSearching by vm.isSearching.collectAsStateWithLifecycle()
     var voiceStatusHint by remember { mutableStateOf("") }
-    val gridState = rememberLazyGridState()
+    val gridCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.85f, behindFraction = 0.5f) }
+    val gridState = rememberLazyGridState(cacheWindow = gridCacheWindow)
     var rememberedKey by remember {
         mutableStateOf(vm.getRememberedBrowseFocusKey(NavSection.SEARCH))
     }
 
+    LaunchedEffect(curtainOpen) {
+        if (curtainOpen) {
+            delay(200L)
+            val latest = vm.getRememberedBrowseFocusKey(NavSection.SEARCH)
+            if (latest.isNotBlank() && latest != rememberedKey) {
+                rememberedKey = latest
+            }
+        }
+    }
+
     fun recordFocus(itemKey: String) {
-        rememberedKey = itemKey
+        // Update ViewModel directly (ZERO full-grid recomposition on every D-Pad move!)
         vm.rememberBrowseFocusKey(NavSection.SEARCH, itemKey)
     }
 
@@ -1901,28 +1934,30 @@ private fun SearchPane(
                 CircularProgressIndicator(color = palette.accentSky)
             }
         } else if (results.isNotEmpty()) {
-            LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Adaptive(minSize = 144.dp),
-                contentPadding = PaddingValues(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                gridItemsIndexed(
-                    items = results,
-                    key = { _, it -> it.mediaKey },
-                    contentType = { _, _ -> "poster_card" }
-                ) { idx, card ->
-                    val itemKey = "sr_${card.mediaKey}"
-                    PosterMediaCard(
-                        card = card,
-                        modifier = Modifier
-                            .then(if (idx == 0) Modifier.focusRequester(firstSearchResultFocus) else Modifier)
-                            .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
-                            .onFocusChanged { if (it.isFocused) recordFocus(itemKey) },
-                        onClick = { vm.openDetails(card.mediaType, card.id, card) }
-                    )
+            CompositionLocalProvider(LocalBringIntoViewSpec provides SmoothVerticalCatalogBringIntoViewSpec) {
+                LazyVerticalGrid(
+                    state = gridState,
+                    columns = GridCells.Adaptive(minSize = 144.dp),
+                    contentPadding = PaddingValues(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    gridItemsIndexed(
+                        items = results,
+                        key = { _, it -> it.mediaKey },
+                        contentType = { _, _ -> "poster_card" }
+                    ) { idx, card ->
+                        val itemKey = "sr_${card.mediaKey}"
+                        PosterMediaCard(
+                            card = card,
+                            modifier = Modifier
+                                .then(if (idx == 0) Modifier.focusRequester(firstSearchResultFocus) else Modifier)
+                                .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                .onFocusChanged { if (it.isFocused) recordFocus(itemKey) },
+                            onClick = { vm.openDetails(card.mediaType, card.id, card) }
+                        )
+                    }
                 }
             }
         } else if (query.trim().length >= 2) {
@@ -1935,18 +1970,21 @@ private fun SearchPane(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LiveTvPane(
     vm: LimioViewModel,
     stageFallbackFocus: FocusRequester,
     resumeStageFocus: FocusRequester,
+    curtainOpen: Boolean = false,
     needsFallbackAnchor: Boolean = true
 ) {
     val palette = LocalGlassPalette.current
     val channels by vm.tvChannels.collectAsStateWithLifecycle()
     val isLoading by vm.isLoadingTv.collectAsStateWithLifecycle()
     var selectedCategory by remember { mutableStateOf("Все") }
-    val listState = rememberLazyListState()
+    val tvCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.85f, behindFraction = 0.45f) }
+    val listState = rememberLazyListState(cacheWindow = tvCacheWindow)
     val scope = rememberCoroutineScope()
     val activeCategoryFocus = remember { FocusRequester() }
     val firstChannelFocus = remember { FocusRequester() }
@@ -1954,6 +1992,16 @@ private fun LiveTvPane(
     var topChipsTick by remember { mutableIntStateOf(0) }
     var rememberedKey by remember {
         mutableStateOf(vm.getRememberedBrowseFocusKey(NavSection.LIVE_TV))
+    }
+
+    LaunchedEffect(curtainOpen) {
+        if (curtainOpen) {
+            delay(200L)
+            val latest = vm.getRememberedBrowseFocusKey(NavSection.LIVE_TV)
+            if (latest.isNotBlank() && latest != rememberedKey) {
+                rememberedKey = latest
+            }
+        }
     }
 
     LaunchedEffect(topChipsFocused, topChipsTick) {
@@ -1966,9 +2014,11 @@ private fun LiveTvPane(
     }
 
     fun recordFocus(itemKey: String, isTopChip: Boolean = false) {
-        rememberedKey = itemKey
+        // Update ViewModel map directly (ZERO full channel-list recomposition on every UP/DOWN step!)
         vm.rememberBrowseFocusKey(NavSection.LIVE_TV, itemKey)
-        topChipsFocused = isTopChip
+        if (topChipsFocused != isTopChip) {
+            topChipsFocused = isTopChip
+        }
         if (isTopChip) topChipsTick++
     }
 
@@ -2034,6 +2084,7 @@ private fun LiveTvPane(
         }
     }
 
+    CompositionLocalProvider(LocalBringIntoViewSpec provides SmoothVerticalCatalogBringIntoViewSpec) {
     LazyColumn(
         state = listState,
         contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 26.dp, bottom = 28.dp),
@@ -2127,7 +2178,12 @@ private fun LiveTvPane(
             )
         }
     }
+    }
 }
+
+private val TvRowShape = RoundedCornerShape(16.dp)
+private val TvLogoShape = RoundedCornerShape(8.dp)
+private val TvTimeFormatter = ThreadLocal.withInitial { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
 @Composable
 private fun TvChannelRow(
@@ -2138,16 +2194,6 @@ private fun TvChannelRow(
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
     val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.018f)
-    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-    val shape = RoundedCornerShape(16.dp)
-    val fillBrush = remember(focused, palette) {
-        if (focused) Brush.verticalGradient(listOf(palette.focusFill, palette.focusFill))
-        else palette.glassCardFill
-    }
-    val borderBrush = remember(focused, palette) {
-        if (focused) Brush.linearGradient(listOf(palette.focusBorder, palette.focusBorder))
-        else palette.glassBorderBrush
-    }
 
     Box(
         modifier = modifier
@@ -2156,11 +2202,19 @@ private fun TvChannelRow(
                 val s = scaleState.value
                 scaleX = s
                 scaleY = s
-                this.shape = shape
+                shape = TvRowShape
                 clip = true
             }
-            .background(fillBrush, shape)
-            .border(if (focused) 2.dp else 1.dp, borderBrush, shape)
+            .drawBehind {
+                val cr = CornerRadius(16.dp.toPx(), 16.dp.toPx())
+                if (focused) {
+                    drawRoundRect(color = palette.focusFill, cornerRadius = cr)
+                    drawRoundRect(color = palette.focusBorder, cornerRadius = cr, style = Stroke(width = 2.dp.toPx()))
+                } else {
+                    drawRoundRect(brush = palette.glassCardFill, cornerRadius = cr)
+                    drawRoundRect(brush = palette.glassBorderBrush, cornerRadius = cr, style = Stroke(width = 1.dp.toPx()))
+                }
+            }
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
     ) {
@@ -2178,7 +2232,7 @@ private fun TvChannelRow(
                     maxPixelDim = 160,
                     modifier = Modifier
                         .size(44.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(TvLogoShape)
                 )
                 Spacer(Modifier.width(14.dp))
             }
@@ -2201,7 +2255,10 @@ private fun TvChannelRow(
 
                 val cur = channel.currentProgram
                 if (cur != null) {
-                    val range = "${timeFmt.format(Date(cur.startEpochMs))}–${timeFmt.format(Date(cur.stopEpochMs))}"
+                    val range = remember(cur.startEpochMs, cur.stopEpochMs) {
+                        val fmt = TvTimeFormatter.get()!!
+                        "${fmt.format(Date(cur.startEpochMs))}–${fmt.format(Date(cur.stopEpochMs))}"
+                    }
                     Text(
                         text = "Сейчас ($range): ${cur.title}",
                         color = if (focused) palette.focusText.copy(alpha = 0.8f) else palette.textSecondary,
@@ -2257,7 +2314,8 @@ private fun LibraryPane(
     val tvCaps by vm.tvCapabilities.collectAsStateWithLifecycle()
     val updateState by vm.updateManager.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val columnState = rememberLazyListState()
+    val libCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.85f, behindFraction = 0.45f) }
+    val columnState = rememberLazyListState(cacheWindow = libCacheWindow)
     val historyRowState = rememberLazyListState()
     val favRowState = rememberLazyListState()
     val anyLibScrolling by remember {

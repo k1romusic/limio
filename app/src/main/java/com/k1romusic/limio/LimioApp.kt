@@ -2,13 +2,20 @@ package com.k1romusic.limio
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import androidx.compose.foundation.ComposeFoundationFlags
+import androidx.compose.foundation.ExperimentalFoundationApi
 import com.k1romusic.limio.ui.LimioImageCache
 import com.k1romusic.limio.util.LimioLogger
 import com.k1romusic.limio.util.LimioTelemetry
 
 class LimioApp : Application() {
+    @OptIn(ExperimentalFoundationApi::class)
     override fun onCreate() {
         super.onCreate()
+        // Compose 1.9.5 Pausable Composition + Automatic Nested Prefetch: spreads off-screen shelf
+        // composition across idle frames instead of stalling a single 16.6ms TV frame during vertical glides!
+        ComposeFoundationFlags.isPausableCompositionInPrefetchEnabled = true
+        ComposeFoundationFlags.isAutomaticNestedPrefetchEnabled = true
         LimioLogger.init(this)
         LimioTelemetry.init(this)
         LimioImageCache.configureForDevice(this)

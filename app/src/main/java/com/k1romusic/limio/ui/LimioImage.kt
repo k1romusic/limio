@@ -142,10 +142,24 @@ object LimioImageCache {
     ) = withContext(Dispatchers.IO) {
         val cacheDir = context.cacheDir
         val targetDim = effectiveMaxPixelDim(context, requestedMaxDim)
+        var lastPausedMs = 0L
         for (u in urls) {
             if (u.isBlank() || getFromMemory(u) != null) continue
             while (shouldPause()) {
+                lastPausedMs = System.currentTimeMillis()
                 kotlinx.coroutines.delay(140L)
+            }
+            // Wait out a 450ms post-scroll cooldown so rapid consecutive D-Pad clicks NEVER contend
+            // with background BitmapFactory.decodeByteArray + prepareToDraw GPU texture uploads!
+            if (lastPausedMs > 0L) {
+                val sinceScrollMs = System.currentTimeMillis() - lastPausedMs
+                if (sinceScrollMs < 450L) {
+                    kotlinx.coroutines.delay(450L - sinceScrollMs)
+                    if (shouldPause()) {
+                        lastPausedMs = System.currentTimeMillis()
+                        continue
+                    }
+                }
             }
             loadBitmapDetailed(cacheDir, u, targetDim)
         }

@@ -809,8 +809,19 @@ class SourceAggregator {
         for (item in all) {
             val hashKey = extractInfoHashKey(item.magnet).ifBlank { item.title }
             val existing = byHash[hashKey]
-            if (existing == null || item.seeds > existing.seeds || item.studios.size > existing.studios.size) {
+            if (existing == null) {
                 byHash[hashKey] = item
+            } else {
+                val mergedMagnet = mergeMagnetTrackers(existing.magnet, item.magnet)
+                val keepNew = item.seeds > existing.seeds || item.studios.size > existing.studios.size
+                val base = if (keepNew) item else existing
+                val combinedStudios = (base.studios + (if (keepNew) existing.studios else item.studios)).distinct()
+                byHash[hashKey] = base.copy(
+                    magnet = mergedMagnet,
+                    studios = combinedStudios,
+                    seeds = maxOf(existing.seeds, item.seeds),
+                    peers = maxOf(existing.peers, item.peers)
+                )
             }
         }
 
@@ -828,15 +839,18 @@ class SourceAggregator {
         sortTorrentReleases(candidates, preferredStudio)
     }
 
-    private fun sortTorrentReleases(
+    internal fun sortTorrentReleases(
         candidates: List<TorrentReleaseOption>,
         preferredStudio: String
     ): List<TorrentReleaseOption> = candidates.sortedWith(
-        // Clean studio releases ALWAYS rank first; ad/camrip versions remain available at the bottom with a clear warning!
+        // Clean studio releases ALWAYS rank first; within each quality tier, healthy fast-starting
+        // swarms outrank sluggish 60+ GB low-seed remuxes that frequently stall or fail to buffer!
         compareBy<TorrentReleaseOption> { item ->
             if (item.hasAdsWarning) 1 else 0
         }.thenByDescending { item ->
-            item.studios.any { VoiceNormalizer.studioMatchesPreference(it, preferredStudio) }
+            preferredStudio.isNotBlank() && item.studios.any { VoiceNormalizer.studioMatchesPreference(it, preferredStudio) }
+        }.thenByDescending { item ->
+            isHealthyStreamingTorrent(item)
         }.thenByDescending { item ->
             if (item.seeds >= 5) 1 else 0
         }.thenByDescending { item ->
@@ -845,6 +859,29 @@ class SourceAggregator {
             item.seeds
         }
     ).take(65)
+
+    internal fun isHealthyStreamingTorrent(item: TorrentReleaseOption): Boolean {
+        if (item.seeds < 12) return false
+        val sizeGb = if (item.sizeBytes > 0L) item.sizeBytes / (1024.0 * 1024.0 * 1024.0) else 0.0
+        return when {
+            sizeGb <= 28.0 -> item.seeds >= 12
+            sizeGb <= 48.0 -> item.seeds >= 28
+            else -> item.seeds >= 55
+        }
+    }
+
+    internal fun mergeMagnetTrackers(primaryMagnet: String, secondaryMagnet: String): String {
+        if (secondaryMagnet.isBlank() || secondaryMagnet == primaryMagnet) return primaryMagnet
+        val trRegex = Regex("""[&?]tr=([^&]+)""", RegexOption.IGNORE_CASE)
+        val sb = StringBuilder(primaryMagnet.trim())
+        for (m in trRegex.findAll(secondaryMagnet)) {
+            val encodedTr = m.groupValues[1]
+            if (encodedTr.isNotBlank() && !sb.contains(encodedTr, ignoreCase = true)) {
+                sb.append("&tr=").append(encodedTr)
+            }
+        }
+        return sb.toString()
+    }
 
     internal fun querySingleIndexer(
         baseUrl: String,

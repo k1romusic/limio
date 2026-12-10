@@ -16,10 +16,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.libtorrent4j.AddTorrentParams
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
+import org.libtorrent4j.Sha1Hash
+import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
 import org.libtorrent4j.swig.settings_pack
@@ -35,6 +38,8 @@ import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.min
 
 data class TorrentStreamStatus(
@@ -48,31 +53,94 @@ data class TorrentStreamStatus(
     val error: String = ""
 )
 
+internal data class TorrentEngineConfig(
+    val connectionsLimit: Int,
+    val connectionSpeed: Int,
+    val torrentConnectBoost: Int,
+    val unchokeSlotsLimit: Int,
+    val maxOutRequestQueue: Int,
+    val aioThreads: Int,
+    val uploadRateLimitBytes: Int,
+    val trackerCompletionTimeoutSec: Int,
+    val trackerReceiveTimeoutSec: Int,
+    val peerConnectTimeoutSec: Int,
+    val requestTimeoutSec: Int,
+    val pieceTimeoutSec: Int,
+    val announceToAllTrackers: Boolean,
+    val announceToAllTiers: Boolean,
+    val useDhtAsFallback: Boolean,
+    val strictEndGameMode: Boolean,
+    val prioritizePartialPieces: Boolean,
+    val enableUpnp: Boolean,
+    val enableNatPmp: Boolean,
+    val usePosixDiskIo: Boolean,
+    val dhtBootstrapNodes: String
+)
+
 /**
  * Hybrid dual-contour torrent-to-HTTP streamer:
  * 1. Fast-path: If local TorrServe MatriX (`http://127.0.0.1:8090`) is running on the TV,
- *    delegates directly to it over localhost HTTP (0 MB extra RAM, instant MatriX prebuffer)
- *    and drops the stream cleanly on exit.
- * 2. Self-contained fallback: On any TV/tablet without TorrServe, spins up our embedded
- *    on-demand `libtorrent4j` HTTP Range server (0 MB RAM when idle, wipes temp buffer on exit).
+ *    delegates to it with active preload verification, automatically falling back to Contour 2 if
+ *    TorrServe stalls with 0 peers/bytes.
+ * 2. Self-contained embedded engine: Single-stage `libtorrent4j` live magnet streaming
+ *    (`DEFAULT_DONT_DOWNLOAD | SEQUENTIAL_DOWNLOAD` — zero peer disconnect after metadata fetch),
+ *    POSIX disk I/O (safe for 40-80 GB 4K MKVs on 32-bit boxes and 4 GB TVs), parallel tracker +
+ *    DHT/PEX/LSD announces, persistent DHT routing table, and non-resetting time-critical piece deadlines.
  */
 object LimioTorrentStreamer {
 
     private const val LOCAL_TORRSERVE_BASE = "http://127.0.0.1:8090"
+    private const val DHT_STATE_FILE_NAME = "limio_dht_state.dat"
+    private const val DHT_BOOTSTRAP_NODES =
+        "router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.libtorrent.org:25401"
 
     private val VIDEO_EXTENSIONS = setOf("mkv", "mp4", "avi", "m4v", "ts", "m2ts", "webm", "mov")
 
-    private val EXTRA_TRACKERS = listOf(
+    // Ordered fastest globally/RU-reachable public UDP & HTTP trackers FIRST so parallel announce
+    // connects in <1s even when ISP-blocked RuTracker endpoints time out.
+    internal val EXTRA_TRACKERS = listOf(
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://open.demonii.com:1337/announce",
+        "udp://explodie.org:6969/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "http://tracker.opentrackr.org:1337/announce",
+        "http://retracker.local/announce",
+        "http://retracker.hq.ertelecom.ru/announce",
         "http://bt.t-ru.org/ann?magnet",
         "http://bt2.t-ru.org/ann?magnet",
         "http://bt3.t-ru.org/ann?magnet",
-        "http://bt4.t-ru.org/ann?magnet",
-        "http://retracker.local/announce",
-        "udp://tracker.opentrackr.org:1337/announce",
-        "udp://open.stealth.si:80/announce",
-        "udp://exodus.desync.com:6969/announce",
-        "udp://tracker.torrent.eu.org:451/announce"
+        "http://bt4.t-ru.org/ann?magnet"
     )
+
+    internal fun computeStreamingEngineConfig(isLowRam: Boolean): TorrentEngineConfig = TorrentEngineConfig(
+        connectionsLimit = if (isLowRam) 55 else 130,
+        connectionSpeed = if (isLowRam) 30 else 45,
+        torrentConnectBoost = if (isLowRam) 40 else 60,
+        unchokeSlotsLimit = if (isLowRam) 10 else 16,
+        maxOutRequestQueue = if (isLowRam) 250 else 500,
+        aioThreads = if (isLowRam) 2 else 4,
+        uploadRateLimitBytes = 160 * 1024,
+        trackerCompletionTimeoutSec = 10,
+        trackerReceiveTimeoutSec = 8,
+        peerConnectTimeoutSec = 6,
+        requestTimeoutSec = 8,
+        pieceTimeoutSec = 10,
+        announceToAllTrackers = true,
+        announceToAllTiers = true,
+        useDhtAsFallback = false,
+        strictEndGameMode = false,
+        prioritizePartialPieces = true,
+        enableUpnp = true,
+        enableNatPmp = true,
+        usePosixDiskIo = true,
+        dhtBootstrapNodes = DHT_BOOTSTRAP_NODES
+    )
+
+    internal fun shouldRefreshStalledDeadline(waitCycles: Int): Boolean =
+        waitCycles == 0 || (waitCycles > 0 && waitCycles % 50 == 0)
 
     @Volatile
     private var sessionManager: SessionManager? = null
@@ -92,6 +160,14 @@ object LimioTorrentStreamer {
     @Volatile
     private var serverSocket: ServerSocket? = null
 
+    @Volatile
+    private var dhtStateFileRef: File? = null
+
+    private val activeMainReaderGen = AtomicLong(0L)
+
+    @Volatile
+    private var lastMainPieceIndex: Int = -1
+
     private var serverScope: CoroutineScope? = null
     private var monitorJob: Job? = null
     private var bufferDir: File? = null
@@ -102,6 +178,7 @@ object LimioTorrentStreamer {
         title: String = "",
         targetSeason: Int,
         targetEpisode: Int,
+        preferEmbedded: Boolean = false,
         onStatus: (TorrentStreamStatus) -> Unit
     ): String? = withContext(Dispatchers.IO) {
         stopStream()
@@ -115,8 +192,8 @@ object LimioTorrentStreamer {
         }
         val enrichedMagnet = enrichMagnetWithTrackers(magnetUri)
 
-        // Contour 1: Check local TorrServe MatriX on 127.0.0.1:8090 (0 MB duplicate engine RAM)
-        if (isLocalTorrServeAlive()) {
+        // Contour 1: Check local TorrServe MatriX on 127.0.0.1:8090 unless caller explicitly bypassed it after a stall
+        if (!preferEmbedded && isLocalTorrServeAlive()) {
             LimioLogger.info("STREAMER", "Detected local TorrServe on 127.0.0.1:8090 — using zero-RAM fast path")
             val tsUrl = startViaLocalTorrServe(enrichedMagnet, title, targetSeason, targetEpisode, uiStatus)
             if (!tsUrl.isNullOrBlank()) {
@@ -233,8 +310,63 @@ object LimioTorrentStreamer {
             }
             val chosenEntry = allVideoFiles.firstOrNull { it.fileIndex == chosenId } ?: allVideoFiles.first()
 
+            // Trigger TorrServe preload buffer & verify actual swarm activity before handing URL to ExoPlayer
+            val preloadUrl = chosenEntry.streamUrl.replace("&play", "&preload")
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             serverScope = scope
+            scope.launch {
+                runCatching {
+                    val conn = (URL(preloadUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 2_000
+                        readTimeout = 4_000
+                        requestMethod = "GET"
+                    }
+                    runCatching { conn.inputStream.use { it.read(ByteArray(256)) } }
+                    conn.disconnect()
+                }
+            }
+
+            var tsReady = false
+            var preloadPolls = 0
+            while (preloadPolls < 22) {
+                val polled = postTorrServeJson(
+                    JSONObject().put("action", "get").put("hash", hash),
+                    timeoutMs = 2_000
+                )
+                if (polled != null) {
+                    statsObj = polled
+                    val seeds = polled.optInt("connected_seeders", polled.optInt("active_peers", 0))
+                    val peers = polled.optInt("total_peers", 0)
+                    val speedKbps = (polled.optDouble("download_speed", 0.0) / 1024.0).toInt()
+                    val preloaded = polled.optLong("preloaded_bytes", 0L)
+                    val statCode = polled.optInt("stat", 0)
+                    onStatus(
+                        TorrentStreamStatus(
+                            stageText = if (preloaded > 0L) "Буферизация TorrServe..." else "Подключение к сидам (TorrServe)...",
+                            seeds = seeds,
+                            peers = peers,
+                            speedKbps = speedKbps,
+                            selectedFileName = chosenEntry.displayTitle,
+                            files = allVideoFiles
+                        )
+                    )
+                    if (preloaded >= 512L * 1024L || statCode == 3 || (seeds > 0 && speedKbps > 80)) {
+                        tsReady = true
+                        break
+                    }
+                }
+                delay(450)
+                preloadPolls++
+            }
+            if (!tsReady) {
+                LimioLogger.warn("STREAMER", "TorrServe stalled with 0 preload after 10s (hash=${hash.take(10)}) -> dropping to embedded engine")
+                runCatching { postTorrServeJson(JSONObject().put("action", "drop").put("hash", hash), timeoutMs = 1_200) }
+                activeTorrServeHash = ""
+                runCatching { scope.coroutineContext[Job]?.cancel() }
+                serverScope = null
+                return null
+            }
+
             monitorJob = scope.launch {
                 while (isActive && activeTorrServeHash == hash) {
                     val polled = postTorrServeJson(
@@ -308,38 +440,147 @@ object LimioTorrentStreamer {
         val rootBufDir = File(context.cacheDir, "limio_torrent_buf").apply { mkdirs() }
         val workDir = File(rootBufDir, "s_${System.nanoTime()}").apply { mkdirs() }
         bufferDir = workDir
+        val dhtFile = File(context.cacheDir, DHT_STATE_FILE_NAME)
+        dhtStateFileRef = dhtFile
+        lastMainPieceIndex = -1
+        activeMainReaderGen.incrementAndGet()
 
         return try {
-            onStatus(TorrentStreamStatus(stageText = "Запуск встроенного торрент-движка..."))
+            onStatus(TorrentStreamStatus(stageText = "Запуск торрент-движка..."))
 
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val memInfo = ActivityManager.MemoryInfo()
             am?.getMemoryInfo(memInfo)
             val isLowRam = (am?.isLowRamDevice == true) || (memInfo.totalMem in 1..2_800_000_000L)
+            val cfg = computeStreamingEngineConfig(isLowRam)
 
             val sp = SettingsPack().apply {
-                setInteger(settings_pack.int_types.connections_limit.swigValue(), if (isLowRam) 35 else 65)
+                setInteger(settings_pack.int_types.connections_limit.swigValue(), cfg.connectionsLimit)
+                setInteger(settings_pack.int_types.connection_speed.swigValue(), cfg.connectionSpeed)
+                setInteger(settings_pack.int_types.torrent_connect_boost.swigValue(), cfg.torrentConnectBoost)
+                setInteger(settings_pack.int_types.unchoke_slots_limit.swigValue(), cfg.unchokeSlotsLimit)
+                setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), cfg.maxOutRequestQueue)
+                setInteger(settings_pack.int_types.aio_threads.swigValue(), cfg.aioThreads)
+                setInteger(settings_pack.int_types.upload_rate_limit.swigValue(), cfg.uploadRateLimitBytes)
+                setInteger(settings_pack.int_types.tracker_completion_timeout.swigValue(), cfg.trackerCompletionTimeoutSec)
+                setInteger(settings_pack.int_types.tracker_receive_timeout.swigValue(), cfg.trackerReceiveTimeoutSec)
+                setInteger(settings_pack.int_types.stop_tracker_timeout.swigValue(), 1)
+                setInteger(settings_pack.int_types.peer_connect_timeout.swigValue(), cfg.peerConnectTimeoutSec)
+                setInteger(settings_pack.int_types.request_timeout.swigValue(), cfg.requestTimeoutSec)
+                setInteger(settings_pack.int_types.piece_timeout.swigValue(), cfg.pieceTimeoutSec)
+                setInteger(settings_pack.int_types.peer_timeout.swigValue(), 20)
                 setInteger(settings_pack.int_types.active_downloads.swigValue(), 1)
                 setInteger(settings_pack.int_types.active_seeds.swigValue(), 1)
+                setInteger(settings_pack.int_types.active_limit.swigValue(), 4)
+                setInteger(
+                    settings_pack.int_types.disk_write_mode.swigValue(),
+                    settings_pack.io_buffer_mode_t.write_through.swigValue()
+                )
                 setBoolean(settings_pack.bool_types.enable_dht.swigValue(), true)
                 setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true)
+                setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), cfg.enableUpnp)
+                setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), cfg.enableNatPmp)
+                setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), cfg.announceToAllTrackers)
+                setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), cfg.announceToAllTiers)
+                setBoolean(settings_pack.bool_types.use_dht_as_fallback.swigValue(), cfg.useDhtAsFallback)
+                setBoolean(settings_pack.bool_types.dht_aggressive_lookups.swigValue(), true)
+                setBoolean(settings_pack.bool_types.dht_extended_routing_table.swigValue(), true)
+                setBoolean(settings_pack.bool_types.strict_end_game_mode.swigValue(), cfg.strictEndGameMode)
+                setBoolean(settings_pack.bool_types.prioritize_partial_pieces.swigValue(), cfg.prioritizePartialPieces)
+                setDhtBootstrapNodes(cfg.dhtBootstrapNodes)
+            }
+
+            // Load persisted DHT routing table when available for sub-second swarm discovery, and switch to
+            // POSIX disk I/O so 32-bit boxes & 4 GB TVs never hit 64-bit mmap OOM/stalls on 40-80 GB 4K MKVs!
+            val sessionParams = if (dhtFile.exists() && dhtFile.length() in 32L..512_000L) {
+                runCatching { SessionParams(dhtFile).apply { setSettings(sp) } }
+                    .getOrElse { SessionParams(sp) }
+            } else {
+                SessionParams(sp)
+            }
+            if (cfg.usePosixDiskIo) {
+                runCatching { sessionParams.setPosixDiskIO() }
             }
 
             val sm = SessionManager(false)
-            sm.start(SessionParams(sp))
+            sm.start(sessionParams)
             sessionManager = sm
 
-            onStatus(TorrentStreamStatus(stageText = "Подключение к раздающим..."))
-
-            val metadataBytes = sm.fetchMagnet(enrichedMagnet, 32, workDir)
-            if (metadataBytes == null || metadataBytes.isEmpty()) {
-                LimioLogger.warn("STREAMER", "Magnet metadata timeout for ${enrichedMagnet.take(80)}")
-                onStatus(TorrentStreamStatus(stageText = "", error = "Раздача сейчас долго отвечает. Выберите соседнюю раздачу с большим числом сидов или онлайн-просмотр."))
+            // Single-stage live magnet join (DEFAULT_DONT_DOWNLOAD | SEQUENTIAL_DOWNLOAD):
+            // Peers connected during metadata exchange STAY CONNECTED immediately for streaming with ZERO re-announce penalty!
+            onStatus(TorrentStreamStatus(stageText = "Подключение к сидам и трекерам..."))
+            val targetSha1: Sha1Hash? = runCatching {
+                AddTorrentParams.parseMagnetUri(enrichedMagnet).infoHashes.best
+            }.getOrNull() ?: extractInfoHash(enrichedMagnet).takeIf { it.length == 40 }?.let {
+                runCatching { Sha1Hash.parseHex(it) }.getOrNull()
+            }
+            if (targetSha1 == null) {
+                onStatus(TorrentStreamStatus(stageText = "", error = "Повреждённая magnet-ссылка раздачи."))
                 stopStream()
                 return null
             }
 
-            val ti = TorrentInfo(metadataBytes)
+            val addFlags = TorrentFlags.DEFAULT_DONT_DOWNLOAD.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+            sm.download(enrichedMagnet, workDir, addFlags)
+
+            var handle: TorrentHandle? = null
+            var findLoops = 0
+            while (handle == null && findLoops < 45) {
+                val found = runCatching { sm.find(targetSha1) }.getOrNull()
+                if (found != null && found.isValid) {
+                    handle = found
+                    break
+                }
+                delay(100)
+                findLoops++
+            }
+            if (handle == null) {
+                onStatus(TorrentStreamStatus(stageText = "", error = "Не удалось добавить раздачу. Пробуем соседний вариант."))
+                stopStream()
+                return null
+            }
+            activeHandle = handle
+            runCatching { handle.resume() }
+
+            var metaLoops = 0
+            while (!handle.status().hasMetadata() && metaLoops < 68) {
+                val st = handle.status()
+                val dhtCount = runCatching { sm.dhtNodes() }.getOrDefault(0L)
+                if (metaLoops == 11 || metaLoops == 28 || metaLoops == 46) {
+                    if (st.numPeers() == 0) {
+                        runCatching { handle.forceReannounce(0, -1, TorrentHandle.IGNORE_MIN_INTERVAL) }
+                        runCatching { handle.forceDHTAnnounce() }
+                        runCatching { handle.forceLSDAnnounce() }
+                    }
+                }
+                val metaStage = when {
+                    st.numPeers() > 0 -> "Получаем список файлов от пиров (${st.numPeers()})..."
+                    dhtCount > 0L -> "Поиск раздающих (DHT: $dhtCount узлов)..."
+                    else -> "Подключение к трекерам и DHT..."
+                }
+                onStatus(
+                    TorrentStreamStatus(
+                        stageText = metaStage,
+                        seeds = st.numSeeds(),
+                        peers = st.numPeers(),
+                        speedKbps = st.downloadPayloadRate() / 1024
+                    )
+                )
+                delay(350)
+                metaLoops++
+            }
+
+            val ti = if (handle.status().hasMetadata()) runCatching { handle.torrentFile() }.getOrNull() else null
+            if (ti == null) {
+                val st = runCatching { handle.status() }.getOrNull()
+                LimioLogger.warn(
+                    "STREAMER",
+                    "Magnet metadata timeout (24s) peers=${st?.numPeers() ?: 0} dht=${runCatching { sm.dhtNodes() }.getOrDefault(0)} for ${enrichedMagnet.take(80)}"
+                )
+                onStatus(TorrentStreamStatus(stageText = "", error = "Раздача долго не отвечает (0 метаданных). Переключаемся или выберите соседнюю раздачу."))
+                stopStream()
+                return null
+            }
             activeInfo = ti
 
             val fs = ti.files()
@@ -375,15 +616,7 @@ object LimioTorrentStreamer {
 
             val filePriorities = Priority.array(Priority.IGNORE, ti.numFiles())
             filePriorities[chosenIdx] = Priority.TOP_PRIORITY
-
-            sm.download(ti, workDir, null, filePriorities, null, org.libtorrent4j.swig.torrent_flags_t())
-            val handle = sm.find(ti.infoHash())
-            if (handle == null) {
-                onStatus(TorrentStreamStatus(stageText = "", error = "Не удалось открыть поток. Попробуйте соседнюю раздачу."))
-                stopStream()
-                return null
-            }
-            activeHandle = handle
+            handle.prioritizeFiles(filePriorities)
 
             val fileName = fs.fileName(chosenIdx)
             val fileSize = fs.fileSize(chosenIdx)
@@ -410,9 +643,19 @@ object LimioTorrentStreamer {
 
             val firstReq = ti.mapFile(chosenIdx, 0L, 64 * 1024)
             val firstPiece = firstReq.piece()
+            val tailLastPiece = if (fileSize > 4L * 1024 * 1024) {
+                ti.mapFile(chosenIdx, fileSize - 1, 1).piece()
+            } else -1
+
             var waitedLoops = 0
-            while (!handle.havePiece(firstPiece) && waitedLoops < 90) {
+            while (!handle.havePiece(firstPiece) && waitedLoops < 62) {
                 val st = handle.status()
+                if (waitedLoops == 17 || waitedLoops == 37) {
+                    if (st.downloadPayloadRate() <= 0) {
+                        runCatching { handle.forceReannounce(0, -1, TorrentHandle.IGNORE_MIN_INTERVAL) }
+                        runCatching { handle.forceDHTAnnounce() }
+                    }
+                }
                 onStatus(
                     TorrentStreamStatus(
                         stageText = "Предзагрузка начала видео...",
@@ -426,6 +669,35 @@ object LimioTorrentStreamer {
                 delay(350)
                 waitedLoops++
             }
+
+            // NEVER hand ExoPlayer a dead 0-byte localhost URL when firstPiece never arrived!
+            if (!handle.havePiece(firstPiece)) {
+                val st = runCatching { handle.status() }.getOrNull()
+                LimioLogger.warn(
+                    "STREAMER",
+                    "Prebuffer failed: firstPiece=$firstPiece missing after 22s (seeds=${st?.numSeeds() ?: 0}, peers=${st?.numPeers() ?: 0}, rate=${st?.downloadPayloadRate() ?: 0})"
+                )
+                onStatus(
+                    TorrentStreamStatus(
+                        stageText = "",
+                        seeds = st?.numSeeds() ?: 0,
+                        peers = st?.numPeers() ?: 0,
+                        error = "Раздача не отдаёт видеопоток (сидов: ${st?.numSeeds() ?: 0}, пиров: ${st?.numPeers() ?: 0}). Выберите другую раздачу."
+                    )
+                )
+                stopStream()
+                return null
+            }
+
+            // Give MKV Cues / MP4 moov tail piece up to 2.4s bonus when header loaded quickly so ExoPlayer opens instantaneously
+            if (tailLastPiece >= 0 && !handle.havePiece(tailLastPiece) && waitedLoops < 20) {
+                var tailLoops = 0
+                while (!handle.havePiece(tailLastPiece) && tailLoops < 8) {
+                    delay(300)
+                    tailLoops++
+                }
+            }
+            runCatching { handle.flushCache() }
 
             val ext = fileName.substringAfterLast('.', "mkv").lowercase(Locale.ROOT)
             val streamUrl = "http://127.0.0.1:$localPort/file/$chosenIdx/stream.$ext"
@@ -449,12 +721,13 @@ object LimioTorrentStreamer {
                 }
             }
 
+            val readyStatus = handle.status()
             onStatus(
                 TorrentStreamStatus(
                     stageText = "Готово",
-                    seeds = handle.status().numSeeds(),
-                    peers = handle.status().numPeers(),
-                    speedKbps = handle.status().downloadPayloadRate() / 1024,
+                    seeds = readyStatus.numSeeds(),
+                    peers = readyStatus.numPeers(),
+                    speedKbps = readyStatus.downloadPayloadRate() / 1024,
                     selectedFileName = fileName,
                     readyUrl = streamUrl,
                     files = allVideoFiles
@@ -497,8 +770,23 @@ object LimioTorrentStreamer {
         sessionManager = null
         val dirToClean = bufferDir
         bufferDir = null
+        val dhtFile = dhtStateFileRef
+        activeMainReaderGen.incrementAndGet()
+        lastMainPieceIndex = -1
         if (sm != null) {
             Thread {
+                if (dhtFile != null) {
+                    runCatching {
+                        if (sm.dhtNodes() >= 15L) {
+                            val stateBytes = sm.saveState()
+                            if (stateBytes != null && stateBytes.size in 32..512_000) {
+                                val tmp = File(dhtFile.parentFile, "${dhtFile.name}.tmp")
+                                tmp.writeBytes(stateBytes)
+                                tmp.renameTo(dhtFile)
+                            }
+                        }
+                    }
+                }
                 runCatching { sm.stop() }
                 runCatching { dirToClean?.deleteRecursively() }
             }.start()
@@ -540,7 +828,8 @@ object LimioTorrentStreamer {
         handle: TorrentHandle
     ) {
         socket.use { sock ->
-            sock.soTimeout = 30_000
+            sock.soTimeout = 35_000
+            runCatching { sock.tcpNoDelay = true }
             val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
             val reqLine = reader.readLine() ?: return
             val isHead = reqLine.startsWith("HEAD", ignoreCase = true)
@@ -599,6 +888,20 @@ object LimioTorrentStreamer {
             if (isHead) return
 
             val pieceLen = ti.pieceLength().coerceAtLeast(32 * 1024)
+            val startPiece = ti.mapFile(fileIndex, startByte, 1).piece()
+            val isSmallTailOrHeaderProbe = contentLength <= 4L * 1024 * 1024 || startByte >= (totalSize - 8L * 1024 * 1024).coerceAtLeast(0L)
+            val myMainGen = if (!isSmallTailOrHeaderProbe) {
+                val gen = activeMainReaderGen.incrementAndGet()
+                val prevMain = lastMainPieceIndex
+                if (prevMain >= 0 && abs(startPiece - prevMain) > 12) {
+                    runCatching { handle.clearPieceDeadlines() }
+                }
+                lastMainPieceIndex = startPiece
+                gen
+            } else {
+                -1L
+            }
+
             val buf = ByteArray(64 * 1024)
             var pos = startByte
             var lastScheduledWindowPiece = -1
@@ -606,34 +909,58 @@ object LimioTorrentStreamer {
 
             try {
                 while (pos <= endByte && activeHandle != null) {
+                    if (myMainGen > 0L && activeMainReaderGen.get() != myMainGen) {
+                        return
+                    }
                     val toRead = min(buf.size.toLong(), (endByte - pos) + 1L).toInt()
                     val firstPiece = ti.mapFile(fileIndex, pos, 1).piece()
                     val secondPiece = ti.mapFile(fileIndex, pos + toRead - 1, 1).piece()
 
                     if (firstPiece != lastScheduledWindowPiece) {
                         lastScheduledWindowPiece = firstPiece
-                        val windowCount = ((16L * 1024 * 1024) / pieceLen).toInt().coerceIn(4, 32)
+                        if (myMainGen > 0L) lastMainPieceIndex = firstPiece
+                        val windowBytes = if (isSmallTailOrHeaderProbe) 4L * 1024 * 1024 else 20L * 1024 * 1024
+                        val windowCount = (windowBytes / pieceLen).toInt().coerceIn(3, 36)
                         for (w in 0 until windowCount) {
                             val wp = firstPiece + w
                             if (wp >= ti.numPieces()) break
                             if (!handle.havePiece(wp)) {
                                 handle.piecePriority(wp, Priority.TOP_PRIORITY)
-                                handle.setPieceDeadline(wp, w * 140)
+                                handle.setPieceDeadline(wp, w * 130)
                             }
                         }
                     }
 
+                    // CRITICAL libtorrent streaming rule: set time-critical deadline ONCE on entry
+                    // (and refresh at most every ~4s), NEVER every 80ms — resetting every 80ms wipes
+                    // libtorrent's adaptive slow-peer timeout and stops double-requesting from faster peers!
                     var waitCycles = 0
                     while ((!handle.havePiece(firstPiece) || !handle.havePiece(secondPiece)) && activeHandle != null) {
-                        handle.setPieceDeadline(firstPiece, 0)
-                        if (secondPiece != firstPiece) handle.setPieceDeadline(secondPiece, 40)
+                        if (myMainGen > 0L && activeMainReaderGen.get() != myMainGen) {
+                            return
+                        }
+                        if (shouldRefreshStalledDeadline(waitCycles)) {
+                            if (!handle.havePiece(firstPiece)) {
+                                handle.piecePriority(firstPiece, Priority.TOP_PRIORITY)
+                                handle.setPieceDeadline(firstPiece, 0)
+                            }
+                            if (secondPiece != firstPiece && !handle.havePiece(secondPiece)) {
+                                handle.piecePriority(secondPiece, Priority.TOP_PRIORITY)
+                                handle.setPieceDeadline(secondPiece, 60)
+                            }
+                            if (waitCycles > 0 && handle.status().numPeers() < 3) {
+                                runCatching { handle.forceReannounce(0, -1, TorrentHandle.IGNORE_MIN_INTERVAL) }
+                                runCatching { handle.forceDHTAnnounce() }
+                            }
+                        }
                         delay(80)
                         waitCycles++
-                        if (waitCycles > 350) return
+                        if (waitCycles > 340) return
                     }
 
                     if (!targetFile.exists()) {
-                        delay(60)
+                        runCatching { handle.flushCache() }
+                        delay(50)
                         continue
                     }
 
@@ -654,7 +981,8 @@ object LimioTorrentStreamer {
                         -1
                     }
                     if (readBytes <= 0) {
-                        delay(50)
+                        runCatching { handle.flushCache() }
+                        delay(45)
                         continue
                     }
                     runCatching {
@@ -807,7 +1135,7 @@ object LimioTorrentStreamer {
             .find(magnet)?.groupValues?.get(1)?.lowercase(Locale.ROOT).orEmpty()
     }
 
-    private fun enrichMagnetWithTrackers(magnet: String): String {
+    internal fun enrichMagnetWithTrackers(magnet: String): String {
         val sb = StringBuilder(magnet.trim())
         for (tr in EXTRA_TRACKERS) {
             val enc = URLEncoder.encode(tr, "UTF-8")

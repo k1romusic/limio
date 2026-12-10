@@ -363,6 +363,122 @@ class DeviceMatrixStabilityTest {
         assertEquals("https://mirror2.example/live_backup.m3u8", playerRoute.request.fallbackUrl)
         assertEquals(3, playerRoute.request.alternativeStreams.size)
     }
+
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+    @Test
+    fun torrentEngineReliabilityHonestSpeedAndSilkyVerticalScrollSpec() {
+        // 1. Embedded libtorrent streaming tuning (4 GB TV vs 1 GB low-RAM stick)
+        val tvCfg = com.k1romusic.limio.player.LimioTorrentStreamer.computeStreamingEngineConfig(isLowRam = false)
+        assertTrue(tvCfg.announceToAllTrackers)
+        assertTrue(tvCfg.announceToAllTiers)
+        assertFalse("DHT must run in parallel with trackers, never fallback-only!", tvCfg.useDhtAsFallback)
+        assertFalse("strict_end_game_mode must be false so stalled streaming pieces double-request!", tvCfg.strictEndGameMode)
+        assertTrue(tvCfg.usePosixDiskIo)
+        assertTrue(tvCfg.enableUpnp)
+        assertTrue(tvCfg.enableNatPmp)
+        assertTrue(tvCfg.dhtBootstrapNodes.contains("router.bittorrent.com:6881"))
+        assertEquals(130, tvCfg.connectionsLimit)
+
+        val stickCfg = com.k1romusic.limio.player.LimioTorrentStreamer.computeStreamingEngineConfig(isLowRam = true)
+        assertEquals(55, stickCfg.connectionsLimit)
+        assertTrue(stickCfg.usePosixDiskIo)
+
+        // 2. Non-resetting piece deadline cadence: set once on cycle 0, NOT every 80ms, refresh at ~4s (cycle 50)
+        assertTrue(com.k1romusic.limio.player.LimioTorrentStreamer.shouldRefreshStalledDeadline(0))
+        assertFalse(com.k1romusic.limio.player.LimioTorrentStreamer.shouldRefreshStalledDeadline(1))
+        assertFalse(com.k1romusic.limio.player.LimioTorrentStreamer.shouldRefreshStalledDeadline(25))
+        assertTrue(com.k1romusic.limio.player.LimioTorrentStreamer.shouldRefreshStalledDeadline(50))
+
+        // 3. Globally reachable public UDP trackers lead EXTRA_TRACKERS ahead of ISP-blocked bt.t-ru.org
+        assertTrue(com.k1romusic.limio.player.LimioTorrentStreamer.EXTRA_TRACKERS.first().startsWith("udp://tracker.opentrackr.org"))
+        val enriched = com.k1romusic.limio.player.LimioTorrentStreamer.enrichMagnetWithTrackers(
+            "magnet:?xt=urn:btih:aa11111111111111111111111111111111111111"
+        )
+        assertTrue(enriched.contains("tracker.opentrackr.org"))
+        assertTrue(enriched.contains("retracker.local"))
+
+        // 4. Multi-indexer tracker merge + healthy-swarm ranking (fast 15GB 4K WEB-DL beats sluggish 72GB 18-seed Remux!)
+        val agg = SourceAggregator()
+        val merged = agg.mergeMagnetTrackers(
+            "magnet:?xt=urn:btih:aa11111111111111111111111111111111111111&tr=udp%3A%2F%2Fa.example%3A80",
+            "magnet:?xt=urn:btih:aa11111111111111111111111111111111111111&tr=udp%3A%2F%2Fa.example%3A80&tr=udp%3A%2F%2Fb.example%3A1337"
+        )
+        assertTrue(merged.contains("b.example"))
+
+        val heavySluggishRemux = com.k1romusic.limio.model.TorrentReleaseOption(
+            id = "heavy_remux",
+            title = "Фильм (2025) UHD BDRemux 2160p HDR",
+            tracker = "RuTracker",
+            magnet = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+            sizeLabel = "72.0 ГБ",
+            sizeBytes = 72L * 1024 * 1024 * 1024,
+            seeds = 18,
+            peers = 4,
+            qualityInt = 2160,
+            videoType = "hdr",
+            videoBadge = "Ультра 4K HDR",
+            audioFormatBadge = "Dolby Atmos",
+            studios = listOf("Дубляж"),
+            seasons = emptyList()
+        )
+        val fastWebDl4k = com.k1romusic.limio.model.TorrentReleaseOption(
+            id = "fast_webdl",
+            title = "Фильм (2025) WEB-DL 2160p HDR",
+            tracker = "Rutor",
+            magnet = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+            sizeLabel = "15.4 ГБ",
+            sizeBytes = 15_400_000_000L,
+            seeds = 140,
+            peers = 22,
+            qualityInt = 2160,
+            videoType = "hdr",
+            videoBadge = "Ультра 4K HDR",
+            audioFormatBadge = "5.1",
+            studios = listOf("Дубляж"),
+            seasons = emptyList()
+        )
+        val ranked = agg.sortTorrentReleases(listOf(heavySluggishRemux, fastWebDl4k), preferredStudio = "Дубляж")
+        assertEquals("fast_webdl", ranked.first().id)
+
+        // 5. Honest speed badge classification (no false "Мгновенный старт" on 72 GB / 18-seed remux!)
+        val (remuxBadge, remuxGreen) = com.k1romusic.limio.ui.classifyTorrentSpeed(heavySluggishRemux)
+        assertFalse("72 GB / 18-seed remux must NOT claim Мгновенный старт!", remuxBadge.contains("Мгновенный старт"))
+        assertTrue(remuxBadge.contains("Тяжёлый файл"))
+        assertFalse(remuxGreen)
+
+        val (fastBadge, fastGreen) = com.k1romusic.limio.ui.classifyTorrentSpeed(fastWebDl4k)
+        assertEquals("▲ 140 · Мгновенный старт", fastBadge)
+        assertTrue(fastGreen)
+
+        // 6. Google TV soft-pivot vertical scroll spec invariants (540dp TV viewport, 265dp poster shelf)
+        val spec = com.k1romusic.limio.ui.SmoothVerticalCatalogBringIntoViewSpec
+        // Row 0 below top header stays completely uncropped (0f)
+        assertEquals(0f, spec.calculateScrollDistance(offset = 186f, size = 265f, containerSize = 540f), 0.01f)
+        // Moving DOWN to Row 1 glides cleanly to the consistent 16% upper cinema anchor (86.4f)
+        val downScroll = spec.calculateScrollDistance(offset = 469f, size = 265f, containerSize = 540f)
+        assertEquals(469f - (540f * 0.16f), downScroll, 0.5f)
+        // Horizontal move on an already-anchored shelf returns exact 0f (zero vertical twitch!)
+        assertEquals(0f, spec.calculateScrollDistance(offset = 540f * 0.16f, size = 265f, containerSize = 540f), 0.01f)
+        // Moving UP to upper shelf glides smoothly to 14% topPivot (75.6f)
+        val upScroll = spec.calculateScrollDistance(offset = -197f, size = 265f, containerSize = 540f)
+        assertEquals(-197f - (540f * 0.14f), upScroll, 0.5f)
+
+        // 7. ViewModel populates healthy alternativeTorrents for auto-failover while excluding partial series packs
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = com.k1romusic.limio.ui.LimioViewModel(app)
+        val sourcesField = com.k1romusic.limio.ui.LimioViewModel::class.java.getDeclaredField("_sources")
+        sourcesField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (sourcesField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.k1romusic.limio.data.AggregatedSources?>).value =
+            com.k1romusic.limio.data.AggregatedSources(
+                onlineStreams = emptyList(),
+                torrents = listOf(heavySluggishRemux, fastWebDl4k)
+            )
+        vm.playTorrentRelease(MediaDetailsStub.bladeRunner(), heavySluggishRemux, seasonNumber = 0, episodeNumber = 0)
+        val torRoute = vm.currentRoute.value as com.k1romusic.limio.ui.ScreenRoute.Player
+        assertEquals(1, torRoute.request.alternativeTorrents.size)
+        assertEquals("fast_webdl", torRoute.request.alternativeTorrents.first().id)
+    }
 }
 
 private object MediaDetailsStub {

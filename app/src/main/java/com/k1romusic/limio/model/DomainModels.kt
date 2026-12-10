@@ -397,6 +397,7 @@ data class PlaybackRequest(
     val externalSubtitles: List<SubtitleTrackOption> = emptyList(),
     val embeddedSkips: List<SkipSegment> = emptyList(),
     val alternativeStreams: List<OnlineStreamOption> = emptyList(),
+    val alternativeTorrents: List<TorrentReleaseOption> = emptyList(),
     val headers: Map<String, String> = emptyMap(),
     val lastKnownSeason: Int = 0,
     val lastKnownEpisode: Int = 0,

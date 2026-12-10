@@ -109,6 +109,8 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -258,6 +260,11 @@ fun LimioPlayerScreen(
     var preferredAudioIdx by remember(episodeSessionKey) { mutableIntStateOf(request.preferredAudioTrackIndex) }
     var triedFallbackUrl by remember(episodeSessionKey) { mutableStateOf(false) }
     val failedStreamUrls = remember(episodeSessionKey) { HashSet<String>() }
+    var activeMagnetUri by remember(episodeSessionKey) { mutableStateOf(request.magnetUri) }
+    val failedMagnetUris = remember(episodeSessionKey) { HashSet<String>() }
+    var preferEmbeddedTorrent by remember(episodeSessionKey) { mutableStateOf(false) }
+    var torrentAttemptNonce by remember(episodeSessionKey) { mutableIntStateOf(0) }
+    var torrentAutoFailoverCount by remember(episodeSessionKey) { mutableIntStateOf(0) }
     var hasPreparedEpisodeStream by remember(episodeSessionKey) { mutableStateOf(false) }
     var hasTriggeredEpisodeSwitch by remember(episodeSessionKey) { mutableStateOf(false) }
     var nextEpCountdownSec by remember(episodeSessionKey) { mutableIntStateOf(0) }
@@ -405,22 +412,51 @@ fun LimioPlayerScreen(
         }
     }
 
-    LaunchedEffect(request.magnetUri, request.seasonNumber, request.episodeNumber) {
-        if (request.magnetUri.isNotBlank() && activeStreamUrl.isBlank()) {
-            torrentStatus = TorrentStreamStatus(stageText = "Подготовка серии…")
+    LaunchedEffect(activeMagnetUri, request.seasonNumber, request.episodeNumber, preferEmbeddedTorrent, torrentAttemptNonce) {
+        if (activeMagnetUri.isNotBlank() && activeStreamUrl.isBlank()) {
+            playerError = ""
+            torrentStatus = TorrentStreamStatus(
+                stageText = if (preferEmbeddedTorrent) "Запуск встроенного движка…" else "Подготовка раздачи…"
+            )
+            var lastReportedErr = ""
             val localUrl = LimioTorrentStreamer.startStream(
                 context = context,
-                magnetUri = request.magnetUri,
+                magnetUri = activeMagnetUri,
                 title = request.title,
                 targetSeason = request.seasonNumber,
                 targetEpisode = request.episodeNumber,
+                preferEmbedded = preferEmbeddedTorrent,
                 onStatus = { st ->
                     torrentStatus = st
-                    if (st.error.isNotBlank()) playerError = st.error
+                    if (st.error.isNotBlank()) lastReportedErr = st.error
                 }
             )
             if (!localUrl.isNullOrBlank()) {
                 activeStreamUrl = localUrl
+            } else {
+                val isEpisodeMissingError = lastReportedErr.contains("серии ${request.episodeNumber} в ней нет", ignoreCase = true)
+                failedMagnetUris.add(activeMagnetUri)
+                val backupTorrent = if (!isEpisodeMissingError && torrentAutoFailoverCount < 2) {
+                    request.alternativeTorrents.firstOrNull { cand ->
+                        cand.magnet.isNotBlank() && cand.magnet !in failedMagnetUris
+                    }
+                } else null
+
+                if (backupTorrent != null) {
+                    torrentAutoFailoverCount++
+                    LimioLogger.warn(
+                        "STREAMER",
+                        "Auto-failover to backup torrent #$torrentAutoFailoverCount (${backupTorrent.tracker} · seeds=${backupTorrent.seeds})"
+                    )
+                    torrentStatus = TorrentStreamStatus(
+                        stageText = "Переключаемся на резервную раздачу (${backupTorrent.tracker} · ▲ ${backupTorrent.seeds})…"
+                    )
+                    activeMagnetUri = backupTorrent.magnet
+                } else if (lastReportedErr.isNotBlank()) {
+                    playerError = lastReportedErr
+                } else {
+                    playerError = "Раздача не отвечает. Выберите другую раздачу во вкладке «Торренты» или онлайн-просмотр."
+                }
             }
         }
     }
@@ -433,6 +469,8 @@ fun LimioPlayerScreen(
         DefaultHttpDataSource.Factory()
             .setUserAgent(LimioNetwork.USER_AGENT)
             .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(18_000)
+            .setReadTimeoutMs(30_000)
     }
 
     val exoPlayer = remember(forceHdr10ForMemc) {
@@ -510,10 +548,24 @@ fun LimioPlayerScreen(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(6) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val uriStr = loadErrorInfo.loadEventInfo.uri.toString()
+                val isLocalTorrent = uriStr.startsWith("http://127.0.0.1:") || uriStr.startsWith("http://localhost:")
+                if (isLocalTorrent && loadErrorInfo.errorCount <= 6) {
+                    return (600L * loadErrorInfo.errorCount).coerceAtMost(3_500L)
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
+
         ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
             .setBandwidthMeter(bandwidthMeter)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(httpFactory)
+                    .setLoadErrorHandlingPolicy(loadErrorPolicy)
+            )
             .setLoadControl(loadControl)
             .setAudioAttributes(movieAudioAttrs, true)
             .build()
@@ -817,8 +869,47 @@ fun LimioPlayerScreen(
                     if (nextAlt.subtitles.isNotEmpty()) activeExternalSubs = nextAlt.subtitles
                     if (nextAlt.headers.isNotEmpty()) activeHeaders = nextAlt.headers
                     activeStreamUrl = nextAlt.streamUrl
+                } else if (activeMagnetUri.isNotBlank() && !hasRenderedFirstFrame) {
+                    // Torrent contour failover:
+                    // 1) If local TorrServe (127.0.0.1:8090) failed before first frame, bypass it to embedded libtorrent4j.
+                    // 2) Otherwise try next healthy backup torrent from the same movie/season!
+                    val isTorrServeFailure = failedUrl.startsWith("http://127.0.0.1:8090/")
+                    if (isTorrServeFailure && !preferEmbeddedTorrent) {
+                        LimioLogger.warn("PLAYER", "Local TorrServe stream failed before first frame -> falling back to embedded engine")
+                        LimioTorrentStreamer.stopStream()
+                        preferEmbeddedTorrent = true
+                        activeStreamUrl = ""
+                        hasPreparedEpisodeStream = false
+                        torrentAttemptNonce++
+                        return
+                    }
+                    failedMagnetUris.add(activeMagnetUri)
+                    val backupTorrent = if (torrentAutoFailoverCount < 2) {
+                        request.alternativeTorrents.firstOrNull { cand ->
+                            cand.magnet.isNotBlank() && cand.magnet !in failedMagnetUris
+                        }
+                    } else null
+                    if (backupTorrent != null) {
+                        torrentAutoFailoverCount++
+                        LimioLogger.warn(
+                            "PLAYER",
+                            "Torrent playback error before first frame -> switching to backup torrent (${backupTorrent.tracker} · seeds=${backupTorrent.seeds})"
+                        )
+                        LimioTorrentStreamer.stopStream()
+                        activeStreamUrl = ""
+                        hasPreparedEpisodeStream = false
+                        activeMagnetUri = backupTorrent.magnet
+                        torrentAttemptNonce++
+                    } else {
+                        playerError = "Торрент-раздача оборвалась или не отдаёт данные. Повторите запуск или выберите другую раздачу."
+                        controlsVisible = true
+                    }
                 } else {
-                    playerError = "Не удалось воспроизвести поток. Выберите другую дорожку кнопкой с нотой."
+                    playerError = if (activeMagnetUri.isNotBlank()) {
+                        "Торрент-поток прервался (мало активных сидов). Нажмите «Повторить» или выберите соседнюю раздачу."
+                    } else {
+                        "Не удалось воспроизвести поток. Выберите другую дорожку кнопкой с нотой."
+                    }
                     controlsVisible = true
                 }
             }
@@ -1548,11 +1639,27 @@ fun LimioPlayerScreen(
                         fontSize = 15.sp
                     )
                     Spacer(Modifier.height(14.dp))
+                    if (activeMagnetUri.isNotBlank()) {
+                        SheetOptionRow(
+                            primary = "↻ Повторить запуск торрента",
+                            secondary = "Переподключиться к раздающим через встроенный движок",
+                            selected = true,
+                            modifier = Modifier.focusRequester(errorBackBtnFocus),
+                            onClick = {
+                                playerError = ""
+                                preferEmbeddedTorrent = true
+                                activeStreamUrl = ""
+                                hasPreparedEpisodeStream = false
+                                torrentAttemptNonce++
+                            }
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
                     SheetOptionRow(
                         primary = "← Вернуться к карточке и раздачам",
                         secondary = "Выбрать другую озвучку или полную торрент-раздачу",
-                        selected = true,
-                        modifier = Modifier.focusRequester(errorBackBtnFocus),
+                        selected = activeMagnetUri.isBlank(),
+                        modifier = if (activeMagnetUri.isBlank()) Modifier.focusRequester(errorBackBtnFocus) else Modifier,
                         onClick = onClose
                     )
                     Spacer(Modifier.height(8.dp))
