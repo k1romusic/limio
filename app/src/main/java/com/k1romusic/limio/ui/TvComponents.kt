@@ -1,7 +1,9 @@
 package com.k1romusic.limio.ui
 
 import android.view.KeyEvent as AndroidKeyEvent
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -30,6 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -171,6 +174,30 @@ val LightLiquidGlass = GlassPalette(
 )
 
 val LocalGlassPalette = compositionLocalOf { DarkLiquidGlass }
+
+/**
+ * True on modern Smart TVs (4K / 60-120Hz / MEMC) and >=2 GB devices so UI cards, buttons, and
+ * the sidebar curtain glide with GPU-accelerated spring physics; false on <=1.5 GB low-RAM sticks.
+ */
+val LocalFluidMotion = compositionLocalOf { true }
+
+/**
+ * GPU-only spring focus scale state: read `.value` strictly inside `Modifier.graphicsLayer { ... }`
+ * so focus transitions run on the RenderThread at 60/120 FPS with ZERO recomposition or layout passes!
+ */
+@Composable
+fun rememberFluidFocusScale(focused: Boolean, focusedScale: Float = 1.048f): State<Float> {
+    val fluid = LocalFluidMotion.current
+    return animateFloatAsState(
+        targetValue = if (fluid && focused) focusedScale else 1f,
+        animationSpec = if (fluid) {
+            spring(dampingRatio = 0.82f, stiffness = 540f)
+        } else {
+            snap()
+        },
+        label = "fluidFocusScale"
+    )
+}
 
 /**
  * Replaces Android TV's default 30%-pivot TvBringIntoViewSpec, which otherwise shifts the screen
@@ -325,23 +352,26 @@ fun Modifier.liquidGlassPanel(
 @Composable
 fun AmbientAtmosphereOverlay(
     theme: AtmosphereTheme,
+    paused: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     if (theme == AtmosphereTheme.NONE) return
     val palette = LocalGlassPalette.current
+    val fluidMotion = LocalFluidMotion.current
     var timeSec by remember { mutableFloatStateOf(0f) }
-    val isBudgetQuadCore = remember { Runtime.getRuntime().availableProcessors() <= 4 }
-    val particleCount = if (isBudgetQuadCore) 14 else 22
+    val particleCount = if (fluidMotion) 20 else 12
 
-    LaunchedEffect(theme, isBudgetQuadCore) {
+    LaunchedEffect(theme, fluidMotion, paused) {
+        if (paused) return@LaunchedEffect
+        val baseOffsetSec = timeSec
         val startNs = withFrameNanos { it }
         while (true) {
-            if (isBudgetQuadCore) {
-                // Keep ambient drift at smooth 30 fps on 4-core Mali-G31 TV boxes so D-Pad UI gets 100% 60 fps headroom
-                delay(26L)
+            if (!fluidMotion) {
+                // Keep ambient drift at light ~30 fps ONLY on <=1.5GB low-RAM budget sticks
+                delay(30L)
             }
             val nowNs = withFrameNanos { it }
-            timeSec = (nowNs - startNs) / 1_000_000_000f
+            timeSec = baseOffsetSec + (nowNs - startNs) / 1_000_000_000f
         }
     }
 
@@ -503,13 +533,13 @@ fun LimioActionButton(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.036f)
 
-    val targetBg = when {
+    val bg = when {
         focused -> palette.focusFill
         primary || selected -> palette.accentFill
         else -> if (palette.isDark) Color(0x18FFFFFF) else Color(0xCCFFFFFF)
     }
-    val bg by animateColorAsState(targetBg, tween(130), label = "btnBg")
 
     val fg = when {
         focused -> palette.focusText
@@ -527,6 +557,11 @@ fun LimioActionButton(
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(if (focused) 2.dp else 1.dp, borderCol),
         modifier = modifier
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
     ) {
@@ -551,6 +586,7 @@ fun PosterMediaCard(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.052f)
 
     Column(
         modifier = modifier
@@ -569,6 +605,11 @@ fun PosterMediaCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
+                .graphicsLayer {
+                    val s = scaleState.value
+                    scaleX = s
+                    scaleY = s
+                }
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 if (card.posterUrl.isNotBlank()) {
@@ -665,6 +706,7 @@ fun ContinueWatchingCard(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.042f)
 
     Surface(
         color = palette.cardPlaceholder,
@@ -676,6 +718,11 @@ fun ContinueWatchingCard(
         modifier = modifier
             .width(262.dp)
             .height(148.dp)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
@@ -719,12 +766,11 @@ fun ContinueWatchingCard(
             }
 
             if (entry.hasNewEpisode) {
-                Surface(
-                    color = Color(0xFF0284C7),
-                    shape = RoundedCornerShape(8.dp),
+                Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(9.dp)
+                        .background(Color(0xFF0284C7), RoundedCornerShape(8.dp))
                 ) {
                     Text(
                         text = "НОВАЯ СЕРИЯ",
@@ -791,6 +837,7 @@ fun ActorChipCard(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.04f)
 
     Surface(
         color = if (focused) palette.focusFill else Color.Transparent,
@@ -801,12 +848,17 @@ fun ActorChipCard(
         ),
         modifier = Modifier
             .width(192.dp)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
             .then(
                 if (!focused) Modifier.liquidGlassPanel(RoundedCornerShape(16.dp), palette)
                 else Modifier
             )
-            .onFocusChanged { focused = it.isFocused }
-            .tvClickable(onClick)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -958,6 +1010,7 @@ fun WidescreenTrailerMediaCard(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.042f)
 
     Surface(
         color = palette.cardPlaceholder,
@@ -969,6 +1022,11 @@ fun WidescreenTrailerMediaCard(
         modifier = modifier
             .width(268.dp)
             .height(152.dp)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
     ) {
@@ -992,12 +1050,11 @@ fun WidescreenTrailerMediaCard(
                         )
                     )
             )
-            Surface(
-                color = if (focused) palette.focusFill else Color(0xD90284C7),
-                shape = RoundedCornerShape(8.dp),
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(9.dp)
+                    .background(if (focused) palette.focusFill else Color(0xD90284C7), RoundedCornerShape(8.dp))
             ) {
                 Text(
                     text = "▶ ТРЕЙЛЕР",
@@ -1008,12 +1065,11 @@ fun WidescreenTrailerMediaCard(
                 )
             }
             if (card.rating > 0.1) {
-                Surface(
-                    color = Color(0xBF090D16),
-                    shape = RoundedCornerShape(8.dp),
+                Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(9.dp)
+                        .background(Color(0xBF090D16), RoundedCornerShape(8.dp))
                 ) {
                     Text(
                         text = String.format(Locale.US, "★ %.1f", card.rating),

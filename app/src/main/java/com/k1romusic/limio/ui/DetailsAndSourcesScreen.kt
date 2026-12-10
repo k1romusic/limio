@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -904,6 +905,7 @@ private fun SourceAndVoicePickerOverlay(
                 modifier = Modifier
                     .padding(horizontal = 26.dp, vertical = 20.dp)
                     .focusProperties { canFocus = pendingSeriesTorrent == null }
+                    .focusGroup()
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

@@ -26,9 +26,11 @@ import com.k1romusic.limio.ui.DetailsScreen
 import com.k1romusic.limio.ui.LightLiquidGlass
 import com.k1romusic.limio.ui.LimioBrowseRoot
 import com.k1romusic.limio.ui.LimioViewModel
+import com.k1romusic.limio.ui.LocalFluidMotion
 import com.k1romusic.limio.ui.LocalGlassPalette
 import com.k1romusic.limio.ui.PersonFilmographyScreen
 import com.k1romusic.limio.ui.ScreenRoute
+import com.k1romusic.limio.util.TvCapabilitiesDetector
 
 class MainActivity : ComponentActivity() {
 
@@ -39,6 +41,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableImmersiveCinemaWindow()
         vm.refreshTvCapabilities(this)
+        TvCapabilitiesDetector.ensureFluidUiDisplayMode(this)
         handleIncomingIntent(intent)
 
         setContent {
@@ -65,11 +68,15 @@ class MainActivity : ComponentActivity() {
 
             CompositionLocalProvider(
                 LocalGlassPalette provides palette,
+                LocalFluidMotion provides tvCaps.supportsFluidAnimations,
                 LocalBringIntoViewSpec provides CalmTvBringIntoViewSpec
             ) {
                 MaterialTheme(colorScheme = scheme) {
                     val route by vm.currentRoute.collectAsState()
                     LaunchedEffect(route) {
+                        if (route !is ScreenRoute.Player) {
+                            TvCapabilitiesDetector.ensureFluidUiDisplayMode(this@MainActivity)
+                        }
                         val crumb = when (val cr = route) {
                             ScreenRoute.Browse -> "Browse:${vm.activeSection.value.name}"
                             is ScreenRoute.Details -> "Details:${cr.mediaType}:${cr.mediaId}"
@@ -136,6 +143,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         com.k1romusic.limio.util.LimioLogger.setForegroundState(true)
+        if (vm.currentRoute.value !is ScreenRoute.Player) {
+            TvCapabilitiesDetector.ensureFluidUiDisplayMode(this)
+        }
         vm.updateManager.onActivityResumed(this)
     }
 

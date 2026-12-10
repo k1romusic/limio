@@ -8,7 +8,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -17,6 +20,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -72,7 +76,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -85,19 +91,25 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -139,10 +151,43 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
     val tvCaps by vm.tvCapabilities.collectAsState()
     val updateState by vm.updateManager.state.collectAsState()
     val palette = LocalGlassPalette.current
+    val fluidMotion = LocalFluidMotion.current
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
 
     var curtainOpen by rememberSaveable { mutableStateOf(false) }
+    val curtainProgressState = animateFloatAsState(
+        targetValue = if (curtainOpen) 1f else 0f,
+        animationSpec = if (fluidMotion) {
+            spring(dampingRatio = 0.88f, stiffness = 460f)
+        } else {
+            tween(durationMillis = 140, easing = FastOutSlowInEasing)
+        },
+        label = "curtainSlide"
+    )
+    val isCurtainAnimating by remember {
+        derivedStateOf {
+            val p = curtainProgressState.value
+            p > 0.005f && p < 0.995f
+        }
+    }
+    val showCurtainScrim by remember {
+        derivedStateOf { curtainOpen || curtainProgressState.value > 0.01f }
+    }
+
+    val sectionEnterAnim = remember { Animatable(1f) }
+    var prevRenderedSection by remember { mutableStateOf(activeSection) }
+    LaunchedEffect(activeSection, fluidMotion) {
+        if (prevRenderedSection != activeSection) {
+            prevRenderedSection = activeSection
+            if (fluidMotion) {
+                sectionEnterAnim.snapTo(0.28f)
+                sectionEnterAnim.animateTo(1f, tween(durationMillis = 180, easing = FastOutSlowInEasing))
+            } else {
+                sectionEnterAnim.snapTo(1f)
+            }
+        }
+    }
     var stageChildHasFocus by remember(activeSection) { mutableStateOf(false) }
     var focusRetryTick by remember { mutableIntStateOf(0) }
     var historyActionTarget by remember { mutableStateOf<com.k1romusic.limio.model.WatchHistoryEntry?>(null) }
@@ -252,6 +297,7 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .focusProperties { canFocus = !curtainOpen && !anyModalOpen }
+                .focusGroup()
                 .onPreviewKeyEvent { ev ->
                     if (!curtainOpen && !anyModalOpen &&
                         ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
@@ -271,6 +317,11 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .graphicsLayer {
+                            val p = sectionEnterAnim.value
+                            alpha = p
+                            translationY = (1f - p) * 10.dp.toPx()
+                        }
                         .onFocusChanged { stageChildHasFocus = it.hasFocus }
                 ) {
                     when (activeSection) {
@@ -280,6 +331,7 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                             vm = vm,
                             stageFallbackFocus = stageFallbackFocus,
                             resumeStageFocus = resumeStageFocus,
+                            curtainOpen = curtainOpen,
                             onManageHistoryEntry = { historyActionTarget = it },
                             onRequestClearAllHistory = { confirmClearAllHistory = true }
                         )
@@ -288,6 +340,7 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                             section = activeSection,
                             stageFallbackFocus = stageFallbackFocus,
                             resumeStageFocus = resumeStageFocus,
+                            curtainOpen = curtainOpen,
                             onManageHistoryEntry = { historyActionTarget = it }
                         )
                     }
@@ -295,51 +348,55 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             }
         }
 
-        // Subtle 60 fps Seasonal/Ambient Atmosphere
-        AmbientAtmosphereOverlay(theme = atmosphereTheme)
+        // Subtle 60/120 fps Seasonal/Ambient Atmosphere (pauses during curtain slide so 100% GPU bandwidth goes to motion!)
+        AmbientAtmosphereOverlay(
+            theme = atmosphereTheme,
+            paused = isCurtainAnimating || anyModalOpen
+        )
 
-        // Dim backdrop scrim when Curtain is open
-        AnimatedVisibility(
-            visible = curtainOpen,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(180))
-        ) {
+        // Draw-phase backdrop scrim (0 offscreen alpha layers, 0 recompositions during fade!)
+        if (showCurtainScrim) {
+            val scrimColor = palette.glassScrim
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(palette.glassScrim)
-                    .pointerInput(Unit) { detectTapGestures { curtainOpen = false } }
+                    .drawBehind {
+                        val p = curtainProgressState.value.coerceIn(0f, 1f)
+                        if (p > 0.002f) {
+                            drawRect(color = scrimColor.copy(alpha = scrimColor.alpha * p))
+                        }
+                    }
+                    .then(
+                        if (curtainOpen) {
+                            Modifier.pointerInput(Unit) { detectTapGestures { curtainOpen = false } }
+                        } else Modifier
+                    )
             )
         }
 
-        // Off-screen Sliding Liquid Glass Curtain (slides smoothly from left edge, zero vertical jump!)
-        AnimatedVisibility(
-            visible = curtainOpen,
-            enter = slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { -it } + fadeIn(tween(160)),
-            exit = slideOutHorizontally(tween(200, easing = FastOutSlowInEasing)) { -it } + fadeOut(tween(140))
-        ) {
-            SlidingGlassCurtain(
-                isOpen = curtainOpen,
-                activeSection = activeSection,
-                isDark = isDark,
-                atmosphereTheme = atmosphereTheme,
-                motionMode = motionMode,
-                showMemcToggle = tvCaps.showMemcControls,
-                hasHardwareMemcChip = tvCaps.hasHardwareMemcChip,
-                onSelect = { sec ->
-                    vm.selectSection(sec)
-                    curtainOpen = false
-                },
-                onCycleMotion = {
-                    if (tvCaps.hasHardwareMemcChip) {
-                        vm.storage.cycleMotionMode()
-                    }
-                },
-                onToggleTheme = { vm.storage.toggleTheme() },
-                onCycleAtmosphere = { vm.storage.cycleAtmosphere() },
-                onCloseCurtain = { curtainOpen = false }
-            )
-        }
+        // Pre-mounted GPU Sliding Liquid Glass Curtain (0 ms mount latency, pure RenderNode translationX at 60/120 FPS!)
+        SlidingGlassCurtain(
+            isOpen = curtainOpen,
+            curtainProgress = curtainProgressState,
+            activeSection = activeSection,
+            isDark = isDark,
+            atmosphereTheme = atmosphereTheme,
+            motionMode = motionMode,
+            showMemcToggle = tvCaps.showMemcControls,
+            hasHardwareMemcChip = tvCaps.hasHardwareMemcChip,
+            onSelect = { sec ->
+                curtainOpen = false
+                vm.selectSection(sec)
+            },
+            onCycleMotion = {
+                if (tvCaps.hasHardwareMemcChip) {
+                    vm.storage.cycleMotionMode()
+                }
+            },
+            onToggleTheme = { vm.storage.toggleTheme() },
+            onCycleAtmosphere = { vm.storage.cycleAtmosphere() },
+            onCloseCurtain = { curtainOpen = false }
+        )
 
         if (historyActionTarget != null) {
             val target = historyActionTarget!!
@@ -733,6 +790,7 @@ fun LimioUpdatePromptOverlay(
 @Composable
 private fun SlidingGlassCurtain(
     isOpen: Boolean,
+    curtainProgress: State<Float>,
     activeSection: NavSection,
     isDark: Boolean,
     atmosphereTheme: AtmosphereTheme,
@@ -753,10 +811,12 @@ private fun SlidingGlassCurtain(
     val rowRequesters = remember(totalRows) { List(totalRows) { FocusRequester() } }
     val drawerScrollState = rememberScrollState()
     val activeNavIdx = navEntries.indexOf(activeSection).coerceAtLeast(0)
+    val minMenuHeight = (LocalConfiguration.current.screenHeightDp.dp - 84.dp).coerceAtLeast(240.dp)
 
     fun rowFocusModifier(idx: Int): Modifier = Modifier
         .focusRequester(rowRequesters[idx])
         .focusProperties {
+            canFocus = isOpen
             if (idx > 0) up = rowRequesters[idx - 1]
             if (idx < totalRows - 1) down = rowRequesters[idx + 1]
         }
@@ -782,7 +842,6 @@ private fun SlidingGlassCurtain(
     LaunchedEffect(isOpen) {
         if (isOpen) {
             withFrameNanos { }
-            delay(30)
             if (isOpen) {
                 runCatching { rowRequesters[activeNavIdx].requestFocus() }
             }
@@ -794,7 +853,14 @@ private fun SlidingGlassCurtain(
             .width(256.dp)
             .fillMaxHeight()
             .padding(vertical = 6.dp)
+            .graphicsLayer {
+                val p = curtainProgress.value.coerceIn(0f, 1f)
+                translationX = -size.width * (1f - p)
+                alpha = if (p <= 0.002f) 0f else 1f
+            }
             .focusProperties { canFocus = isOpen }
+            .focusGroup()
+            .then(if (!isOpen) Modifier.clearAndSetSemantics {} else Modifier)
             .clip(shape)
             .background(palette.drawerBgExpanded, shape)
             .border(1.dp, palette.glassBorderBrush, shape)
@@ -835,63 +901,58 @@ private fun SlidingGlassCurtain(
             }
         }
 
-        BoxWithConstraints(
+        Column(
+            verticalArrangement = Arrangement.SpaceBetween,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .padding(top = 4.dp)
+                .verticalScroll(drawerScrollState)
+                .heightIn(min = minMenuHeight)
         ) {
-            Column(
-                verticalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = maxHeight)
-                    .verticalScroll(drawerScrollState)
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    navEntries.forEachIndexed { idx, sec ->
-                        val isCurrent = sec == activeSection
-                        DrawerNavRow(
-                            title = sec.title,
-                            icon = iconForSection(sec),
-                            isSelected = isCurrent,
-                            modifier = rowFocusModifier(idx),
-                            onClick = { onSelect(sec) }
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(6.dp))
-
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    var footerIdx = navEntries.size
-                    if (showMemcToggle) {
-                        val memcIdx = footerIdx++
-                        DrawerNavRow(
-                            title = if (hasHardwareMemcChip) motionMode.shortBadge else "MEMC · не поддерживается",
-                            icon = Icons.Rounded.Speed,
-                            isSelected = hasHardwareMemcChip && motionMode != MotionMode.CINEMA_24P,
-                            modifier = rowFocusModifier(memcIdx),
-                            onClick = onCycleMotion
-                        )
-                    }
-                    val themeIdx = footerIdx++
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                navEntries.forEachIndexed { idx, sec ->
+                    val isCurrent = sec == activeSection
                     DrawerNavRow(
-                        title = if (isDark) "Тёмная тема" else "Светлая тема",
-                        icon = if (isDark) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
-                        isSelected = false,
-                        modifier = rowFocusModifier(themeIdx),
-                        onClick = onToggleTheme
-                    )
-                    val atmoIdx = footerIdx
-                    DrawerNavRow(
-                        title = atmosphereTheme.menuLabel,
-                        icon = Icons.Rounded.AcUnit,
-                        isSelected = atmosphereTheme != AtmosphereTheme.NONE,
-                        modifier = rowFocusModifier(atmoIdx),
-                        onClick = onCycleAtmosphere
+                        title = sec.title,
+                        icon = iconForSection(sec),
+                        isSelected = isCurrent,
+                        modifier = rowFocusModifier(idx),
+                        onClick = { onSelect(sec) }
                     )
                 }
+            }
+
+            Spacer(Modifier.height(6.dp))
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                var footerIdx = navEntries.size
+                if (showMemcToggle) {
+                    val memcIdx = footerIdx++
+                    DrawerNavRow(
+                        title = if (hasHardwareMemcChip) motionMode.shortBadge else "MEMC · не поддерживается",
+                        icon = Icons.Rounded.Speed,
+                        isSelected = hasHardwareMemcChip && motionMode != MotionMode.CINEMA_24P,
+                        modifier = rowFocusModifier(memcIdx),
+                        onClick = onCycleMotion
+                    )
+                }
+                val themeIdx = footerIdx++
+                DrawerNavRow(
+                    title = if (isDark) "Тёмная тема" else "Светлая тема",
+                    icon = if (isDark) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
+                    isSelected = false,
+                    modifier = rowFocusModifier(themeIdx),
+                    onClick = onToggleTheme
+                )
+                val atmoIdx = footerIdx
+                DrawerNavRow(
+                    title = atmosphereTheme.menuLabel,
+                    icon = Icons.Rounded.AcUnit,
+                    isSelected = atmosphereTheme != AtmosphereTheme.NONE,
+                    modifier = rowFocusModifier(atmoIdx),
+                    onClick = onCycleAtmosphere
+                )
             }
         }
     }
@@ -907,6 +968,7 @@ private fun DrawerNavRow(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.024f)
 
     val bg = when {
         focused -> palette.focusFill
@@ -918,20 +980,33 @@ private fun DrawerNavRow(
         isSelected -> palette.accentSky
         else -> palette.textSecondary
     }
+    val borderColor = when {
+        focused -> palette.focusBorder
+        isSelected -> palette.accentSky.copy(alpha = 0.45f)
+        else -> Color.Transparent
+    }
 
-    val shape = RoundedCornerShape(11.dp)
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(bg, shape)
-            .then(
-                if (focused) Modifier.border(1.5.dp, palette.focusBorder, shape)
-                else if (isSelected) Modifier.border(1.dp, palette.accentSky.copy(alpha = 0.45f), shape)
-                else Modifier
-            )
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+                translationX = (s - 1f) * 90.dp.toPx()
+            }
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
+            .drawBehind {
+                val cr = CornerRadius(11.dp.toPx(), 11.dp.toPx())
+                if (bg.alpha > 0f) {
+                    drawRoundRect(color = bg, cornerRadius = cr)
+                }
+                if (borderColor.alpha > 0f) {
+                    val strokePx = if (focused) 1.5.dp.toPx() else 1.dp.toPx()
+                    drawRoundRect(color = borderColor, cornerRadius = cr, style = Stroke(width = strokePx))
+                }
+            }
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -948,7 +1023,7 @@ private fun DrawerNavRow(
                 text = title,
                 color = fg,
                 fontSize = 12.2.sp,
-                fontWeight = if (focused || isSelected) FontWeight.Bold else FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -1022,6 +1097,7 @@ private fun CatalogShelvesPane(
     section: NavSection,
     stageFallbackFocus: FocusRequester,
     resumeStageFocus: FocusRequester,
+    curtainOpen: Boolean = false,
     onManageHistoryEntry: (com.k1romusic.limio.model.WatchHistoryEntry) -> Unit
 ) {
     val palette = LocalGlassPalette.current
@@ -1036,6 +1112,17 @@ private fun CatalogShelvesPane(
     val historyRowState = rememberLazyListState()
     var rememberedKey by remember(section) {
         mutableStateOf(vm.getRememberedBrowseFocusKey(section))
+    }
+
+    // Sync rememberedKey ONLY after the sidebar curtain finishes sliding open (never on every D-Pad card move!)
+    LaunchedEffect(curtainOpen, section) {
+        if (curtainOpen) {
+            delay(200L)
+            val latest = vm.getRememberedBrowseFocusKey(section)
+            if (latest.isNotBlank() && latest != rememberedKey) {
+                rememberedKey = latest
+            }
+        }
     }
 
     // Top-header scroll lock: whenever focus returns to the topmost focusable row (or filter bar / hero banner),
@@ -1070,12 +1157,19 @@ private fun CatalogShelvesPane(
     }
 
     fun recordFocus(itemKey: String, isTopRegion: Boolean, lazyItemIdx: Int = -1) {
-        rememberedKey = itemKey
+        // Update ViewModel map directly (zero Compose state invalidation on card-to-card D-Pad navigation!)
         vm.rememberBrowseFocusKey(section, itemKey)
-        topRegionFocused = isTopRegion
+        if (topRegionFocused != isTopRegion) {
+            topRegionFocused = isTopRegion
+        }
         if (isTopRegion) {
-            topRegionFocusTick++
-        } else if (lazyItemIdx > 0) {
+            if (columnState.firstVisibleItemIndex != 0 || columnState.firstVisibleItemScrollOffset != 0) {
+                topRegionFocusTick++
+            }
+        } else if (lazyItemIdx > 0 &&
+            columnState.firstVisibleItemIndex == lazyItemIdx &&
+            columnState.firstVisibleItemScrollOffset > 0
+        ) {
             focusedLazyItemIndex = lazyItemIdx
             focusedLazyItemTick++
         }
@@ -1138,10 +1232,11 @@ private fun CatalogShelvesPane(
     val historyItems = if (!isFilteredMode && section == NavSection.HOME) history.take(15) else emptyList()
     val hasHistoryRow = historyItems.isNotEmpty()
     val firstCatalogRowLazyIndex = 1 + (if (hasHistoryRow) 1 else 0)
-    val topVisLazyIdx = columnState.firstVisibleItemIndex
+    val topVisLazyIdx by remember { derivedStateOf { columnState.firstVisibleItemIndex } }
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val innerWidth = (maxWidth - 80.dp).coerceAtLeast(300.dp)
+    run {
+        val innerWidth = (screenWidthDp - 80.dp).coerceAtLeast(300.dp)
         val gridCols = ((innerWidth + 14.dp) / 148.dp).toInt().coerceIn(2, 6)
         val gridCardWidth = (innerWidth - 14.dp * (gridCols - 1)) / gridCols
         val filteredChunks = remember(filteredCards, gridCols) {
@@ -2013,6 +2108,7 @@ private fun LibraryPane(
     vm: LimioViewModel,
     stageFallbackFocus: FocusRequester,
     resumeStageFocus: FocusRequester,
+    curtainOpen: Boolean = false,
     onManageHistoryEntry: (com.k1romusic.limio.model.WatchHistoryEntry) -> Unit,
     onRequestClearAllHistory: () -> Unit
 ) {
@@ -2031,6 +2127,16 @@ private fun LibraryPane(
     var topRegionFocused by remember { mutableStateOf(false) }
     var topRegionFocusTick by remember { mutableIntStateOf(0) }
 
+    LaunchedEffect(curtainOpen) {
+        if (curtainOpen) {
+            delay(200L)
+            val latest = vm.getRememberedBrowseFocusKey(NavSection.LIBRARY)
+            if (latest.isNotBlank() && latest != rememberedKey) {
+                rememberedKey = latest
+            }
+        }
+    }
+
     LaunchedEffect(topRegionFocused, topRegionFocusTick) {
         if (topRegionFocused) {
             withFrameNanos { }
@@ -2045,13 +2151,16 @@ private fun LibraryPane(
     }
 
     fun recordFocus(itemKey: String, isTopRegion: Boolean) {
-        rememberedKey = itemKey
         vm.rememberBrowseFocusKey(NavSection.LIBRARY, itemKey)
-        topRegionFocused = isTopRegion
-        if (isTopRegion) topRegionFocusTick++
+        if (topRegionFocused != isTopRegion) {
+            topRegionFocused = isTopRegion
+        }
+        if (isTopRegion && (columnState.firstVisibleItemIndex != 0 || columnState.firstVisibleItemScrollOffset != 0)) {
+            topRegionFocusTick++
+        }
     }
 
-    val topVis = columnState.firstVisibleItemIndex
+    val topVis by remember { derivedStateOf { columnState.firstVisibleItemIndex } }
     val historyIsFallback = history.isNotEmpty() && topVis <= 1
     val favoritesIsFallback = !historyIsFallback && favorites.isNotEmpty() && topVis <= 2
     val updateBtnIsFallback = !historyIsFallback && !favoritesIsFallback && topVis <= 4

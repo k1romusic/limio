@@ -381,6 +381,7 @@ fun LimioPlayerScreen(
             if (prevBg != null) {
                 runCatching { activity.window.setBackgroundDrawable(prevBg) }
             }
+            TvCapabilitiesDetector.ensureFluidUiDisplayMode(activity)
             LimioTorrentStreamer.stopStream()
         }
     }

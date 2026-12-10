@@ -1,6 +1,7 @@
 package com.k1romusic.limio.util
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
@@ -54,9 +55,18 @@ data class TvCapabilities(
     val supportsDolbyDigitalPlus: Boolean,
     val supportsDts: Boolean,
     val hasSpatializer: Boolean,
-    val hasHdmiAudioSink: Boolean
+    val hasHdmiAudioSink: Boolean,
+    val isLowRamDevice: Boolean = false,
+    val totalRamMb: Int = 4096
 ) {
     val is4kDisplay: Boolean get() = displayWidth >= 3200 || displayHeight >= 2000
+
+    /**
+     * True on modern Smart TVs (4K / 60-120Hz / MEMC) and >=2 GB boxes/phones where GPU-driven spring
+     * animations run at locked 60/120 FPS; false on <=1.5 GB low-RAM sticks for maximum lightness.
+     */
+    val supportsFluidAnimations: Boolean
+        get() = !isLowRamDevice && (totalRamMb >= 1850 || is4kDisplay || supports120Hz || hasHardwareMemcChip)
 
     val anyHdrSupported: Boolean
         get() = supportsDolbyVision || supportsHdr10Plus || supportsHdr10 || supportsHlg
@@ -371,6 +381,20 @@ object TvCapabilitiesDetector {
 
         val supportsAfr = hzSet.any { it in 23..25 || it == 50 } || maxHz >= 119f
 
+        var isLowRam = false
+        var totalRamMb = 2048
+        runCatching {
+            val actMgr = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (actMgr != null) {
+                isLowRam = actMgr.isLowRamDevice
+                val mi = ActivityManager.MemoryInfo()
+                actMgr.getMemoryInfo(mi)
+                if (mi.totalMem > 0L) {
+                    totalRamMb = (mi.totalMem / (1024L * 1024L)).toInt()
+                }
+            }
+        }
+
         val result = TvCapabilities(
             deviceModel = model,
             socPlatform = soc.ifBlank { "arm" },
@@ -398,7 +422,9 @@ object TvCapabilitiesDetector {
             supportsDolbyDigitalPlus = hasDdPlus,
             supportsDts = hasDts,
             hasSpatializer = hasSpatializer,
-            hasHdmiAudioSink = hasHdmiAudio
+            hasHdmiAudioSink = hasHdmiAudio,
+            isLowRamDevice = isLowRam,
+            totalRamMb = totalRamMb
         )
 
         cached = result
@@ -410,6 +436,45 @@ object TvCapabilitiesDetector {
                 "codecs=[${result.codecsSummary}] | audio=[${result.audioSummary}]"
         )
         return result
+    }
+
+    /**
+     * Unlocks the highest smooth UI display mode (60 Hz or 120 Hz) at the active resolution whenever
+     * browsing menus/cards — preventing PAL 50Hz/30Hz UI throttling and restoring 60/120Hz immediately
+     * after exiting 24p cinema playback!
+     */
+    fun ensureFluidUiDisplayMode(activity: Activity?) {
+        if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        runCatching {
+            val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                activity.display
+            } else {
+                @Suppress("DEPRECATION")
+                activity.windowManager.defaultDisplay
+            } ?: return
+            val cur = display.mode ?: return
+            val sameResModes = display.supportedModes.filter {
+                it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight
+            }
+            if (sameResModes.isEmpty()) return
+            val bestUiMode = sameResModes
+                .filter { it.refreshRate >= 59f }
+                .maxByOrNull { it.refreshRate }
+                ?: sameResModes.maxByOrNull { it.refreshRate }
+                ?: return
+            val params = activity.window.attributes
+            val needsSwitch = cur.refreshRate < 58.5f ||
+                (bestUiMode.refreshRate > cur.refreshRate + 1.5f) ||
+                (params.preferredDisplayModeId != 0 && params.preferredDisplayModeId != bestUiMode.modeId)
+            if (needsSwitch && params.preferredDisplayModeId != bestUiMode.modeId) {
+                params.preferredDisplayModeId = bestUiMode.modeId
+                activity.window.attributes = params
+                LimioLogger.info(
+                    "TV_CAPS",
+                    "Unlocked fluid UI display mode: ${bestUiMode.physicalWidth}x${bestUiMode.physicalHeight}@${bestUiMode.refreshRate}Hz (was ${cur.refreshRate}Hz)"
+                )
+            }
+        }
     }
 
     private fun readSettingInt(cr: android.content.ContentResolver, key: String): Int? {

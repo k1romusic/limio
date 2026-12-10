@@ -67,25 +67,31 @@ class DeviceMatrixStabilityTest {
             supportsDolbyDigitalPlus = false,
             supportsDts = false,
             hasSpatializer = false,
-            hasHdmiAudioSink = true
+            hasHdmiAudioSink = true,
+            isLowRamDevice = true,
+            totalRamMb = 1024
         )
         assertFalse(lowRamStick.is4kDisplay)
         assertFalse(lowRamStick.anyHdrSupported)
         assertFalse(lowRamStick.hasHardwareMemcChip)
+        assertFalse("1GB low-RAM stick must use ultra-light non-spring UI tier!", lowRamStick.supportsFluidAnimations)
         assertTrue(lowRamStick.showMemcControls)
         assertTrue(lowRamStick.shouldFallbackDolbyVisionToHevc)
 
-        // Profile 2: 1080p SDR HDMI TV Box (Amlogic S905W2 / slimBOXtv)
+        // Profile 2: 1080p SDR HDMI TV Box (Amlogic S905W2 / slimBOXtv 4GB)
         val fullHdSdrBox = lowRamStick.copy(
             deviceModel = "W2 slimBOXtv",
             socPlatform = "s4",
             displayWidth = 1920,
             displayHeight = 1080,
-            hwAv1 = true
+            hwAv1 = true,
+            isLowRamDevice = false,
+            totalRamMb = 4096
         )
         assertEquals("Full HD 1080p · 60 Гц", fullHdSdrBox.resolutionSummary)
         assertEquals("SDR (стандартный цвет)", fullHdSdrBox.hdrSummary)
         assertFalse(fullHdSdrBox.hasHardwareMemcChip)
+        assertTrue("4GB box must get 60Hz fluid GPU animations!", fullHdSdrBox.supportsFluidAnimations)
         assertTrue(fullHdSdrBox.memcSummary.contains("Не поддерживается"))
 
         // Profile 3: 4K 120Hz Dolby Vision Smart TV with built-in MEMC chip
@@ -104,6 +110,7 @@ class DeviceMatrixStabilityTest {
         )
         assertTrue(flagship4kTv.is4kDisplay)
         assertTrue(flagship4kTv.hasHardwareMemcChip)
+        assertTrue("Flagship 4K 120Hz Smart TV (4-core Pentonic) must get full 60/120Hz fluid GPU motion!", flagship4kTv.supportsFluidAnimations)
         assertFalse(flagship4kTv.shouldFallbackDolbyVisionToHevc)
 
         // Profile 4: Mobile Smartphone / Tablet (hides TV MEMC row completely)
