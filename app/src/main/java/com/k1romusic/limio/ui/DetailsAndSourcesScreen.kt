@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -35,7 +36,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +51,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -74,27 +76,28 @@ import java.util.Locale
 @Composable
 fun DetailsScreen(vm: LimioViewModel) {
     val palette = LocalGlassPalette.current
-    val details by vm.activeDetails.collectAsState()
-    val isLoading by vm.isLoadingDetails.collectAsState()
-    val selectedSeason by vm.selectedSeason.collectAsState()
-    val episodes by vm.seasonEpisodes.collectAsState()
-    val isLoadingEpisodes by vm.isLoadingEpisodes.collectAsState()
-    val sourceTarget by vm.sourceSheetTarget.collectAsState()
-    val sourceInitialTab by vm.sourcePickerInitialTab.collectAsState()
-    val sources by vm.sources.collectAsState()
-    val isLoadingSources by vm.isLoadingSources.collectAsState()
-    val isLoadingTorrents by vm.isLoadingTorrents.collectAsState()
-    val isLoadingOnlineSources by vm.isLoadingOnlineSources.collectAsState()
-    val isLoadingTrailers by vm.isLoadingTrailers.collectAsState()
-    val isQuickStarting by vm.isQuickStarting.collectAsState()
-    val quickStartNotice by vm.quickStartNotice.collectAsState()
-    val trailers by vm.trailers.collectAsState()
-    val isLaunchingTrailer by vm.isLaunchingTrailer.collectAsState()
-    val history by vm.storage.history.collectAsState()
-    val favorites by vm.storage.favorites.collectAsState()
-    val tvCaps by vm.tvCapabilities.collectAsState()
+    val details by vm.activeDetails.collectAsStateWithLifecycle()
+    val isLoading by vm.isLoadingDetails.collectAsStateWithLifecycle()
+    val selectedSeason by vm.selectedSeason.collectAsStateWithLifecycle()
+    val episodes by vm.seasonEpisodes.collectAsStateWithLifecycle()
+    val isLoadingEpisodes by vm.isLoadingEpisodes.collectAsStateWithLifecycle()
+    val sourceTarget by vm.sourceSheetTarget.collectAsStateWithLifecycle()
+    val sourceInitialTab by vm.sourcePickerInitialTab.collectAsStateWithLifecycle()
+    val sources by vm.sources.collectAsStateWithLifecycle()
+    val isLoadingSources by vm.isLoadingSources.collectAsStateWithLifecycle()
+    val isLoadingTorrents by vm.isLoadingTorrents.collectAsStateWithLifecycle()
+    val isLoadingOnlineSources by vm.isLoadingOnlineSources.collectAsStateWithLifecycle()
+    val isLoadingTrailers by vm.isLoadingTrailers.collectAsStateWithLifecycle()
+    val isQuickStarting by vm.isQuickStarting.collectAsStateWithLifecycle()
+    val quickStartNotice by vm.quickStartNotice.collectAsStateWithLifecycle()
+    val trailers by vm.trailers.collectAsStateWithLifecycle()
+    val isLaunchingTrailer by vm.isLaunchingTrailer.collectAsStateWithLifecycle()
+    val history by vm.storage.history.collectAsStateWithLifecycle()
+    val favorites by vm.storage.favorites.collectAsStateWithLifecycle()
+    val tvCaps by vm.tvCapabilities.collectAsStateWithLifecycle()
 
-    val listState = rememberLazyListState()
+    val detailsPrefetchStrategy = remember { LazyListPrefetchStrategy(nestedPrefetchItemCount = 6) }
+    val listState = rememberLazyListState(prefetchStrategy = detailsPrefetchStrategy)
     val primaryBtnFocus = remember { FocusRequester() }
     val torrentBtnFocus = remember { FocusRequester() }
     var openedPickerViaTorrents by remember { mutableStateOf(false) }
@@ -145,7 +148,7 @@ fun DetailsScreen(vm: LimioViewModel) {
 
     LaunchedEffect(heroHasFocus, heroChildFocusTick, isLoadingEpisodes, episodes.size) {
         if (heroHasFocus && (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0)) {
-            listState.scrollToItem(0, 0)
+            listState.animateScrollToItem(0, 0)
         }
     }
 
@@ -189,7 +192,7 @@ fun DetailsScreen(vm: LimioViewModel) {
                 .focusProperties { canFocus = sourceTarget == null }
         ) {
             // Compact, uncropped Hero Card (top=0 scrollOffset lock -> ZERO vertical shift between buttons!)
-            item {
+            item(key = "details_hero", contentType = "details_hero") {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(22.dp),
                     verticalAlignment = Alignment.Top,
@@ -400,7 +403,7 @@ fun DetailsScreen(vm: LimioViewModel) {
 
             // ALL Seasons 1..N + Episode Strip (clicking any episode immediately plays it online!)
             if (det.isSeries && det.seasons.isNotEmpty()) {
-                item {
+                item(key = "details_seasons", contentType = "details_seasons") {
                     Column {
                         Text(
                             text = "Все сезоны и серии (${det.seasons.count { it.seasonNumber > 0 }} сез.)",
@@ -413,7 +416,11 @@ fun DetailsScreen(vm: LimioViewModel) {
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(det.seasons) { s ->
+                            items(
+                                items = det.seasons,
+                                key = { "season_${it.seasonNumber}" },
+                                contentType = { "season_chip" }
+                            ) { s ->
                                 val yearSuffix = s.airDate.take(4).let { if (it.isNotBlank()) " ($it)" else "" }
                                 LimioActionButton(
                                     text = "${s.name}$yearSuffix · ${s.episodeCount} сер.",
@@ -431,7 +438,11 @@ fun DetailsScreen(vm: LimioViewModel) {
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                items(episodes, key = { "${it.seasonNumber}_${it.episodeNumber}" }) { ep ->
+                                items(
+                                    items = episodes,
+                                    key = { "${it.seasonNumber}_${it.episodeNumber}" },
+                                    contentType = { "episode_card" }
+                                ) { ep ->
                                     EpisodeCardItem(
                                         episode = ep,
                                         isLastWatched = savedEntry?.seasonNumber == ep.seasonNumber &&
@@ -455,7 +466,7 @@ fun DetailsScreen(vm: LimioViewModel) {
 
             // Chronological Franchise / Collection Parts
             if (det.franchiseParts.size > 1) {
-                item {
+                item(key = "details_franchise", contentType = "details_poster_shelf") {
                     Column {
                         Text(
                             text = det.franchiseTitle.ifBlank { "Все части по порядку" },
@@ -468,12 +479,16 @@ fun DetailsScreen(vm: LimioViewModel) {
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            items(det.franchiseParts, key = { it.mediaKey }) { part ->
+                            items(
+                                items = det.franchiseParts,
+                                key = { it.mediaKey },
+                                contentType = { "poster_card" }
+                            ) { part ->
                                 PosterMediaCard(
                                     card = if (part.id == det.id) part.copy(badge = "ТЕКУЩИЙ") else part,
                                     onClick = {
                                         if (part.id != det.id) {
-                                            vm.openDetails(part.mediaType, part.id)
+                                            vm.openDetails(part.mediaType, part.id, part)
                                         }
                                     }
                                 )
@@ -485,7 +500,7 @@ fun DetailsScreen(vm: LimioViewModel) {
 
             // Clickable Actors -> Full Filmography
             if (det.cast.isNotEmpty()) {
-                item {
+                item(key = "details_cast", contentType = "details_cast_shelf") {
                     Column {
                         Text(
                             text = "Актёры и создатели",
@@ -498,7 +513,11 @@ fun DetailsScreen(vm: LimioViewModel) {
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(det.cast, key = { it.id }) { actor ->
+                            items(
+                                items = det.cast,
+                                key = { it.id },
+                                contentType = { "actor_chip" }
+                            ) { actor ->
                                 ActorChipCard(
                                     actor = actor,
                                     onClick = { vm.openPerson(actor.id) }
@@ -511,7 +530,7 @@ fun DetailsScreen(vm: LimioViewModel) {
 
             // Similar Movies & Series
             if (det.similar.isNotEmpty()) {
-                item {
+                item(key = "details_similar", contentType = "details_poster_shelf") {
                     Column {
                         Text(
                             text = if (det.isSeries) "Похожие сериалы" else "Похожие фильмы",
@@ -524,10 +543,14 @@ fun DetailsScreen(vm: LimioViewModel) {
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            items(det.similar, key = { it.mediaKey }) { sim ->
+                            items(
+                                items = det.similar,
+                                key = { it.mediaKey },
+                                contentType = { "poster_card" }
+                            ) { sim ->
                                 PosterMediaCard(
                                     card = sim,
-                                    onClick = { vm.openDetails(sim.mediaType, sim.id) }
+                                    onClick = { vm.openDetails(sim.mediaType, sim.id, sim) }
                                 )
                             }
                         }
@@ -621,8 +644,10 @@ private fun EpisodeCardItem(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.034f)
     val shape = RoundedCornerShape(16.dp)
 
+    // Static modifier chain (ZERO conditional `.then(if (!focused) ...)` above `.tvClickable` so focus never drops!)
     Surface(
         color = if (focused) palette.focusFill else Color.Transparent,
         shape = shape,
@@ -636,7 +661,12 @@ private fun EpisodeCardItem(
         ),
         modifier = Modifier
             .width(232.dp)
-            .then(if (!focused) Modifier.liquidGlassPanel(shape, palette) else Modifier)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .background(palette.glassCardFill, shape)
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
     ) {
@@ -793,8 +823,7 @@ private fun SourceAndVoicePickerOverlay(
                 tvCaps.supportsDolbyVision -> true
                 // On non-DV TVs (both HDR10 and regular SDR Full HD TVs), only skip pure single-layer Dolby Vision
                 // (which renders purple/green without DV hardware); keep ALL SDR and HDR10 releases!
-                else -> t.videoType != "dolbyvision" ||
-                    Regex("""\bHDR(?:10\+?)?\b""", RegexOption.IGNORE_CASE).containsMatchIn(t.title)
+                else -> t.videoType != "dolbyvision" || HDR_TAG_REGEX.containsMatchIn(t.title)
             }
             "SDR" -> t.videoType == "sdr"
             "HDR" -> t.videoType == "hdr" || t.videoType == "dolbyvision"
@@ -1136,7 +1165,11 @@ private fun SourceAndVoicePickerOverlay(
                                     )
                                 }
                             } else {
-                                itemsIndexed(filteredOnline, key = { _, it -> it.id }) { index, stream ->
+                                itemsIndexed(
+                                    items = filteredOnline,
+                                    key = { _, it -> it.id },
+                                    contentType = { _, _ -> "online_row" }
+                                ) { index, stream ->
                                     OnlineStreamRowItem(
                                         option = stream,
                                         isPreferred = VoiceNormalizer.studioMatchesPreference(stream.studioName, preferredStudio),
@@ -1170,7 +1203,11 @@ private fun SourceAndVoicePickerOverlay(
                                     }
                                 }
                             } else {
-                                itemsIndexed(filteredTorrents, key = { _, it -> it.id }) { index, tor ->
+                                itemsIndexed(
+                                    items = filteredTorrents,
+                                    key = { _, it -> it.id },
+                                    contentType = { _, _ -> "torrent_row" }
+                                ) { index, tor ->
                                     val partialCap = if (details.isSeries && episodes.size > 1) {
                                         extractPartialTorrentMaxEpisode(tor.title, episodes.size)
                                     } else null
@@ -1205,7 +1242,11 @@ private fun SourceAndVoicePickerOverlay(
                                     )
                                 }
                             } else {
-                                itemsIndexed(trailers, key = { _, it -> it.videoId }) { index, tr ->
+                                itemsIndexed(
+                                    items = trailers,
+                                    key = { _, it -> it.videoId },
+                                    contentType = { _, _ -> "online_row" }
+                                ) { index, tr ->
                                     OnlineStreamRowItem(
                                         option = OnlineStreamOption(
                                             id = tr.videoId,
@@ -1312,7 +1353,11 @@ private fun SourceAndVoicePickerOverlay(
                             .fillMaxWidth()
                             .weight(1f)
                     ) {
-                        itemsIndexed(episodes, key = { _, ep -> "tor_ep_${ep.seasonNumber}_${ep.episodeNumber}" }) { idx, ep ->
+                        itemsIndexed(
+                            items = episodes,
+                            key = { _, ep -> "tor_ep_${ep.seasonNumber}_${ep.episodeNumber}" },
+                            contentType = { _, _ -> "online_row" }
+                        ) { idx, ep ->
                             val outOfPack = partialCap != null && ep.episodeNumber > partialCap
                             val epTitleText = buildString {
                                 append("${ep.episodeNumber} серия")
@@ -1356,17 +1401,23 @@ private fun SourceAndVoicePickerOverlay(
     }
 }
 
+private val HDR_TAG_REGEX = Regex("""\bHDR(?:10\+?)?\b""", RegexOption.IGNORE_CASE)
+private val PLUS_EP_CAP_REGEX = Regex("""\[\+\s*(\d{1,3})\s*сер""", RegexOption.IGNORE_CASE)
+private val RANGE_OF_TOTAL_EP_REGEX = Regex(
+    """(?:0?\d+x|\b)0?1\s*[-–—]\s*0?(\d{1,3})\s*(?:сер[а-я.]*\s*)?из\s*(\d{1,3})\b""",
+    RegexOption.IGNORE_CASE
+)
+
 internal fun extractPartialTorrentMaxEpisode(rawTitle: String, totalReleasedInSeason: Int): Int? {
     if (rawTitle.isBlank()) return null
-    val plusMatch = Regex("""\[\+\s*(\d{1,3})\s*сер""", RegexOption.IGNORE_CASE).find(rawTitle)
+    val plusMatch = PLUS_EP_CAP_REGEX.find(rawTitle)
     if (plusMatch != null) {
         val cap = plusMatch.groupValues[1].toIntOrNull()
         if (cap != null && cap > 0 && (totalReleasedInSeason <= 0 || cap < totalReleasedInSeason)) {
             return cap
         }
     }
-    val rangeOfTotal = Regex("""(?:0?\d+x|\b)0?1\s*[-–—]\s*0?(\d{1,3})\s*(?:сер[а-я.]*\s*)?из\s*(\d{1,3})\b""", RegexOption.IGNORE_CASE)
-        .find(rawTitle)
+    val rangeOfTotal = RANGE_OF_TOTAL_EP_REGEX.find(rawTitle)
     if (rangeOfTotal != null) {
         val endEp = rangeOfTotal.groupValues[1].toIntOrNull()
         val totalEp = rangeOfTotal.groupValues[2].toIntOrNull()
@@ -1387,6 +1438,7 @@ private fun OnlineStreamRowItem(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.015f)
     val shape = RoundedCornerShape(14.dp)
 
     Surface(
@@ -1404,9 +1456,14 @@ private fun OnlineStreamRowItem(
         ),
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .background(palette.glassCardFill, shape)
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
-            .then(if (!focused && !isPreferred) Modifier.liquidGlassPanel(shape, palette) else Modifier)
     ) {
         Row(
             modifier = Modifier
@@ -1461,6 +1518,7 @@ private fun TorrentRowItem(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.015f)
     val shape = RoundedCornerShape(14.dp)
 
     Surface(
@@ -1478,9 +1536,14 @@ private fun TorrentRowItem(
         ),
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .background(palette.glassCardFill, shape)
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
-            .then(if (!focused && !isPreferred) Modifier.liquidGlassPanel(shape, palette) else Modifier)
     ) {
         Row(
             modifier = Modifier
@@ -1594,7 +1657,7 @@ fun PersonFilmographyScreen(
         if (topFocused) {
             withFrameNanos { }
             if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
-                listState.scrollToItem(0, 0)
+                listState.animateScrollToItem(0, 0)
             }
         }
     }
@@ -1708,7 +1771,7 @@ fun PersonFilmographyScreen(
             }
 
             if (series.isNotEmpty()) {
-                item {
+                item(key = "person_series", contentType = "person_shelf") {
                     Column {
                         Text(
                             text = "Сериалы и ТВ-проекты (${series.size})",
@@ -1721,7 +1784,11 @@ fun PersonFilmographyScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            itemsIndexed(series, key = { _, it -> it.mediaKey }) { idx, card ->
+                            itemsIndexed(
+                                items = series,
+                                key = { _, it -> it.mediaKey },
+                                contentType = { _, _ -> "poster_card" }
+                            ) { idx, card ->
                                 PosterMediaCard(
                                     card = card,
                                     modifier = if (idx == 0) Modifier.focusRequester(initialFocus) else Modifier,
@@ -1734,7 +1801,7 @@ fun PersonFilmographyScreen(
             }
 
             if (movies.isNotEmpty()) {
-                item {
+                item(key = "person_movies", contentType = "person_shelf") {
                     Column {
                         Text(
                             text = "Фильмы с участием (${movies.size})",
@@ -1747,7 +1814,11 @@ fun PersonFilmographyScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            itemsIndexed(movies, key = { _, it -> it.mediaKey }) { idx, card ->
+                            itemsIndexed(
+                                items = movies,
+                                key = { _, it -> it.mediaKey },
+                                contentType = { _, _ -> "poster_card" }
+                            ) { idx, card ->
                                 PosterMediaCard(
                                     card = card,
                                     modifier = if (series.isEmpty() && idx == 0) Modifier.focusRequester(initialFocus) else Modifier,

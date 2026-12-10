@@ -243,10 +243,13 @@ class LimioUpdateManager(private val appContext: Context) {
         val rel = _state.value.availableRelease ?: return
         if (_state.value.isDownloading || _state.value.isInstallingSession) return
 
-        // If already downloaded & verified in this session, go straight to install!
+        // If already downloaded & verified in this session, go straight to install (offload 34MB SHA-256 hash to IO thread)!
         val existing = downloadedApkFile
         if (existing != null && existing.exists() && existing.length() > 1_000_000L) {
-            if (rel.sha256.isBlank() || sha256Hex(existing).equals(rel.sha256, ignoreCase = true)) {
+            val verifiedCached = withContext(Dispatchers.IO) {
+                rel.sha256.isBlank() || sha256Hex(existing).equals(rel.sha256, ignoreCase = true)
+            }
+            if (verifiedCached) {
                 triggerSystemApkInstall(activityOrContext, existing)
                 return
             }

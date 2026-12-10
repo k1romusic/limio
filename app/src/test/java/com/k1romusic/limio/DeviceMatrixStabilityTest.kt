@@ -315,6 +315,54 @@ class DeviceMatrixStabilityTest {
         assertEquals(1, bwaFiltered.size)
         assertTrue(bwaFiltered.first().streamUrl.contains("s02e09"))
     }
+
+    @Test
+    fun processDeathSavedStateAsyncLoggerAndMultiMirrorFailoverIntegrity() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+
+        // 1. Async LimioLogger queue flushes cleanly on demand without blocking UI callers
+        LimioLogger.init(app)
+        LimioLogger.clearLogs()
+        LimioLogger.info("PERF_AUDIT", "Async ring-buffer write check #1")
+        LimioLogger.warn("PERF_AUDIT", "Async ring-buffer write check #2")
+        val tail = LimioLogger.getRecentLogTail(maxLines = 10)
+        assertTrue(tail.contains("Async ring-buffer write check #1"))
+        assertTrue(tail.contains("Async ring-buffer write check #2"))
+
+        // 2. SavedStateHandle survives Android TV background process death (restores activeSection & Details route)
+        val savedHandle = androidx.lifecycle.SavedStateHandle()
+        val vm1 = com.k1romusic.limio.ui.LimioViewModel(app, savedHandle)
+        vm1.selectSection(com.k1romusic.limio.model.NavSection.MOVIES)
+        vm1.openDetails("movie", 78)
+        assertEquals("MOVIES", savedHandle.get<String>("limio_active_section"))
+        assertEquals("details", savedHandle.get<String>("limio_route_kind"))
+        assertEquals(78, savedHandle.get<Int>("limio_route_entity_id"))
+
+        val vmRestored = com.k1romusic.limio.ui.LimioViewModel(app, savedHandle)
+        assertEquals(com.k1romusic.limio.model.NavSection.MOVIES, vmRestored.activeSection.value)
+        val restoredRoute = vmRestored.currentRoute.value
+        assertTrue(restoredRoute is com.k1romusic.limio.ui.ScreenRoute.Details)
+        assertEquals(78, (restoredRoute as com.k1romusic.limio.ui.ScreenRoute.Details).mediaId)
+
+        // 3. Live TV multi-mirror channel playback populates fallbackUrl + alternativeStreams for auto-failover
+        vmRestored.playTvChannel(
+            com.k1romusic.limio.model.TvChannel(
+                id = "kino_hd",
+                name = "Кино Премьера HD",
+                category = "Кино и Сериалы",
+                logoUrl = "",
+                streamUrls = listOf(
+                    "https://mirror1.example/live.m3u8",
+                    "https://mirror2.example/live_backup.m3u8",
+                    "https://mirror3.example/live_reserve.m3u8"
+                )
+            )
+        )
+        val playerRoute = vmRestored.currentRoute.value as com.k1romusic.limio.ui.ScreenRoute.Player
+        assertEquals("https://mirror1.example/live.m3u8", playerRoute.request.streamUrl)
+        assertEquals("https://mirror2.example/live_backup.m3u8", playerRoute.request.fallbackUrl)
+        assertEquals(3, playerRoute.request.alternativeStreams.size)
+    }
 }
 
 private object MediaDetailsStub {

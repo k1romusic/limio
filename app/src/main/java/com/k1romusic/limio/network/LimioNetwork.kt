@@ -2,21 +2,27 @@ package com.k1romusic.limio.network
 
 import com.k1romusic.limio.util.LimioLogger
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 
 /**
  * Shared low-footprint OkHttp engine with forced JSON DNS-over-HTTPS for TMDB/image domains
- * (bypassing Russian ISP DNS sinkholes without needing any external VPN app).
+ * (bypassing Russian ISP DNS sinkholes without needing any external VPN app) and direct 0ms
+ * in-memory IPv4 resolution for `*.sslip.io` (bypassing router DNS-rebinding filters).
  */
 object LimioNetwork {
 
     const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
     private val FORCE_DOH_DOMAINS = listOf(
         "themoviedb.org",
@@ -38,7 +44,7 @@ object LimioNetwork {
         OkHttpClient.Builder()
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(6, TimeUnit.SECONDS)
-            .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(12, 3, TimeUnit.MINUTES))
             .build()
     }
 
@@ -123,10 +129,34 @@ object LimioNetwork {
     }.getOrDefault(emptyList())
 
     val httpClient: OkHttpClient by lazy {
+        val apiDispatcher = Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 8
+        }
         bootstrapClient.newBuilder()
+            .dispatcher(apiDispatcher)
             .dns(smartDns)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(3_800, TimeUnit.MILLISECONDS)
+            .readTimeout(7_500, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    /**
+     * Dedicated fast image pool: isolated Dispatcher prevents poster loads from queueing behind slow
+     * torrent-indexer requests, and 2.5s connectTimeout triggers instant mirror failover on dead hosts!
+     */
+    val imageHttpClient: OkHttpClient by lazy {
+        val imgDispatcher = Dispatcher().apply {
+            maxRequests = 24
+            maxRequestsPerHost = 10
+        }
+        bootstrapClient.newBuilder()
+            .dispatcher(imgDispatcher)
+            .dns(smartDns)
+            .connectTimeout(2_500, TimeUnit.MILLISECONDS)
+            .readTimeout(4_500, TimeUnit.MILLISECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -163,6 +193,26 @@ object LimioNetwork {
         }.getOrNull()
     }
 
+    fun postJsonString(
+        url: String,
+        jsonBody: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): String? {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+            .header("User-Agent", USER_AGENT)
+        for ((k, v) in extraHeaders) {
+            reqBuilder.header(k, v)
+        }
+        return runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                resp.body?.string()
+            }
+        }.getOrNull()
+    }
+
     fun getBytes(url: String, extraHeaders: Map<String, String> = emptyMap()): ByteArray? {
         val reqBuilder = Request.Builder()
             .url(url)
@@ -171,7 +221,7 @@ object LimioNetwork {
             reqBuilder.header(k, v)
         }
         return runCatching {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            imageHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 resp.body?.bytes()
             }

@@ -35,6 +35,14 @@ class LimioUpdateReceiver : BroadcastReceiver() {
                         if (confirmIntent != null) {
                             LimioLogger.info("OTA", "OS requested confirmation dialog (STATUS_PENDING_USER_ACTION), launching prompt")
                             runCatching {
+                                // Sanitize nested EXTRA_INTENT per Google android-intent-security (prevent selector / URI grant redirection)
+                                confirmIntent.selector = null
+                                confirmIntent.removeFlags(
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                                )
                                 confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 context.startActivity(confirmIntent)
                             }.onFailure { err ->

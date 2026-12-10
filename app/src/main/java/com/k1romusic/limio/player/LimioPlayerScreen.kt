@@ -79,6 +79,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
@@ -121,6 +122,7 @@ import com.k1romusic.limio.model.PlaybackRequest
 import com.k1romusic.limio.network.LimioNetwork
 import com.k1romusic.limio.ui.LimioAppleProgressPill
 import com.k1romusic.limio.ui.LimioBrandEmblem
+import com.k1romusic.limio.ui.rememberFluidFocusScale
 import com.k1romusic.limio.ui.tvClickable
 import com.k1romusic.limio.util.LimioLogger
 import com.k1romusic.limio.util.LimioTelemetry
@@ -255,6 +257,7 @@ fun LimioPlayerScreen(
     var activeKnownVoices by remember(episodeSessionKey) { mutableStateOf(request.knownStreamVoices) }
     var preferredAudioIdx by remember(episodeSessionKey) { mutableIntStateOf(request.preferredAudioTrackIndex) }
     var triedFallbackUrl by remember(episodeSessionKey) { mutableStateOf(false) }
+    val failedStreamUrls = remember(episodeSessionKey) { HashSet<String>() }
     var hasPreparedEpisodeStream by remember(episodeSessionKey) { mutableStateOf(false) }
     var hasTriggeredEpisodeSwitch by remember(episodeSessionKey) { mutableStateOf(false) }
     var nextEpCountdownSec by remember(episodeSessionKey) { mutableIntStateOf(0) }
@@ -766,18 +769,54 @@ fun LimioPlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val failedUrl = activeStreamUrl
+                if (failedUrl.isNotBlank()) {
+                    failedStreamUrls.add(failedUrl)
+                }
                 LimioLogger.error(
                     "PLAYER_ERR",
-                    "Playback error (${error.errorCodeName}) on ${activeStreamUrl.take(96)}",
+                    "Playback error (${error.errorCodeName}) on ${failedUrl.take(96)}",
                     error
                 )
                 val backup = activeFallbackUrl.ifBlank {
-                    if (activeDashUrl.isNotBlank() && activeStreamUrl != activeDashUrl) activeDashUrl else ""
+                    if (activeDashUrl.isNotBlank() && failedUrl != activeDashUrl) activeDashUrl else ""
                 }
-                if (!triedFallbackUrl && backup.isNotBlank() && backup != activeStreamUrl) {
+                if (!triedFallbackUrl && backup.isNotBlank() && backup != failedUrl && backup !in failedStreamUrls) {
                     triedFallbackUrl = true
                     LimioLogger.info("PLAYER", "Silently switching to backup stream URL")
                     activeStreamUrl = backup
+                    return
+                }
+
+                // Multi-mirror automatic failover across alternative online balancers / backup IPTV streams!
+                val nextAlt = request.alternativeStreams
+                    .filter { it.streamUrl.isNotBlank() && it.streamUrl !in failedStreamUrls && it.streamUrl != failedUrl }
+                    .sortedWith(
+                        compareByDescending<OnlineStreamOption> {
+                            chosenStudio.isNotBlank() && VoiceNormalizer.studioMatchesPreference(it.studioName, chosenStudio)
+                        }.thenBy {
+                            if (it.hasAdsWarning) 1 else 0
+                        }
+                    )
+                    .firstOrNull()
+
+                if (nextAlt != null) {
+                    LimioLogger.info(
+                        "PLAYER",
+                        "Auto-failover to working mirror (${nextAlt.providerName} · ${nextAlt.studioName}): ${nextAlt.streamUrl.take(96)}"
+                    )
+                    currentPosMs = exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
+                    if (nextAlt.studioName.isNotBlank()) chosenStudio = nextAlt.studioName
+                    if (nextAlt.audioFormatLabel.isNotBlank()) chosenAudioFormat = nextAlt.audioFormatLabel
+                    preferredAudioIdx = nextAlt.preferredAudioIndex
+                    activeKnownVoices = nextAlt.allVoicesInStream
+                    appliedInitialAudioPref = false
+                    triedFallbackUrl = false
+                    activeDashUrl = nextAlt.dashUrl
+                    activeFallbackUrl = nextAlt.fallbackUrl
+                    if (nextAlt.subtitles.isNotEmpty()) activeExternalSubs = nextAlt.subtitles
+                    if (nextAlt.headers.isNotEmpty()) activeHeaders = nextAlt.headers
+                    activeStreamUrl = nextAlt.streamUrl
                 } else {
                     playerError = "Не удалось воспроизвести поток. Выберите другую дорожку кнопкой с нотой."
                     controlsVisible = true
@@ -859,9 +898,15 @@ fun LimioPlayerScreen(
         while (true) {
             if (hasPreparedEpisodeStream && activeStreamUrl.isNotBlank() && exoPlayer.playbackState != Player.STATE_IDLE) {
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                currentPosMs = pos
-                bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(pos)
-                durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                val bufPos = exoPlayer.bufferedPosition.coerceAtLeast(pos)
+                val dur = exoPlayer.duration.coerceAtLeast(0L)
+                if (dur != durationMs) durationMs = dur
+                // Avoid triggering root Compose recompositions 2.5x/sec during hidden-OSD fullscreen movie playback!
+                val shouldPublishPos = controlsVisible || quickSeekVisible || abs(pos - currentPosMs) >= 1_000L
+                if (shouldPublishPos) {
+                    currentPosMs = pos
+                    bufferedPosMs = bufPos
+                }
 
                 // Guard against HLS/DASH tail-segment buffering hangs in the final 1.2s of an episode
                 if (!request.isLiveTv && !request.isTrailer &&
@@ -2449,16 +2494,24 @@ private fun CircleIconButton(
         else -> Color.White
     }
 
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.08f)
     Box(contentAlignment = Alignment.Center) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = modifier
                 .size(size)
-                .clip(CircleShape)
+                .graphicsLayer {
+                    val s = scaleState.value
+                    scaleX = s
+                    scaleY = s
+                    shape = CircleShape
+                    clip = true
+                }
                 .background(bg, CircleShape)
-                .then(
-                    if (focused) Modifier.border(2.dp, Color.White, CircleShape)
-                    else Modifier.border(1.dp, Color(0x28FFFFFF), CircleShape)
+                .border(
+                    width = if (focused) 2.dp else 1.dp,
+                    color = if (focused) Color.White else Color(0x28FFFFFF),
+                    shape = CircleShape
                 )
                 .onFocusChanged { focused = it.isFocused }
                 .then(if (enabled) Modifier.tvClickable(onClick) else Modifier)
@@ -2529,7 +2582,8 @@ private fun MinimalSeekTimeline(
             text = formatTimeMs(currentPosMs),
             color = if (focused) Color.White else Color.White.copy(alpha = 0.78f),
             fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
         )
 
         Canvas(
@@ -2574,7 +2628,8 @@ private fun MinimalSeekTimeline(
             text = if (durationMs > 0L) formatTimeMs(durationMs) else "--:--",
             color = if (focused) Color.White else Color.White.copy(alpha = 0.78f),
             fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
         )
     }
 }
@@ -2630,13 +2685,15 @@ private fun QuickSeekHudOverlay(
                         text = deltaLabel,
                         color = Color.White,
                         fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
                     )
                     Text(
                         text = timeLabel,
                         color = Color.White.copy(alpha = 0.72f),
                         fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Medium,
+                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
                     )
                 }
 

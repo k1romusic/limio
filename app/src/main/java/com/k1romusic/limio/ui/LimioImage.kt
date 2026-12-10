@@ -8,9 +8,8 @@ import android.util.LruCache
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -18,24 +17,33 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import com.k1romusic.limio.network.LimioNetwork
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * R8-immune, low-RAM multi-mirror image loader tuned for 4-core Android TV Box SoCs
- * (Amlogic S905W2 / S905X3 / S905X4, Allwinner H618, Rockchip RK3528, Mali-G31).
- * - Stores ImageBitmap directly in LRU RAM cache (zero wrapper allocations on recomposition)
- * - Caps concurrent BitmapFactory decodes via Semaphore(3) so D-Pad scrolling never starves UI thread
- * - Skips offscreen RenderNode alpha layers on cached/settled posters for 60 fps scrolling
+ * R8-immune, low-RAM multi-mirror image loader tuned for 4-core Android TV & Smart TV SoCs:
+ * - Stores GPU-prepared (`prepareToDraw`) ImageBitmap directly in LRU RAM cache (zero wrapper allocations)
+ * - Sticky fastest-mirror promotion + 3-minute dead-mirror penalty box (eliminates repeated 4s timeouts)
+ * - Deduplicates concurrent in-flight requests for the same poster URL
+ * - Renders via pure DrawScope `drawImage(alpha = fadeAnim.value)` — ZERO recompositions during fade-in
+ *   and ZERO offscreen RenderNode alpha layer flashes!
  */
 object LimioImageCache {
 
@@ -46,12 +54,27 @@ object LimioImageCache {
         "https://imagetmdb.com/t/p/"
     )
 
+    private const val MIRROR_PENALTY_MS = 3 * 60_000L
+
     private data class CachedImg(val image: ImageBitmap, val sizeKb: Int)
 
-    // Bounded decode concurrency: leaves CPU & memory bus headroom for 60 fps Compose UI on quad-core Cortex-A35/A53 boxes
+    // Bounded decode concurrency: leaves CPU & memory bus headroom for 60/120 fps Compose UI on 4-core TV SoCs
     private val decodeSemaphore = Semaphore(3)
 
-    // 48 MB default RAM cache cap (dynamically tuned via configureForDevice: 12 MB on 1GB sticks, up to 68 MB on 4K TVs)
+    // Sticky live mirror + penalty box so dead/blocked TMDB mirrors never stall every poster by 2.5-4s
+    @Volatile
+    private var preferredMirrorPrefix: String = ""
+    private val mirrorCooldownUntilMs = ConcurrentHashMap<String, Long>()
+
+    // Coalesces simultaneous prefetch + on-screen loads for the exact same URL|dim
+    private val inFlightLoads = ConcurrentHashMap<String, CompletableDeferred<LoadedImageResult?>>()
+
+    // Memoized SHA-1 disk filenames & initialized cache dir (zero repeated mkdirs() stat syscalls)
+    private val urlHashCache = object : LruCache<String, String>(512) {}
+    @Volatile
+    private var initializedDiskDir: File? = null
+
+    // 48 MB default RAM cache cap (dynamically tuned via configureForDevice: 12 MB on 1GB sticks, up to 68 MB on 4K/4GB TVs)
     private val memoryCache = object : LruCache<String, CachedImg>(48 * 1024) {
         override fun sizeOf(key: String, value: CachedImg): Int = value.sizeKb.coerceAtLeast(1)
     }
@@ -59,13 +82,19 @@ object LimioImageCache {
     fun configureForDevice(context: Context) {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
         val memClassMb = am.memoryClass.coerceAtLeast(64)
-        val targetKb = if (am.isLowRamDevice || memClassMb <= 128) {
+        val mi = ActivityManager.MemoryInfo()
+        runCatching { am.getMemoryInfo(mi) }
+        val totalRamMb = if (mi.totalMem > 0L) (mi.totalMem / (1024L * 1024L)).toInt() else 2048
+
+        val targetKb = if (am.isLowRamDevice || memClassMb <= 128 || totalRamMb <= 1550) {
             // 1 GB – 1.5 GB TV sticks: keep poster cache lean (12 MB) per Android TV Low-RAM guidelines
             12 * 1024
         } else {
-            // Modern 2GB..4GB+ TVs & 4K Smart TVs: 28..68 MB holds ~300 RGB_565 posters in RAM so vertical
+            // Modern 2GB..4GB+ TVs & 4K Smart TVs: 32..68 MB holds ~300 RGB_565 posters in RAM so vertical
             // shelf scrolling NEVER evicts upper shelves or flashes dark placeholders on scroll-back!
-            ((memClassMb * 1024) * 25 / 100).coerceIn(28 * 1024, 68 * 1024)
+            val heapBudgetKb = (memClassMb * 1024) * 28 / 100
+            val floorKb = if (totalRamMb >= 3200) 44 * 1024 else 28 * 1024
+            heapBudgetKb.coerceIn(floorKb, 68 * 1024)
         }
         synchronized(memoryCache) {
             memoryCache.resize(targetKb)
@@ -103,18 +132,24 @@ object LimioImageCache {
 
     /**
      * Background shelf pre-warmer: decodes and GPU-prepares (`prepareToDraw`) upcoming shelf posters into
-     * RAM ahead of D-Pad scrolling so entering shelves render on Frame 0 with zero flicker or pop-in!
+     * RAM ahead of D-Pad scrolling, yielding whenever `shouldPause()` reports active user scrolling!
      */
-    suspend fun prefetchUrls(context: Context, urls: List<String>, requestedMaxDim: Int = 520) =
-        withContext(Dispatchers.IO) {
-            val cacheDir = context.cacheDir
-            val targetDim = effectiveMaxPixelDim(context, requestedMaxDim)
-            for (u in urls) {
-                if (u.isBlank()) continue
-                if (getFromMemory(u) != null) continue
-                loadBitmapDetailed(cacheDir, u, targetDim)
+    suspend fun prefetchUrls(
+        context: Context,
+        urls: List<String>,
+        requestedMaxDim: Int = 520,
+        shouldPause: () -> Boolean = { false }
+    ) = withContext(Dispatchers.IO) {
+        val cacheDir = context.cacheDir
+        val targetDim = effectiveMaxPixelDim(context, requestedMaxDim)
+        for (u in urls) {
+            if (u.isBlank() || getFromMemory(u) != null) continue
+            while (shouldPause()) {
+                kotlinx.coroutines.delay(140L)
             }
+            loadBitmapDetailed(cacheDir, u, targetDim)
         }
+    }
 
     suspend fun loadBitmapDetailed(cacheRoot: File, rawUrl: String, maxPixelDim: Int = 960): LoadedImageResult? =
         withContext(Dispatchers.IO) {
@@ -123,59 +158,124 @@ object LimioImageCache {
                 return@withContext LoadedImageResult(it.image, fromNetwork = false)
             }
 
-            val diskDir = File(cacheRoot, "limio_img_v2").apply { mkdirs() }
-            val diskFile = File(diskDir, sha1Hex(rawUrl))
-            var downloadedFromNet = false
-
-            val bytes: ByteArray? = if (diskFile.exists() && diskFile.length() > 256L) {
-                runCatching { diskFile.readBytes() }.getOrNull()
-            } else {
-                val candidates = buildMirrorCandidates(rawUrl)
-                var fetched: ByteArray? = null
-                for (candidate in candidates) {
-                    val b = LimioNetwork.getBytes(candidate)
-                    if (b != null && b.size > 256) {
-                        fetched = b
-                        break
-                    }
-                }
-                if (fetched != null) {
-                    downloadedFromNet = true
-                    runCatching {
-                        diskFile.writeBytes(fetched)
-                        pruneDiskIfNeeded(diskDir)
-                    }
-                }
-                fetched
+            val coalescedKey = "$rawUrl|$maxPixelDim"
+            val ownDeferred = CompletableDeferred<LoadedImageResult?>()
+            val existingInFlight = inFlightLoads.putIfAbsent(coalescedKey, ownDeferred)
+            if (existingInFlight != null) {
+                return@withContext runCatching { existingInFlight.await() }.getOrNull()
             }
 
-            if (bytes == null || bytes.isEmpty()) return@withContext null
-
-            val decoded = decodeSemaphore.withPermit {
-                synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let { return@withPermit null }
-                decodeDownsampled(bytes, maxPixelDim)?.also { bmp ->
-                    // Pre-upload pixel buffer to hwui GPU texture cache on IO thread so RenderThread NEVER stalls mid-scroll!
-                    runCatching { bmp.prepareToDraw() }
-                }
+            try {
+                val loaded = performLoadBitmapDetailed(cacheRoot, rawUrl, maxPixelDim)
+                ownDeferred.complete(loaded)
+                loaded
+            } catch (t: Throwable) {
+                ownDeferred.complete(null)
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                null
+            } finally {
+                inFlightLoads.remove(coalescedKey, ownDeferred)
             }
-            if (decoded == null) {
-                return@withContext synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let {
-                    LoadedImageResult(it.image, fromNetwork = false)
-                }
-            }
-            val imgBitmap = decoded.asImageBitmap()
-            val kb = (decoded.allocationByteCount / 1024).coerceAtLeast(1)
-            synchronized(memoryCache) {
-                memoryCache.put(rawUrl, CachedImg(imgBitmap, kb))
-            }
-            LoadedImageResult(imgBitmap, fromNetwork = downloadedFromNet)
         }
 
-    private fun buildMirrorCandidates(url: String): List<String> {
+    private suspend fun performLoadBitmapDetailed(
+        cacheRoot: File,
+        rawUrl: String,
+        maxPixelDim: Int
+    ): LoadedImageResult? {
+        synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let {
+            return LoadedImageResult(it.image, fromNetwork = false)
+        }
+
+        val diskDir = ensureDiskCacheDir(cacheRoot)
+        val diskFile = File(diskDir, cachedSha1Hex(rawUrl))
+        var downloadedFromNet = false
+
+        val bytes: ByteArray? = if (diskFile.exists() && diskFile.length() > 256L) {
+            runCatching { diskFile.readBytes() }.getOrNull()
+        } else {
+            val candidates = buildMirrorCandidates(rawUrl)
+            var fetched: ByteArray? = null
+            val nowMs = System.currentTimeMillis()
+            for ((prefix, candidateUrl) in candidates) {
+                val b = LimioNetwork.getBytes(candidateUrl)
+                if (b != null && b.size > 256) {
+                    fetched = b
+                    if (prefix.isNotEmpty()) {
+                        preferredMirrorPrefix = prefix
+                        mirrorCooldownUntilMs.remove(prefix)
+                    }
+                    break
+                } else if (prefix.isNotEmpty()) {
+                    mirrorCooldownUntilMs[prefix] = nowMs + MIRROR_PENALTY_MS
+                }
+            }
+            if (fetched != null) {
+                downloadedFromNet = true
+                runCatching {
+                    diskFile.writeBytes(fetched)
+                    pruneDiskIfNeeded(diskDir)
+                }
+            }
+            fetched
+        }
+
+        if (bytes == null || bytes.isEmpty()) return null
+
+        val decoded = decodeSemaphore.withPermit {
+            synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let { return@withPermit null }
+            decodeDownsampled(bytes, maxPixelDim)?.also { bmp ->
+                // Pre-upload pixel buffer to hwui GPU texture cache on IO thread so RenderThread NEVER stalls mid-scroll!
+                runCatching { bmp.prepareToDraw() }
+            }
+        }
+        if (decoded == null) {
+            return synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let {
+                LoadedImageResult(it.image, fromNetwork = false)
+            }
+        }
+        val imgBitmap = decoded.asImageBitmap()
+        val kb = (decoded.allocationByteCount / 1024).coerceAtLeast(1)
+        synchronized(memoryCache) {
+            memoryCache.put(rawUrl, CachedImg(imgBitmap, kb))
+        }
+        return LoadedImageResult(imgBitmap, fromNetwork = downloadedFromNet)
+    }
+
+    private fun ensureDiskCacheDir(cacheRoot: File): File {
+        val existing = initializedDiskDir
+        if (existing != null && existing.parentFile == cacheRoot && existing.exists()) {
+            return existing
+        }
+        return File(cacheRoot, "limio_img_v2").apply {
+            mkdirs()
+            initializedDiskDir = this
+        }
+    }
+
+    private fun buildMirrorCandidates(url: String): List<Pair<String, String>> {
         val tpIdx = url.indexOf("/t/p/")
-        if (tpIdx == -1) return listOf(url)
+        if (tpIdx == -1) return listOf("" to url)
+        val rawPrefix = url.substring(0, tpIdx + "/t/p/".length)
         val tail = url.substring(tpIdx + "/t/p/".length) // e.g. "w500/abc.jpg"
-        return (listOf(url) + IMAGE_MIRROR_HOSTS.map { "$it$tail" }).distinct()
+        val allPrefixes = (listOf(rawPrefix) + IMAGE_MIRROR_HOSTS).distinct()
+        val nowMs = System.currentTimeMillis()
+        val sticky = preferredMirrorPrefix
+
+        val healthy = ArrayList<Pair<String, String>>(allPrefixes.size)
+        val penalized = ArrayList<Pair<String, String>>(allPrefixes.size)
+        for (p in allPrefixes) {
+            val pair = p to "$p$tail"
+            val penaltyUntil = mirrorCooldownUntilMs[p] ?: 0L
+            if (penaltyUntil > nowMs) {
+                penalized.add(pair)
+            } else if (p == sticky) {
+                healthy.add(0, pair)
+            } else {
+                healthy.add(pair)
+            }
+        }
+        return healthy + penalized
     }
 
     private fun decodeDownsampled(bytes: ByteArray, maxDim: Int): Bitmap? = runCatching {
@@ -194,9 +294,22 @@ object LimioImageCache {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }.getOrNull()
 
-    private fun sha1Hex(s: String): String {
+    private fun cachedSha1Hex(s: String): String {
+        synchronized(urlHashCache) {
+            urlHashCache.get(s)?.let { return it }
+        }
         val md = MessageDigest.getInstance("SHA-1").digest(s.toByteArray())
-        return md.joinToString("") { "%02x".format(it) }
+        val hex = buildString(40) {
+            for (b in md) {
+                val v = b.toInt() and 0xFF
+                append("0123456789abcdef"[v ushr 4])
+                append("0123456789abcdef"[v and 0x0F])
+            }
+        }
+        synchronized(urlHashCache) {
+            urlHashCache.put(s, hex)
+        }
+        return hex
     }
 
     @Volatile
@@ -204,10 +317,10 @@ object LimioImageCache {
 
     private fun pruneDiskIfNeeded(dir: File) {
         writeCounter++
-        if (writeCounter % 40 != 0) return
+        if (writeCounter % 50 != 0) return
         val files = dir.listFiles() ?: return
-        if (files.size > 320) {
-            files.sortedBy { it.lastModified() }.take(files.size - 240).forEach {
+        if (files.size > 380) {
+            files.sortedBy { it.lastModified() }.take(files.size - 280).forEach {
                 runCatching { it.delete() }
             }
         }
@@ -220,7 +333,8 @@ fun LimioRemoteImage(
     contentDescription: String?,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
-    maxPixelDim: Int = 640
+    maxPixelDim: Int = 640,
+    drawPlaceholder: Boolean = true
 ) {
     val context = LocalContext.current
     val initialMemHit = remember(url) { LimioImageCache.getFromMemory(url) }
@@ -242,7 +356,7 @@ fun LimioRemoteImage(
                 } else {
                     fadeAnim.snapTo(0f)
                     bitmap = res.bitmap
-                    fadeAnim.animateTo(1f, tween(durationMillis = 170, easing = FastOutSlowInEasing))
+                    fadeAnim.animateTo(1f, tween(durationMillis = 160, easing = FastOutSlowInEasing))
                 }
             }
         } else if (bitmap != null && fadeAnim.value < 1f) {
@@ -250,17 +364,53 @@ fun LimioRemoteImage(
         }
     }
 
-    val palette = LocalGlassPalette.current
-    Box(modifier = modifier.background(palette.cardPlaceholder)) {
-        val bmp = bitmap
-        if (bmp != null) {
-            // Pass alpha directly to DrawScope Image shader (ZERO .alpha() offscreen RenderNode layer creation/teardown flicker!)
-            Image(
-                bitmap = bmp,
-                contentDescription = contentDescription,
-                contentScale = contentScale,
-                alpha = fadeAnim.value,
-                modifier = Modifier.matchParentSize()
+    val baseMod = if (drawPlaceholder) {
+        val palette = LocalGlassPalette.current
+        modifier.background(palette.cardPlaceholder)
+    } else {
+        modifier
+    }
+
+    // Pure Draw-Phase Canvas blit: `fadeAnim.value` is read STRICTLY inside DrawScope ->
+    // 0 recompositions during the 160ms fade-in AND 0 offscreen RenderNode alpha layers!
+    Canvas(modifier = baseMod) {
+        val bmp = bitmap ?: return@Canvas
+        val dstW = size.width
+        val dstH = size.height
+        val srcW = bmp.width
+        val srcH = bmp.height
+        if (dstW <= 0f || dstH <= 0f || srcW <= 0 || srcH <= 0) return@Canvas
+        val a = fadeAnim.value.coerceIn(0f, 1f)
+        if (a <= 0.004f) return@Canvas
+
+        if (contentScale == ContentScale.Fit) {
+            val scale = min(dstW / srcW.toFloat(), dstH / srcH.toFloat())
+            val outW = (srcW * scale).roundToInt().coerceAtLeast(1)
+            val outH = (srcH * scale).roundToInt().coerceAtLeast(1)
+            val dx = ((dstW - outW) * 0.5f).roundToInt()
+            val dy = ((dstH - outH) * 0.5f).roundToInt()
+            drawImage(
+                image = bmp,
+                dstOffset = IntOffset(dx, dy),
+                dstSize = IntSize(outW, outH),
+                alpha = a,
+                filterQuality = FilterQuality.Low
+            )
+        } else {
+            // ContentScale.Crop (center-cropped integer source rect -> single hardware drawImage pass, zero extra clip!)
+            val scale = max(dstW / srcW.toFloat(), dstH / srcH.toFloat())
+            val cropSrcW = (dstW / scale).roundToInt().coerceIn(1, srcW)
+            val cropSrcH = (dstH / scale).roundToInt().coerceIn(1, srcH)
+            val sx = ((srcW - cropSrcW) / 2).coerceAtLeast(0)
+            val sy = ((srcH - cropSrcH) / 2).coerceAtLeast(0)
+            drawImage(
+                image = bmp,
+                srcOffset = IntOffset(sx, sy),
+                srcSize = IntSize(cropSrcW, cropSrcH),
+                dstOffset = IntOffset.Zero,
+                dstSize = IntSize(dstW.roundToInt().coerceAtLeast(1), dstH.roundToInt().coerceAtLeast(1)),
+                alpha = a,
+                filterQuality = FilterQuality.Low
             )
         }
     }

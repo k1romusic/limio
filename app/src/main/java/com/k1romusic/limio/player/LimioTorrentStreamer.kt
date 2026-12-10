@@ -2,6 +2,8 @@ package com.k1romusic.limio.player
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import com.k1romusic.limio.model.TorrentVideoFile
 import com.k1romusic.limio.util.LimioLogger
 import kotlinx.coroutines.CancellationException
@@ -103,12 +105,20 @@ object LimioTorrentStreamer {
         onStatus: (TorrentStreamStatus) -> Unit
     ): String? = withContext(Dispatchers.IO) {
         stopStream()
+        val mainHandler = Handler(Looper.getMainLooper())
+        val uiStatus: (TorrentStreamStatus) -> Unit = { st ->
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                onStatus(st)
+            } else {
+                mainHandler.post { onStatus(st) }
+            }
+        }
         val enrichedMagnet = enrichMagnetWithTrackers(magnetUri)
 
         // Contour 1: Check local TorrServe MatriX on 127.0.0.1:8090 (0 MB duplicate engine RAM)
         if (isLocalTorrServeAlive()) {
             LimioLogger.info("STREAMER", "Detected local TorrServe on 127.0.0.1:8090 — using zero-RAM fast path")
-            val tsUrl = startViaLocalTorrServe(enrichedMagnet, title, targetSeason, targetEpisode, onStatus)
+            val tsUrl = startViaLocalTorrServe(enrichedMagnet, title, targetSeason, targetEpisode, uiStatus)
             if (!tsUrl.isNullOrBlank()) {
                 return@withContext tsUrl
             }
@@ -116,7 +126,7 @@ object LimioTorrentStreamer {
         }
 
         // Contour 2: Embedded on-demand libtorrent4j engine
-        startViaEmbeddedEngine(context, enrichedMagnet, targetSeason, targetEpisode, onStatus)
+        startViaEmbeddedEngine(context, enrichedMagnet, targetSeason, targetEpisode, uiStatus)
     }
 
     fun switchEmbeddedFilePriority(fileIdx: Int) {
@@ -293,10 +303,10 @@ object LimioTorrentStreamer {
         targetEpisode: Int,
         onStatus: (TorrentStreamStatus) -> Unit
     ): String? {
-        val workDir = File(context.cacheDir, "limio_torrent_buf").apply {
-            deleteRecursively()
-            mkdirs()
-        }
+        // Unique per-session workDir prevents async stopStream() cleanup of a previous torrent
+        // from ever deleting an active new torrent session's downloaded pieces!
+        val rootBufDir = File(context.cacheDir, "limio_torrent_buf").apply { mkdirs() }
+        val workDir = File(rootBufDir, "s_${System.nanoTime()}").apply { mkdirs() }
         bufferDir = workDir
 
         return try {
@@ -485,13 +495,15 @@ object LimioTorrentStreamer {
 
         val sm = sessionManager
         sessionManager = null
+        val dirToClean = bufferDir
+        bufferDir = null
         if (sm != null) {
             Thread {
                 runCatching { sm.stop() }
-                runCatching { bufferDir?.deleteRecursively() }
+                runCatching { dirToClean?.deleteRecursively() }
             }.start()
         } else {
-            runCatching { bufferDir?.deleteRecursively() }
+            runCatching { dirToClean?.deleteRecursively() }
         }
     }
 
@@ -590,55 +602,72 @@ object LimioTorrentStreamer {
             val buf = ByteArray(64 * 1024)
             var pos = startByte
             var lastScheduledWindowPiece = -1
+            var openRaf: RandomAccessFile? = null
 
-            while (pos <= endByte && activeHandle != null) {
-                val toRead = min(buf.size.toLong(), (endByte - pos) + 1L).toInt()
-                val firstPiece = ti.mapFile(fileIndex, pos, 1).piece()
-                val secondPiece = ti.mapFile(fileIndex, pos + toRead - 1, 1).piece()
+            try {
+                while (pos <= endByte && activeHandle != null) {
+                    val toRead = min(buf.size.toLong(), (endByte - pos) + 1L).toInt()
+                    val firstPiece = ti.mapFile(fileIndex, pos, 1).piece()
+                    val secondPiece = ti.mapFile(fileIndex, pos + toRead - 1, 1).piece()
 
-                if (firstPiece != lastScheduledWindowPiece) {
-                    lastScheduledWindowPiece = firstPiece
-                    val windowCount = ((16L * 1024 * 1024) / pieceLen).toInt().coerceIn(4, 32)
-                    for (w in 0 until windowCount) {
-                        val wp = firstPiece + w
-                        if (wp >= ti.numPieces()) break
-                        if (!handle.havePiece(wp)) {
-                            handle.piecePriority(wp, Priority.TOP_PRIORITY)
-                            handle.setPieceDeadline(wp, w * 140)
+                    if (firstPiece != lastScheduledWindowPiece) {
+                        lastScheduledWindowPiece = firstPiece
+                        val windowCount = ((16L * 1024 * 1024) / pieceLen).toInt().coerceIn(4, 32)
+                        for (w in 0 until windowCount) {
+                            val wp = firstPiece + w
+                            if (wp >= ti.numPieces()) break
+                            if (!handle.havePiece(wp)) {
+                                handle.piecePriority(wp, Priority.TOP_PRIORITY)
+                                handle.setPieceDeadline(wp, w * 140)
+                            }
                         }
                     }
-                }
 
-                var waitCycles = 0
-                while ((!handle.havePiece(firstPiece) || !handle.havePiece(secondPiece)) && activeHandle != null) {
-                    handle.setPieceDeadline(firstPiece, 0)
-                    if (secondPiece != firstPiece) handle.setPieceDeadline(secondPiece, 40)
-                    delay(80)
-                    waitCycles++
-                    if (waitCycles > 350) return
-                }
+                    var waitCycles = 0
+                    while ((!handle.havePiece(firstPiece) || !handle.havePiece(secondPiece)) && activeHandle != null) {
+                        handle.setPieceDeadline(firstPiece, 0)
+                        if (secondPiece != firstPiece) handle.setPieceDeadline(secondPiece, 40)
+                        delay(80)
+                        waitCycles++
+                        if (waitCycles > 350) return
+                    }
 
-                if (!targetFile.exists()) {
-                    delay(60)
-                    continue
-                }
+                    if (!targetFile.exists()) {
+                        delay(60)
+                        continue
+                    }
 
-                val readBytes = RandomAccessFile(targetFile, "r").use { raf ->
-                    raf.seek(pos)
-                    raf.read(buf, 0, toRead)
+                    val raf = openRaf ?: runCatching { RandomAccessFile(targetFile, "r") }.getOrNull()?.also {
+                        openRaf = it
+                    }
+                    if (raf == null) {
+                        delay(50)
+                        continue
+                    }
+
+                    val readBytes = runCatching {
+                        raf.seek(pos)
+                        raf.read(buf, 0, toRead)
+                    }.getOrElse {
+                        runCatching { openRaf?.close() }
+                        openRaf = null
+                        -1
+                    }
+                    if (readBytes <= 0) {
+                        delay(50)
+                        continue
+                    }
+                    runCatching {
+                        out.write(buf, 0, readBytes)
+                    }.onFailure {
+                        return
+                    }
+                    pos += readBytes
                 }
-                if (readBytes <= 0) {
-                    delay(50)
-                    continue
-                }
-                runCatching {
-                    out.write(buf, 0, readBytes)
-                }.onFailure {
-                    return
-                }
-                pos += readBytes
+                runCatching { out.flush() }
+            } finally {
+                runCatching { openRaf?.close() }
             }
-            runCatching { out.flush() }
         }
     }
 

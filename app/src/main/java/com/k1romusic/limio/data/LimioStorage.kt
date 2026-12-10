@@ -11,15 +11,33 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.Executors
 
+/**
+ * Crash-safe local user storage for Watch History, Favorites, Studio Preferences, and UI settings.
+ * - All in-memory StateFlow reads & mutations execute in 0 ms without touching disk on the Main UI Thread.
+ * - JSON serialization + atomic `.tmp` write + `fd.sync()` + `renameTo` run sequentially on a single
+ *   dedicated background IO executor so TV eMMC flash stalls NEVER cause UI jank or ANRs.
+ */
 class LimioStorage(context: Context) {
+
+    companion object {
+        private val diskExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "limio-storage-io").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+            }
+        }
+    }
 
     private val dir = File(context.filesDir, "limio_store").apply { mkdirs() }
     private val historyFile = File(dir, "watch_history.json")
     private val favoritesFile = File(dir, "favorites.json")
     private val studioPrefsFile = File(dir, "studio_prefs.json")
     private val uiPrefsFile = File(dir, "ui_prefs.json")
-    private val lock = Any()
+    private val stateLock = Any()
+    private val fileWriteLock = Any()
 
     private val _history = MutableStateFlow<List<WatchHistoryEntry>>(emptyList())
     val history: StateFlow<List<WatchHistoryEntry>> = _history.asStateFlow()
@@ -39,14 +57,14 @@ class LimioStorage(context: Context) {
     private val _motionMode = MutableStateFlow(MotionMode.MEMC_AUTO)
     val motionMode: StateFlow<MotionMode> = _motionMode.asStateFlow()
 
-    private val studioMap = mutableMapOf<String, String>()
+    private val studioMap = HashMap<String, String>()
 
     init {
         loadAll()
     }
 
     private fun loadAll() {
-        synchronized(lock) {
+        synchronized(stateLock) {
             _history.value = readHistory()
             _favorites.value = readFavorites()
             studioMap.clear()
@@ -56,10 +74,12 @@ class LimioStorage(context: Context) {
     }
 
     fun toggleTheme() {
-        synchronized(lock) {
-            _isDarkTheme.value = !_isDarkTheme.value
-            writeUiPrefs()
+        val (dark, atm, motion) = synchronized(stateLock) {
+            val nextDark = !_isDarkTheme.value
+            _isDarkTheme.value = nextDark
+            Triple(nextDark, _atmosphereTheme.value, _motionMode.value)
         }
+        scheduleUiPrefsWrite(dark, atm, motion)
     }
 
     fun toggleSnow() {
@@ -67,39 +87,50 @@ class LimioStorage(context: Context) {
     }
 
     fun cycleAtmosphere() {
-        synchronized(lock) {
+        val (dark, atm, motion) = synchronized(stateLock) {
             val next = _atmosphereTheme.value.next()
             _atmosphereTheme.value = next
             _snowEnabled.value = next != AtmosphereTheme.NONE
-            writeUiPrefs()
+            Triple(_isDarkTheme.value, next, _motionMode.value)
         }
+        scheduleUiPrefsWrite(dark, atm, motion)
     }
 
     fun cycleMotionMode() {
-        synchronized(lock) {
-            _motionMode.value = _motionMode.value.next()
-            writeUiPrefs()
+        val (dark, atm, motion) = synchronized(stateLock) {
+            val next = _motionMode.value.next()
+            _motionMode.value = next
+            Triple(_isDarkTheme.value, _atmosphereTheme.value, next)
         }
+        scheduleUiPrefsWrite(dark, atm, motion)
     }
 
     fun setMotionMode(mode: MotionMode) {
-        synchronized(lock) {
+        val (dark, atm, motion) = synchronized(stateLock) {
             _motionMode.value = mode
-            writeUiPrefs()
+            Triple(_isDarkTheme.value, _atmosphereTheme.value, mode)
         }
+        scheduleUiPrefsWrite(dark, atm, motion)
     }
 
     fun getPreferredStudio(mediaKey: String): String {
-        synchronized(lock) {
+        synchronized(stateLock) {
             return studioMap[mediaKey].orEmpty()
         }
     }
 
     fun savePreferredStudio(mediaKey: String, studio: String) {
         if (studio.isBlank()) return
-        synchronized(lock) {
-            studioMap[mediaKey] = studio
-            writeStudioPrefs(studioMap)
+        val snapshot: Map<String, String>? = synchronized(stateLock) {
+            if (studioMap[mediaKey] == studio) {
+                null
+            } else {
+                studioMap[mediaKey] = studio
+                HashMap(studioMap)
+            }
+        }
+        if (snapshot != null) {
+            scheduleDiskWrite { writeStudioPrefs(snapshot) }
         }
     }
 
@@ -108,44 +139,55 @@ class LimioStorage(context: Context) {
     }
 
     fun upsertWatchHistory(entry: WatchHistoryEntry) {
-        synchronized(lock) {
-            if (entry.preferredStudio.isNotBlank()) {
+        var studiosSnapshot: Map<String, String>? = null
+        val updatedHistory: List<WatchHistoryEntry> = synchronized(stateLock) {
+            if (entry.preferredStudio.isNotBlank() && studioMap[entry.mediaKey] != entry.preferredStudio) {
                 studioMap[entry.mediaKey] = entry.preferredStudio
-                writeStudioPrefs(studioMap)
+                studiosSnapshot = HashMap(studioMap)
             }
             val updated = buildList {
                 add(entry)
                 _history.value.filterTo(this) { it.mediaKey != entry.mediaKey }
             }.sortedByDescending { it.updatedAt }.take(80)
             _history.value = updated
-            writeHistory(updated)
+            updated
+        }
+        scheduleDiskWrite {
+            studiosSnapshot?.let(::writeStudioPrefs)
+            writeHistory(updatedHistory)
         }
     }
 
     fun removeHistoryEntry(mediaKey: String) {
-        synchronized(lock) {
-            val updated = _history.value.filterNot { it.mediaKey == mediaKey }
-            if (updated.size != _history.value.size) {
-                _history.value = updated
-                writeHistory(updated)
-            }
+        val updated: List<WatchHistoryEntry>? = synchronized(stateLock) {
+            val next = _history.value.filterNot { it.mediaKey == mediaKey }
+            if (next.size != _history.value.size) {
+                _history.value = next
+                next
+            } else null
+        }
+        if (updated != null) {
+            scheduleDiskWrite { writeHistory(updated) }
         }
     }
 
     fun clearWatchHistory() {
-        synchronized(lock) {
+        val cleared = synchronized(stateLock) {
             if (_history.value.isNotEmpty()) {
                 _history.value = emptyList()
-                writeHistory(emptyList())
-            }
+                true
+            } else false
+        }
+        if (cleared) {
+            scheduleDiskWrite { writeHistory(emptyList()) }
         }
     }
 
     fun markNewEpisodeAvailable(mediaKey: String, latestSeason: Int, latestEpisode: Int) {
-        synchronized(lock) {
+        val updated: List<WatchHistoryEntry>? = synchronized(stateLock) {
             val current = _history.value.toMutableList()
             val idx = current.indexOfFirst { it.mediaKey == mediaKey }
-            if (idx == -1) return
+            if (idx == -1) return@synchronized null
             val item = current[idx]
             val newer = latestSeason > item.seasonNumber ||
                 (latestSeason == item.seasonNumber && latestEpisode > item.episodeNumber)
@@ -155,9 +197,13 @@ class LimioStorage(context: Context) {
                     lastKnownEpisode = latestEpisode,
                     hasNewEpisode = true
                 )
-                _history.value = current
-                writeHistory(current)
-            }
+                val immutable = current.toList()
+                _history.value = immutable
+                immutable
+            } else null
+        }
+        if (updated != null) {
+            scheduleDiskWrite { writeHistory(updated) }
         }
     }
 
@@ -166,16 +212,39 @@ class LimioStorage(context: Context) {
     }
 
     fun toggleFavorite(card: MediaCard): Boolean {
-        synchronized(lock) {
+        val (added, updated) = synchronized(stateLock) {
             val exists = _favorites.value.any { it.mediaKey == card.mediaKey }
-            val updated = if (exists) {
+            val next = if (exists) {
                 _favorites.value.filterNot { it.mediaKey == card.mediaKey }
             } else {
                 listOf(card) + _favorites.value
             }
-            _favorites.value = updated
-            writeFavorites(updated)
-            return !exists
+            _favorites.value = next
+            (!exists) to next
+        }
+        scheduleDiskWrite { writeFavorites(updated) }
+        return added
+    }
+
+    private fun scheduleUiPrefsWrite(isDark: Boolean, atmosphere: AtmosphereTheme, motion: MotionMode) {
+        scheduleDiskWrite {
+            val o = JSONObject().apply {
+                put("isDarkTheme", isDark)
+                put("snowEnabled", atmosphere != AtmosphereTheme.NONE)
+                put("atmosphereTheme", atmosphere.id)
+                put("motionMode", motion.id)
+            }
+            atomicWrite(uiPrefsFile, o.toString())
+        }
+    }
+
+    private fun scheduleDiskWrite(block: () -> Unit) {
+        runCatching {
+            diskExecutor.execute {
+                synchronized(fileWriteLock) {
+                    runCatching { block() }
+                }
+            }
         }
     }
 
@@ -193,16 +262,6 @@ class LimioStorage(context: Context) {
             }
             _motionMode.value = MotionMode.fromId(o.optString("motionMode", MotionMode.MEMC_AUTO.id))
         }
-    }
-
-    private fun writeUiPrefs() {
-        val o = JSONObject().apply {
-            put("isDarkTheme", _isDarkTheme.value)
-            put("snowEnabled", _atmosphereTheme.value != AtmosphereTheme.NONE)
-            put("atmosphereTheme", _atmosphereTheme.value.id)
-            put("motionMode", _motionMode.value.id)
-        }
-        atomicWrite(uiPrefsFile, o.toString())
     }
 
     private fun readHistory(): List<WatchHistoryEntry> {
@@ -340,8 +399,17 @@ class LimioStorage(context: Context) {
     }
 
     private fun atomicWrite(target: File, content: String) {
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(content)
-        tmp.renameTo(target)
+        val parent = target.parentFile?.apply { if (!exists()) mkdirs() } ?: return
+        val tmp = File(parent, "${target.name}.tmp")
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        FileOutputStream(tmp).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmp.renameTo(target)) {
+            target.writeBytes(bytes)
+            runCatching { tmp.delete() }
+        }
     }
 }

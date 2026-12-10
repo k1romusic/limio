@@ -24,10 +24,41 @@ class IptvRepository {
             "https://iptv-org.github.io/iptv/countries/ru.m3u"
         )
         private const val EPG_URL = "https://epg.pw/xmltv/epg_RU.xml.gz"
+        private val TVG_LOGO_REGEX = Regex("""tvg-logo="([^"]*)"""")
+        private val TVG_ID_REGEX = Regex("""tvg-id="([^"]*)"""")
+        private val GROUP_TITLE_REGEX = Regex("""group-title="([^"]*)"""")
+        private val RES_TAG_REGEX = Regex("""\s*\(\d+p\)""")
+        private val BRACKET_TAG_REGEX = Regex("""\s*\[[^\]]*]""")
     }
 
     @Volatile
     private var cachedChannels: List<TvChannel>? = null
+
+    suspend fun loadChannelsFastOnly(forceRefresh: Boolean = false): List<TvChannel> = withContext(Dispatchers.IO) {
+        if (!forceRefresh) {
+            cachedChannels?.let { return@withContext it }
+        }
+        val rawM3u = PLAYLIST_URLS.firstNotNullOfOrNull { LimioNetwork.getString(it) }
+        val parsed = if (!rawM3u.isNullOrBlank()) parseM3u(rawM3u) else emptyList()
+        if (parsed.isNotEmpty() && cachedChannels == null) {
+            cachedChannels = parsed
+        }
+        parsed
+    }
+
+    suspend fun enrichWithEpg(baseChannels: List<TvChannel>): List<TvChannel> = withContext(Dispatchers.IO) {
+        if (baseChannels.isEmpty()) return@withContext emptyList()
+        val wantedIds = baseChannels.mapNotNull { it.epgId.takeIf { id -> id.isNotBlank() } }.toSet()
+        if (wantedIds.isEmpty()) return@withContext baseChannels
+        val epgMap = fetchCurrentAndNextEpg(wantedIds)
+        if (epgMap.isEmpty()) return@withContext baseChannels
+        val enriched = baseChannels.map { ch ->
+            val pair = epgMap[ch.epgId]
+            if (pair != null) ch.copy(currentProgram = pair.first, nextProgram = pair.second) else ch
+        }
+        cachedChannels = enriched
+        enriched
+    }
 
     suspend fun loadChannelsWithEpg(forceRefresh: Boolean = false): List<TvChannel> = withContext(Dispatchers.IO) {
         if (!forceRefresh) {
@@ -60,13 +91,13 @@ class IptvRepository {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
             if (line.startsWith("#EXTINF:", ignoreCase = true)) {
-                pendingLogo = Regex("""tvg-logo="([^"]*)"""").find(line)?.groupValues?.get(1).orEmpty()
-                pendingTvgId = Regex("""tvg-id="([^"]*)"""").find(line)?.groupValues?.get(1).orEmpty()
-                val rawGroup = Regex("""group-title="([^"]*)"""").find(line)?.groupValues?.get(1).orEmpty()
+                pendingLogo = TVG_LOGO_REGEX.find(line)?.groupValues?.get(1).orEmpty()
+                pendingTvgId = TVG_ID_REGEX.find(line)?.groupValues?.get(1).orEmpty()
+                val rawGroup = GROUP_TITLE_REGEX.find(line)?.groupValues?.get(1).orEmpty()
                 pendingGroup = translateCategory(rawGroup)
                 pendingName = line.substringAfterLast(',').trim()
-                    .replace(Regex("""\s*\(\d+p\)"""), "")
-                    .replace(Regex("""\s*\[[^\]]*]"""), "")
+                    .replace(RES_TAG_REGEX, "")
+                    .replace(BRACKET_TAG_REGEX, "")
                     .trim()
             } else if (!line.startsWith("#") && (line.startsWith("http://") || line.startsWith("https://"))) {
                 if (pendingName.isNotBlank()) {

@@ -16,9 +16,9 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.k1romusic.limio.player.LimioPlayerScreen
 import com.k1romusic.limio.ui.CalmTvBringIntoViewSpec
 import com.k1romusic.limio.ui.DarkLiquidGlass
@@ -45,9 +45,9 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         setContent {
-            val isDark by vm.storage.isDarkTheme.collectAsState()
-            val motionMode by vm.storage.motionMode.collectAsState()
-            val tvCaps by vm.tvCapabilities.collectAsState()
+            val isDark by vm.storage.isDarkTheme.collectAsStateWithLifecycle()
+            val motionMode by vm.storage.motionMode.collectAsStateWithLifecycle()
+            val tvCaps by vm.tvCapabilities.collectAsStateWithLifecycle()
             val palette = if (isDark) DarkLiquidGlass else LightLiquidGlass
 
             val scheme = if (isDark) {
@@ -72,7 +72,7 @@ class MainActivity : ComponentActivity() {
                 LocalBringIntoViewSpec provides CalmTvBringIntoViewSpec
             ) {
                 MaterialTheme(colorScheme = scheme) {
-                    val route by vm.currentRoute.collectAsState()
+                    val route by vm.currentRoute.collectAsStateWithLifecycle()
                     LaunchedEffect(route) {
                         if (route !is ScreenRoute.Player) {
                             TvCapabilitiesDetector.ensureFluidUiDisplayMode(this@MainActivity)
@@ -85,8 +85,6 @@ class MainActivity : ComponentActivity() {
                         }
                         com.k1romusic.limio.util.LimioLogger.setScreenBreadcrumb(crumb)
                     }
-                    val person by vm.personDetails.collectAsState()
-                    val loadingPerson by vm.isLoadingPerson.collectAsState()
                     val browseStateHolder = rememberSaveableStateHolder()
 
                     BackHandler(enabled = route !is ScreenRoute.Browse) {
@@ -105,10 +103,12 @@ class MainActivity : ComponentActivity() {
                         }
 
                         is ScreenRoute.Person -> {
+                            val person by vm.personDetails.collectAsStateWithLifecycle()
+                            val loadingPerson by vm.isLoadingPerson.collectAsStateWithLifecycle()
                             PersonFilmographyScreen(
                                 person = person,
                                 isLoading = loadingPerson,
-                                onSelectMedia = { card -> vm.openDetails(card.mediaType, card.id) },
+                                onSelectMedia = { card -> vm.openDetails(card.mediaType, card.id, card) },
                                 onBack = { vm.navigateBack() }
                             )
                         }

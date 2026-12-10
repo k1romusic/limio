@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.k1romusic.limio.data.AggregatedSources
 import com.k1romusic.limio.data.CatalogRepository
@@ -49,7 +50,19 @@ sealed interface ScreenRoute {
     data class Player(val request: PlaybackRequest) : ScreenRoute
 }
 
-class LimioViewModel(app: Application) : AndroidViewModel(app) {
+class LimioViewModel(
+    app: Application,
+    private val savedStateHandle: SavedStateHandle
+) : AndroidViewModel(app) {
+
+    constructor(app: Application) : this(app, SavedStateHandle())
+
+    companion object {
+        private const val KEY_SAVED_SECTION = "limio_active_section"
+        private const val KEY_SAVED_ROUTE_KIND = "limio_route_kind"
+        private const val KEY_SAVED_MEDIA_TYPE = "limio_route_media_type"
+        private const val KEY_SAVED_ENTITY_ID = "limio_route_entity_id"
+    }
 
     val storage = LimioStorage(app.applicationContext)
     val updateManager = LimioUpdateManager(app.applicationContext)
@@ -78,6 +91,7 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     private val filteredCatalogCache = HashMap<String, List<MediaCard>>()
     private val sectionFilterState = HashMap<NavSection, Pair<String, String>>()
     private val lastFocusedBrowseKeys = HashMap<NavSection, String>()
+    private val shelfScrollOffsets = HashMap<String, Pair<Int, Int>>()
     private var sectionLoadJob: Job? = null
     private var filteredLoadJob: Job? = null
     private var tvLoadJob: Job? = null
@@ -187,9 +201,25 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     init {
         LimioTelemetry.updateTvHardwareContext(_tvCapabilities.value)
         LimioRemoteConfig.initFromCache(app.applicationContext)
-        selectSection(NavSection.HOME)
+        val restoredSectionName = savedStateHandle.get<String>(KEY_SAVED_SECTION)
+        val restoredRouteKind = savedStateHandle.get<String>(KEY_SAVED_ROUTE_KIND)
+        val restoredType = savedStateHandle.get<String>(KEY_SAVED_MEDIA_TYPE).orEmpty().ifBlank { "movie" }
+        val restoredId = savedStateHandle.get<Int>(KEY_SAVED_ENTITY_ID) ?: 0
+
+        val initialSection = restoredSectionName?.let { name ->
+            NavSection.entries.firstOrNull { it.name == name }
+        } ?: NavSection.HOME
+        selectSection(initialSection)
+
+        if (restoredRouteKind == "details" && restoredId > 0) {
+            openDetails(restoredType, restoredId)
+        } else if (restoredRouteKind == "person" && restoredId > 0) {
+            openPerson(restoredId)
+        }
+
         checkNewEpisodesForWatchedSeries()
         viewModelScope.launch {
+            delay(800L)
             LimioRemoteConfig.refreshAsync(app.applicationContext)
             updateManager.checkForUpdates(silent = true, autoInstall = false)
         }
@@ -245,8 +275,6 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun getRememberedBrowseFocusKey(section: NavSection): String =
         lastFocusedBrowseKeys[section].orEmpty()
-
-    private val shelfScrollOffsets = HashMap<String, Pair<Int, Int>>()
 
     fun saveShelfScroll(section: NavSection, rowId: String, firstIndex: Int, scrollOffset: Int) {
         shelfScrollOffsets["${section.name}|$rowId"] = firstIndex to scrollOffset
@@ -346,16 +374,29 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         tvLoadJob?.cancel()
         tvLoadJob = viewModelScope.launch {
             _isLoadingTv.value = true
-            _tvChannels.value = iptvRepo.loadChannelsWithEpg()
-            _isLoadingTv.value = false
+            // Stage 1: render M3U channels immediately (<0.5s) without waiting on multi-megabyte XMLTV EPG!
+            val fastList = iptvRepo.loadChannelsFastOnly(forceRefresh = true)
+            if (fastList.isNotEmpty()) {
+                _tvChannels.value = fastList
+                _isLoadingTv.value = false
+                // Stage 2: enrich with current & next TV guide programs seamlessly in the background
+                val enriched = iptvRepo.enrichWithEpg(fastList)
+                if (enriched.isNotEmpty()) {
+                    _tvChannels.value = enriched
+                }
+            } else {
+                _tvChannels.value = emptyList()
+                _isLoadingTv.value = false
+            }
         }
     }
 
     fun selectSection(section: NavSection) {
         val isSameOnBrowse = (_activeSection.value == section && _currentRoute.value == ScreenRoute.Browse)
         _activeSection.value = section
+        savedStateHandle[KEY_SAVED_SECTION] = section.name
         backStack.clear()
-        _currentRoute.value = ScreenRoute.Browse
+        updateCurrentRoute(ScreenRoute.Browse)
 
         if (isSameOnBrowse) {
             when (section) {
@@ -437,31 +478,25 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
     private fun startBackgroundTabPrefetch() {
         if (prefetchJob != null) return
         prefetchJob = viewModelScope.launch {
-            delay(250L)
-            val batches = listOf(
-                listOf(NavSection.SERIES, NavSection.MOVIES),
-                listOf(NavSection.DORAMAS, NavSection.TRAILERS),
-                listOf(NavSection.ANNOUNCEMENTS, NavSection.ANIMATION, NavSection.SHOWS)
+            // Wait 2.6s so initial HOME shelves + poster GPU textures finish decoding with ZERO CPU contention!
+            delay(2_600L)
+            val orderedSections = listOf(
+                NavSection.SERIES,
+                NavSection.MOVIES,
+                NavSection.DORAMAS,
+                NavSection.TRAILERS,
+                NavSection.ANNOUNCEMENTS,
+                NavSection.ANIMATION,
+                NavSection.SHOWS
             )
-            for (batch in batches) {
-                coroutineScope {
-                    batch.map { sec ->
-                        async {
-                            if (sectionRowsCache[sec].isNullOrEmpty() && _activeSection.value != sec) {
-                                val rows = catalogRepo.loadSectionRows(sec)
-                                if (rows.isNotEmpty() && sectionRowsCache[sec].isNullOrEmpty()) {
-                                    sectionRowsCache[sec] = rows
-                                }
-                            }
-                        }
-                    }.awaitAll()
-                }
-                delay(120L)
-            }
-            if (_tvChannels.value.isEmpty() && !_isLoadingTv.value && _activeSection.value != NavSection.LIVE_TV) {
-                val chs = iptvRepo.loadChannelsWithEpg()
-                if (chs.isNotEmpty() && _tvChannels.value.isEmpty()) {
-                    _tvChannels.value = chs
+            // Sequential 1-at-a-time prefetch leaves 3 of 4 TV CPU cores completely free for 60/120Hz D-Pad UI!
+            for (sec in orderedSections) {
+                if (sectionRowsCache[sec].isNullOrEmpty() && _activeSection.value != sec) {
+                    val rows = catalogRepo.loadSectionRows(sec)
+                    if (rows.isNotEmpty() && sectionRowsCache[sec].isNullOrEmpty()) {
+                        sectionRowsCache[sec] = rows
+                    }
+                    delay(360L)
                 }
             }
         }
@@ -809,6 +844,8 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
                             )
                         )
                     )
+                } else {
+                    _quickStartNotice.value = "Не удалось открыть выбранный трейлер — попробуйте соседний ролик."
                 }
             } finally {
                 _isLaunchingTrailer.value = false
@@ -831,8 +868,16 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
                         seasonNumber = _selectedSeason.value
                     ).also { _trailers.value = it }
                 }
-                val first = list.firstOrNull() ?: return@launch
-                val m3u8 = trailerRepo.resolveStreamUrl(first.videoId) ?: return@launch
+                val first = list.firstOrNull()
+                if (first == null) {
+                    _quickStartNotice.value = "Для этого релиза русский трейлер пока не найден."
+                    return@launch
+                }
+                val m3u8 = trailerRepo.resolveStreamUrl(first.videoId)
+                if (m3u8.isNullOrBlank()) {
+                    _quickStartNotice.value = "Сервер трейлеров сейчас недоступен — попробуйте чуть позже."
+                    return@launch
+                }
                 _sourceSheetTarget.value = null
                 pushRoute(
                     ScreenRoute.Player(
@@ -1157,6 +1202,16 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playTvChannel(channel: TvChannel) {
         val url = channel.streamUrls.firstOrNull() ?: return
+        val backupChannelStreams = channel.streamUrls.mapIndexed { idx, sUrl ->
+            OnlineStreamOption(
+                id = "live_${channel.id}_$idx",
+                providerName = channel.category,
+                studioName = if (idx == 0) "Основной эфир" else "Резервный эфир #${idx + 1}",
+                qualityLabel = "Прямой эфир",
+                audioFormatLabel = channel.name,
+                streamUrl = sUrl
+            )
+        }
         val req = PlaybackRequest(
             mediaKey = "tv_live:${channel.id}",
             mediaId = 0,
@@ -1170,6 +1225,8 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
             rating = 0.0,
             imdbId = "",
             streamUrl = url,
+            fallbackUrl = channel.streamUrls.getOrNull(1).orEmpty(),
+            alternativeStreams = backupChannelStreams,
             isLiveTv = true
         )
         pushRoute(ScreenRoute.Player(req))
@@ -1275,8 +1332,8 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
                     activePlayerReq.seasonNumber == nextEpisode.seasonNumber &&
                     activePlayerReq.episodeNumber == nextEpisode.episodeNumber
                 if (best != null) {
-                    if (stillWaitingForThisEpisode && activePlayerReq != null) {
-                        val resolvedReq = activePlayerReq.copy(
+                    if (stillWaitingForThisEpisode) {
+                        val resolvedReq = activePlayerReq!!.copy(
                             streamUrl = best.streamUrl,
                             dashUrl = best.dashUrl,
                             fallbackUrl = best.fallbackUrl,
@@ -1296,9 +1353,9 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 } else {
                     LimioLogger.warn("NEXT_EP", "No unique online streams returned for ${detResolved.mediaKey} S${nextEpisode.seasonNumber}E${nextEpisode.episodeNumber}")
-                    if (stillWaitingForThisEpisode && activePlayerReq != null) {
+                    if (stillWaitingForThisEpisode) {
                         _currentRoute.value = ScreenRoute.Player(
-                            activePlayerReq.copy(
+                            activePlayerReq!!.copy(
                                 initialError = "Серия ${nextEpisode.episodeNumber} ещё не загружена в онлайн-озвучках. Проверьте полные раздачи во вкладке «⚡ Торренты»."
                             )
                         )
@@ -1344,11 +1401,11 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun navigateBack(): Boolean {
         if (_sourceSheetTarget.value != null) {
-            _sourceSheetTarget.value = null
+            closeSourcePicker()
             return true
         }
         val prev = backStack.removeLastOrNull() ?: return false
-        _currentRoute.value = prev
+        updateCurrentRoute(prev)
         if (prev is ScreenRoute.Details) {
             if (_activeDetails.value?.id != prev.mediaId || _activeDetails.value?.mediaType != prev.mediaType) {
                 loadDetailsInternal(prev.mediaType, prev.mediaId)
@@ -1361,16 +1418,41 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _currentRoute.value
         if (cur != next) {
             backStack.addLast(cur)
-            _currentRoute.value = next
+            updateCurrentRoute(next)
+        }
+    }
+
+    private fun updateCurrentRoute(next: ScreenRoute) {
+        _currentRoute.value = next
+        when (next) {
+            ScreenRoute.Browse -> {
+                savedStateHandle[KEY_SAVED_ROUTE_KIND] = "browse"
+                savedStateHandle[KEY_SAVED_ENTITY_ID] = 0
+            }
+            is ScreenRoute.Details -> {
+                savedStateHandle[KEY_SAVED_ROUTE_KIND] = "details"
+                savedStateHandle[KEY_SAVED_MEDIA_TYPE] = next.mediaType
+                savedStateHandle[KEY_SAVED_ENTITY_ID] = next.mediaId
+            }
+            is ScreenRoute.Person -> {
+                savedStateHandle[KEY_SAVED_ROUTE_KIND] = "person"
+                savedStateHandle[KEY_SAVED_ENTITY_ID] = next.personId
+            }
+            is ScreenRoute.Player -> {
+                // On process death during video playback, restore cleanly to the parent Details/Browse screen
+            }
         }
     }
 
     private fun checkNewEpisodesForWatchedSeries() {
         viewModelScope.launch {
+            // Defer non-urgent episode checks until 6s after launch so startup shelves & posters decode at peak speed
+            delay(6_000L)
             val watchedTv = storage.history.value.filter { it.mediaType == "tv" }.take(12)
             for (item in watchedTv) {
                 val latest = catalogRepo.checkLatestAiredEpisode(item.id) ?: continue
                 storage.markNewEpisodeAvailable(item.mediaKey, latest.first, latest.second)
+                delay(180L)
             }
         }
     }

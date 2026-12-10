@@ -6,11 +6,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.k1romusic.limio.BuildConfig
+import com.k1romusic.limio.network.LimioNetwork
 import org.json.JSONObject
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -168,24 +166,15 @@ object LimioTelemetry {
     }
 
     private fun postLogAndParseTicketSync(jsonBody: String): String {
-        var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(LOG_REPORT_ENDPOINT).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                doOutput = true
-                useCaches = false
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                setRequestProperty("X-Limio-Key", CLIENT_HEADER_KEY)
-                setRequestProperty("User-Agent", "LIMIO/$appVersionName ($anonDeviceId)")
-            }
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(jsonBody)
-                writer.flush()
-            }
-            if (conn.responseCode !in 200..299) return ""
-            val respText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val respText = LimioNetwork.postJsonString(
+                url = LOG_REPORT_ENDPOINT,
+                jsonBody = jsonBody,
+                extraHeaders = mapOf(
+                    "X-Limio-Key" to CLIENT_HEADER_KEY,
+                    "User-Agent" to "LIMIO/$appVersionName ($anonDeviceId)"
+                )
+            ) ?: return ""
             val respJson = JSONObject(respText)
             if (respJson.optBoolean("ok", false)) {
                 respJson.optString("ticketCode", "OK").ifBlank { "OK" }
@@ -194,8 +183,6 @@ object LimioTelemetry {
             }
         } catch (_: Throwable) {
             ""
-        } finally {
-            runCatching { conn?.disconnect() }
         }
     }
 

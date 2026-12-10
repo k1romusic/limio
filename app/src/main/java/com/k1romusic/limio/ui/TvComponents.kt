@@ -2,11 +2,10 @@ package com.k1romusic.limio.ui
 
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.animation.core.AnimationSpec
-import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -204,8 +203,14 @@ fun rememberFluidFocusScale(focused: Boolean, focusedScale: Float = 1.048f): Sta
     )
 }
 
+/**
+ * Google TV / Material 3 Expressive critically-damped spring scroll spec:
+ * Unlike fixed-duration `tween` (which resets its velocity curve on every rapid D-Pad tap or key-repeat
+ * and creates a "surge -> brake -> surge" sawtooth stutter), a critically-damped `spring` (dampingRatio = 1.0f)
+ * preserves physical scroll velocity seamlessly across consecutive D-Pad presses with ZERO bounce overshoot!
+ */
 private val SilkyTvScrollAnimationSpec: AnimationSpec<Float> =
-    tween(durationMillis = 225, easing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f))
+    spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 660f)
 
 /**
  * Replaces Android TV's default 30%-pivot TvBringIntoViewSpec, which otherwise shifts the screen
@@ -403,10 +408,9 @@ fun AmbientAtmosphereOverlay(
         val baseOffsetSec = timeSec
         val startNs = withFrameNanos { it }
         while (true) {
-            if (!fluidMotion) {
-                // Keep ambient drift at light ~30 fps ONLY on <=1.5GB low-RAM budget sticks
-                delay(30L)
-            }
+            // Pace subtle ~20px/s ambient drift at 30 Hz so SurfaceFlinger & 4K GPU memory bus keep
+            // maximum headroom for 60/120 Hz D-Pad focus spring animations!
+            delay(32L)
             val nowNs = withFrameNanos { it }
             timeSec = baseOffsetSec + (nowNs - startNs) / 1_000_000_000f
         }
@@ -463,8 +467,8 @@ fun AmbientAtmosphereOverlay(
         }
     }
 
-    // Isolated graphicsLayer() ensures ambient snowflake redraws NEVER invalidate the underlying poster shelf RenderNodes!
-    Canvas(modifier = modifier.fillMaxSize().graphicsLayer()) {
+    // Pure lightweight DrawModifierNode (no full-screen 3840x2160 offscreen layer allocation!)
+    Canvas(modifier = modifier.fillMaxSize()) {
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
@@ -642,8 +646,9 @@ fun PosterMediaCard(
                     val s = scaleState.value
                     scaleX = s
                     scaleY = s
+                    shape = cardShape
+                    clip = true
                 }
-                .clip(cardShape)
                 .background(palette.cardPlaceholder)
                 .drawWithContent {
                     drawContent()
@@ -662,6 +667,7 @@ fun PosterMediaCard(
                     contentDescription = card.title,
                     contentScale = ContentScale.Crop,
                     maxPixelDim = 520,
+                    drawPlaceholder = false,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
@@ -693,6 +699,7 @@ fun PosterMediaCard(
                         color = Color(0xFFF8FAFC),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
+                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
@@ -881,10 +888,11 @@ fun ActorChipCard(
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
     val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.04f)
+    val chipShape = RoundedCornerShape(16.dp)
 
     Surface(
         color = if (focused) palette.focusFill else Color.Transparent,
-        shape = RoundedCornerShape(16.dp),
+        shape = chipShape,
         border = BorderStroke(
             width = if (focused) 2.dp else 1.dp,
             color = if (focused) palette.focusBorder else palette.glassSubtleBorder
@@ -896,12 +904,9 @@ fun ActorChipCard(
                 scaleX = s
                 scaleY = s
             }
+            .background(palette.glassCardFill, chipShape)
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
-            .then(
-                if (!focused) Modifier.liquidGlassPanel(RoundedCornerShape(16.dp), palette)
-                else Modifier
-            )
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -959,6 +964,7 @@ fun TrailerThumbCard(
 ) {
     val palette = LocalGlassPalette.current
     var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.04f)
     val shape = RoundedCornerShape(16.dp)
 
     Surface(
@@ -970,6 +976,11 @@ fun TrailerThumbCard(
         ),
         modifier = Modifier
             .width(248.dp)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
             .onFocusChanged { focused = it.isFocused }
             .tvClickable(onClick)
     ) {

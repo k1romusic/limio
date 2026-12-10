@@ -13,11 +13,15 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Silent, size-capped diagnostic file logger + Crash Breadcrumb & ANR Freeze Watchdog for LIMIO.
- * - Atomically records uncaught exceptions into last_crash.log with hardware/RAM context before exit,
+ * Non-blocking, size-capped diagnostic file logger + Crash Breadcrumb & ANR Freeze Watchdog for LIMIO.
+ * - Normal info/warn/error calls enqueue formatted entries lock-free and flush on a single background
+ *   daemon thread so the Main UI Thread NEVER blocks on eMMC flash writes or contended file locks.
+ * - Atomically records uncaught exceptions synchronously into last_crash.log with hardware/RAM context before exit,
  *   and recovers/logs them on next startup (zero Google Play Services / Crashlytics dependency!).
  * - Monitors main UI Looper for >= 4.5s freezes on slow TV boxes and records exact UI stack traces.
  */
@@ -39,12 +43,21 @@ object LimioLogger {
     @Volatile
     private var activeScreenBreadcrumb = "Boot"
 
-    private val lock = Any()
+    private val fileWriteLock = Any()
+    private val pendingLines = ConcurrentLinkedQueue<String>()
+    private val drainScheduled = AtomicBoolean(false)
     private val watchdogStarted = AtomicBoolean(false)
+
+    private val writerExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "limio-log-writer").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
 
     fun init(context: Context) {
         var recoveredCrashSummary = ""
-        synchronized(lock) {
+        synchronized(fileWriteLock) {
             if (logFile == null) {
                 val baseDir = runCatching { context.getExternalFilesDir(null) }.getOrNull() ?: context.filesDir
                 val dir = File(baseDir, "logs").apply { mkdirs() }
@@ -69,7 +82,7 @@ object LimioLogger {
                 }.getOrDefault("mem=unknown")
                 val header = "Uncaught exception on thread=${thread.name} | screen=$activeScreenBreadcrumb | $memInfo"
                 writeLastCrashBreadcrumb(header, throwable)
-                error("CRASH", header, throwable)
+                appendLine("ERROR", "CRASH", header, throwable, forceSync = true)
                 previousHandler?.uncaughtException(thread, throwable)
             }
         }
@@ -92,6 +105,9 @@ object LimioLogger {
 
     fun setForegroundState(inForeground: Boolean) {
         appInForeground = inForeground
+        if (!inForeground) {
+            scheduleAsyncDrain()
+        }
     }
 
     fun getLastCrashReport(): String {
@@ -101,7 +117,7 @@ object LimioLogger {
 
     internal fun writeLastCrashBreadcrumb(header: String, throwable: Throwable) {
         val f = lastCrashFile ?: return
-        synchronized(lock) {
+        synchronized(fileWriteLock) {
             runCatching {
                 val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
                 val sw = StringWriter()
@@ -178,7 +194,8 @@ object LimioLogger {
 
     fun getRecentLogTail(maxLines: Int = 30, maxBytes: Int = 4096): String {
         val f = logFile ?: return ""
-        synchronized(lock) {
+        flushPendingSync()
+        synchronized(fileWriteLock) {
             return runCatching {
                 if (!f.exists() || f.length() == 0L) return@runCatching ""
                 RandomAccessFile(f, "r").use { raf ->
@@ -199,43 +216,95 @@ object LimioLogger {
 
     fun getLogSizeKb(): Long {
         val f = logFile ?: return 0L
+        flushPendingSync()
         return if (f.exists()) (f.length() / 1024L) else 0L
     }
 
     fun clearLogs() {
-        synchronized(lock) {
+        pendingLines.clear()
+        synchronized(fileWriteLock) {
+            pendingLines.clear()
             val f = logFile ?: return
             runCatching {
                 File(f.parentFile, "limio_prev.log").delete()
                 lastCrashFile?.delete()
                 f.writeText("")
             }
-            info("LOG", "Diagnostic log cleared by user")
+        }
+        appendLine("INFO", "LOG", "Diagnostic log cleared by user", null, forceSync = true)
+    }
+
+    private fun formatLogEntry(level: String, area: String, message: String, throwable: Throwable?): String {
+        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+        val sb = StringBuilder(message.length + 64)
+            .append(ts)
+            .append(" [").append(level).append("] ")
+            .append('[').append(area).append("] ")
+            .append(message)
+            .append('\n')
+        if (throwable != null) {
+            val sw = StringWriter()
+            throwable.printStackTrace(PrintWriter(sw))
+            sb.append(sw.toString()).append('\n')
+        }
+        return sb.toString()
+    }
+
+    private fun appendLine(
+        level: String,
+        area: String,
+        message: String,
+        throwable: Throwable?,
+        forceSync: Boolean = false
+    ) {
+        if (logFile == null) return
+        val entry = formatLogEntry(level, area, message, throwable)
+        pendingLines.offer(entry)
+        if (forceSync) {
+            flushPendingSync()
+        } else {
+            scheduleAsyncDrain()
         }
     }
 
-    private fun appendLine(level: String, area: String, message: String, throwable: Throwable?) {
-        val target = logFile ?: return
-        synchronized(lock) {
+    private fun scheduleAsyncDrain() {
+        if (drainScheduled.compareAndSet(false, true)) {
             runCatching {
+                writerExecutor.execute {
+                    try {
+                        flushPendingSync()
+                    } finally {
+                        drainScheduled.set(false)
+                        if (pendingLines.isNotEmpty()) {
+                            scheduleAsyncDrain()
+                        }
+                    }
+                }
+            }.onFailure {
+                drainScheduled.set(false)
+            }
+        }
+    }
+
+    internal fun flushPendingSync() {
+        val target = logFile ?: return
+        if (pendingLines.isEmpty()) return
+        synchronized(fileWriteLock) {
+            if (pendingLines.isEmpty()) return
+            runCatching {
+                val batch = StringBuilder()
+                while (true) {
+                    val line = pendingLines.poll() ?: break
+                    batch.append(line)
+                    if (batch.length >= 65_536) break
+                }
+                if (batch.isEmpty()) return@runCatching
                 if (target.exists() && target.length() > MAX_LOG_BYTES) {
                     val prev = File(target.parentFile, "limio_prev.log")
                     if (prev.exists()) prev.delete()
                     target.renameTo(prev)
                 }
-                val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-                val sb = StringBuilder()
-                    .append(ts)
-                    .append(" [").append(level).append("] ")
-                    .append('[').append(area).append("] ")
-                    .append(message)
-                    .append('\n')
-                if (throwable != null) {
-                    val sw = StringWriter()
-                    throwable.printStackTrace(PrintWriter(sw))
-                    sb.append(sw.toString()).append('\n')
-                }
-                target.appendText(sb.toString())
+                target.appendText(batch.toString())
             }
         }
     }

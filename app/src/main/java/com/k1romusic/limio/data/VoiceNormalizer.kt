@@ -58,6 +58,15 @@ object VoiceNormalizer {
         "1xbet", "1xstavka", "melbet", "mostbet", "fonbet", "betboom", "betwinner",
         "winline", "parimatch", "pin-up", "pinup", "dragon money", "joycasino", "azino"
     )
+    private val CAMRIP_REGEX = Regex("\\b(camrip|cam|ts|telesync|tc|telecine|hdcam|звук с ts|line audio|экранк)\\b")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val DUB_WORD_REGEX = Regex("\\bdub\\b")
+    private val MVO_REGEX = Regex("\\b(mvo|многоголос)")
+    private val DVO_REGEX = Regex("\\b(dvo|двухголос)")
+    private val AVO_REGEX = Regex("\\b(avo|авторск)")
+    private val SUB_REGEX = Regex("\\b(sub|субтитр)")
+    private val DTS_WORD_REGEX = Regex("\\bdts\\b")
+    private val HDR_BADGE_REGEX = Regex("""\b(?:dovi|dv|hdr(?:10\+?)?|hlg)\b""")
 
     fun isJunkVoiceTrack(raw: String): Boolean {
         val clean = raw.trim().lowercase(Locale.ROOT)
@@ -72,8 +81,7 @@ object VoiceNormalizer {
         val lower = titleOrLabel.lowercase(Locale.ROOT)
         val voicesLower = rawVoices.map { it.lowercase(Locale.ROOT) }
 
-        val isCamRip = Regex("\\b(camrip|cam|ts|telesync|tc|telecine|hdcam|звук с ts|line audio|экранк)\\b")
-            .containsMatchIn(lower)
+        val isCamRip = CAMRIP_REGEX.containsMatchIn(lower)
 
         val hasSponsorInTitle = AD_SPONSOR_PATTERNS.any { lower.contains(it) } ||
             (lower.contains("реклам") && !lower.contains("без реклам"))
@@ -109,7 +117,7 @@ object VoiceNormalizer {
             }
         }
         return trimmed
-            .replace(Regex("\\s+"), " ")
+            .replace(WHITESPACE_REGEX, " ")
             .replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
     }
 
@@ -123,7 +131,7 @@ object VoiceNormalizer {
         val lowerTitle = releaseTitle.lowercase(Locale.ROOT)
         for (rule in STUDIO_RULES) {
             if (rule.patterns.any { p ->
-                    if (p == "dub") Regex("\\bdub\\b").containsMatchIn(lowerTitle)
+                    if (p == "dub") DUB_WORD_REGEX.containsMatchIn(lowerTitle)
                     else lowerTitle.contains(p)
                 }
             ) {
@@ -132,10 +140,10 @@ object VoiceNormalizer {
         }
         if (found.isEmpty()) {
             when {
-                Regex("\\b(mvo|многоголос)").containsMatchIn(lowerTitle) -> found.add("Многоголосая озвучка")
-                Regex("\\b(dvo|двухголос)").containsMatchIn(lowerTitle) -> found.add("Двухголосая озвучка")
-                Regex("\\b(avo|авторск)").containsMatchIn(lowerTitle) -> found.add("Авторская озвучка")
-                Regex("\\b(sub|субтитр)").containsMatchIn(lowerTitle) -> found.add("Русские субтитры")
+                MVO_REGEX.containsMatchIn(lowerTitle) -> found.add("Многоголосая озвучка")
+                DVO_REGEX.containsMatchIn(lowerTitle) -> found.add("Двухголосая озвучка")
+                AVO_REGEX.containsMatchIn(lowerTitle) -> found.add("Авторская озвучка")
+                SUB_REGEX.containsMatchIn(lowerTitle) -> found.add("Русские субтитры")
                 lowerTitle.contains("rus") || lowerTitle.contains("лицензия") -> found.add("Дубляж")
             }
         }
@@ -150,7 +158,7 @@ object VoiceNormalizer {
         return when {
             lower.contains("atmos") -> "Объёмный звук Dolby Atmos"
             lower.contains("truehd") || lower.contains("dts-hd") || lower.contains("dtshd") -> "Кинотеатральный звук 7.1 / 5.1"
-            Regex("\\bdts\\b").containsMatchIn(lower) ||
+            DTS_WORD_REGEX.containsMatchIn(lower) ||
                 lower.contains("e-ac-3") || lower.contains("eac3") ||
                 lower.contains("dd+") || lower.contains("ddp") ||
                 lower.contains("ac-3") || lower.contains("ac3") ||
@@ -169,7 +177,7 @@ object VoiceNormalizer {
         val vt = videoType.lowercase(Locale.ROOT)
         val isHdr = vt.contains("dolby") || vt == "hdr" ||
             lower.contains("dolby vision") ||
-            Regex("""\b(?:dovi|dv|hdr(?:10\+?)?|hlg)\b""").containsMatchIn(lower)
+            HDR_BADGE_REGEX.containsMatchIn(lower)
 
         return when {
             qualityInt >= 2160 || lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") ->

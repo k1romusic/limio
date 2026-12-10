@@ -552,6 +552,9 @@ class CatalogRepository {
         )
 
         synchronized(detailsCache) {
+            if (detailsCache.size >= 80 && !detailsCache.containsKey(cacheKey)) {
+                detailsCache.keys.firstOrNull()?.let { detailsCache.remove(it) }
+            }
             detailsCache[cacheKey] = details
         }
         details
@@ -631,6 +634,9 @@ class CatalogRepository {
             credits = sortedCredits
         ).also { built ->
             synchronized(personCache) {
+                if (personCache.size >= 40 && !personCache.containsKey(personId)) {
+                    personCache.keys.firstOrNull()?.let { personCache.remove(it) }
+                }
                 personCache[personId] = built
             }
         }
@@ -646,17 +652,23 @@ class CatalogRepository {
 
     private fun parseMediaCards(arr: JSONArray?, fallbackType: String, defaultBadge: String): List<MediaCard> {
         if (arr == null) return emptyList()
+        val today = LocalDate.now().toString()
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val mType = o.optString("media_type").ifBlank { fallbackType }
                 if (mType != "movie" && mType != "tv") continue
-                parseSingleCard(o, mType, defaultBadge)?.let { add(it) }
+                parseSingleCard(o, mType, defaultBadge, today)?.let { add(it) }
             }
         }
     }
 
-    private fun parseSingleCard(o: JSONObject, mediaType: String, defaultBadge: String): MediaCard? {
+    private fun parseSingleCard(
+        o: JSONObject,
+        mediaType: String,
+        defaultBadge: String,
+        today: String = LocalDate.now().toString()
+    ): MediaCard? {
         val id = o.optInt("id", 0)
         if (id <= 0) return null
         val title = if (mediaType == "tv") {
@@ -671,7 +683,6 @@ class CatalogRepository {
 
         val orig = if (mediaType == "tv") o.optString("original_name") else o.optString("original_title")
         val relDate = if (mediaType == "tv") o.optString("first_air_date") else o.optString("release_date")
-        val today = LocalDate.now().toString()
         val computedBadge = when {
             relDate.isNotBlank() && relDate > today -> "СКОРО · ${relDate.substring(5).replace('-', '.')}"
             defaultBadge.isNotBlank() -> defaultBadge
