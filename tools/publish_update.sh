@@ -173,7 +173,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 fi
 
 # 4. Дополнительная прямая синхронизация GitHub Releases (если активна сессия gh CLI)
-if gh auth status >/dev/null 2>&1;
+if gh auth status >/dev/null 2>&1; then
 
   if gh release view "v${VER_NAME}" --repo k1romusic/limio-updates >/dev/null 2>&1; then
     gh release upload "v${VER_NAME}" "$APK_PATH" "tools/version.json" "tools/remote_config.json" --clobber --repo k1romusic/limio-updates
