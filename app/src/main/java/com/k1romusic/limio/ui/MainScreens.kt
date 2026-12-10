@@ -164,9 +164,6 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
     val context = LocalContext.current
 
     var curtainOpen by rememberSaveable { mutableStateOf(false) }
-    // State holder NOT read in LimioBrowseRoot composition -> ZERO root recompositions on scroll start/stop!
-    val isCatalogScrollingState = remember { mutableStateOf(false) }
-    val setCatalogScrolling: (Boolean) -> Unit = remember { { scrolling -> isCatalogScrollingState.value = scrolling } }
     val curtainProgressState = animateFloatAsState(
         targetValue = if (curtainOpen) 1f else 0f,
         animationSpec = if (fluidMotion) {
@@ -176,12 +173,6 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
         },
         label = "curtainSlide"
     )
-    val isCurtainAnimating by remember {
-        derivedStateOf {
-            val p = curtainProgressState.value
-            p > 0.005f && p < 0.995f
-        }
-    }
     val showCurtainScrim by remember {
         derivedStateOf { curtainOpen || curtainProgressState.value > 0.01f }
     }
@@ -377,7 +368,6 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                             resumeStageFocus = resumeStageFocus,
                             curtainOpen = curtainOpen,
                             needsFallbackAnchor = !stageChildHasFocus,
-                            onScrollingChanged = setCatalogScrolling,
                             onManageHistoryEntry = { historyActionTarget = it },
                             onRequestClearAllHistory = { confirmClearAllHistory = true }
                         )
@@ -388,7 +378,6 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                             resumeStageFocus = resumeStageFocus,
                             curtainOpen = curtainOpen,
                             needsFallbackAnchor = !stageChildHasFocus,
-                            onScrollingChanged = setCatalogScrolling,
                             onManageHistoryEntry = { historyActionTarget = it }
                         )
                     }
@@ -396,11 +385,9 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             }
         }
 
-        // Subtle 60/120 fps Seasonal/Ambient Atmosphere (pauses during curtain slide AND list scroll via zero-recomp provider!)
+        // Continuous 60 FPS GPU-sprite Seasonal/Ambient Atmosphere (zero recompositions, never freezes on scroll!)
         AmbientAtmosphereOverlay(
-            theme = atmosphereTheme,
-            paused = isCurtainAnimating || anyModalOpen,
-            isPausedProvider = { isCatalogScrollingState.value }
+            theme = atmosphereTheme
         )
 
         // Draw-phase backdrop scrim (0 offscreen alpha layers, 0 recompositions during fade!)
@@ -1155,7 +1142,6 @@ private fun CatalogShelvesPane(
     resumeStageFocus: FocusRequester,
     curtainOpen: Boolean = false,
     needsFallbackAnchor: Boolean = true,
-    onScrollingChanged: (Boolean) -> Unit = {},
     onManageHistoryEntry: (com.k1romusic.limio.model.WatchHistoryEntry) -> Unit
 ) {
     val palette = LocalGlassPalette.current
@@ -1185,10 +1171,6 @@ private fun CatalogShelvesPane(
         if (anyShelfScrolling) {
             LimioImageCache.notifyScrollActivity()
         }
-        onScrollingChanged(anyShelfScrolling)
-    }
-    DisposableEffect(section) {
-        onDispose { onScrollingChanged(false) }
     }
 
     // Background poster pre-warmer for BOTH shelves AND filtered movie grids: decodes & GPU-prepares
@@ -2344,7 +2326,6 @@ private fun LibraryPane(
     resumeStageFocus: FocusRequester,
     curtainOpen: Boolean = false,
     needsFallbackAnchor: Boolean = true,
-    onScrollingChanged: (Boolean) -> Unit = {},
     onManageHistoryEntry: (com.k1romusic.limio.model.WatchHistoryEntry) -> Unit,
     onRequestClearAllHistory: () -> Unit
 ) {
@@ -2370,10 +2351,9 @@ private fun LibraryPane(
     var topRegionFocusTick by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(anyLibScrolling) {
-        onScrollingChanged(anyLibScrolling)
-    }
-    DisposableEffect(Unit) {
-        onDispose { onScrollingChanged(false) }
+        if (anyLibScrolling) {
+            LimioImageCache.notifyScrollActivity()
+        }
     }
 
     LaunchedEffect(curtainOpen) {

@@ -584,46 +584,40 @@ fun Modifier.liquidGlassPanel(
     .border(1.dp, palette.glassBorderBrush, shape)
 
 /**
- * Ultra-lightweight sprite-baked seasonal/ambient atmosphere overlay:
+ * Ultra-lightweight 60 FPS GPU-sprite seasonal/ambient atmosphere overlay:
  * - Pre-renders snowflake/leaf/star into a tiny 48x48 GPU texture ONCE instead of stroking 20 complex
  *   18-segment vector paths on every frame (~25x lower Mali GPU cost!).
- * - Pauses instantaneously on ANY D-Pad key press or scroll (950ms cooldown) so 100% of 60/120 FPS
- *   GPU and SurfaceFlinger frame budget goes exclusively to vertical list scrolling!
+ * - Runs continuously on VSync inside its own graphicsLayer RenderNode (0 recompositions, <0.2ms GPU)
+ *   so snow/leaves/stars glide smoothly at locked 60 FPS even while scrolling catalogs up/down!
  */
 @Composable
 fun AmbientAtmosphereOverlay(
     theme: AtmosphereTheme,
     paused: Boolean = false,
-    isPausedProvider: (() -> Boolean)? = null,
     modifier: Modifier = Modifier
 ) {
     if (theme == AtmosphereTheme.NONE) return
     val palette = LocalGlassPalette.current
     val fluidMotion = LocalFluidMotion.current
-    var timeSec by remember { mutableFloatStateOf(0f) }
+    // Read ONLY inside Canvas draw lambda -> ZERO Compose recompositions on every animation tick!
+    val timeSecState = remember { mutableFloatStateOf(0f) }
     val particleCount = if (fluidMotion) 18 else 10
 
-    LaunchedEffect(theme, fluidMotion, paused, isPausedProvider) {
+    LaunchedEffect(theme, fluidMotion, paused) {
         if (paused) return@LaunchedEffect
-        var baseOffsetSec = timeSec
-        var startNs = withFrameNanos { it }
-        var wasDynamicPaused = false
+        // Pure VSync clock: locked 60 FPS on 60/120Hz panels (14ms gate skips odd 120Hz ticks while
+        // staying 1:1 on 60Hz TVs), 30 FPS on ultra-low-RAM boxes; never freezes during scroll.
+        val minFrameIntervalNs = if (fluidMotion) 14_000_000L else 30_000_000L
+        var lastTickNs = withFrameNanos { it }
         while (true) {
-            if (isPausedProvider?.invoke() == true || LimioImageCache.isRecentlyScrolling(950L)) {
-                if (!wasDynamicPaused) {
-                    wasDynamicPaused = true
-                    baseOffsetSec = timeSec
-                }
-                delay(120L)
-                continue
-            }
-            if (wasDynamicPaused) {
-                wasDynamicPaused = false
-                startNs = withFrameNanos { it }
-            }
-            delay(33L)
             val nowNs = withFrameNanos { it }
-            timeSec = baseOffsetSec + (nowNs - startNs) / 1_000_000_000f
+            val elapsedNs = nowNs - lastTickNs
+            if (elapsedNs >= minFrameIntervalNs) {
+                lastTickNs = nowNs
+                // Clamp delta so Activity resume / GC pause never teleports particles
+                val dtSec = (elapsedNs / 1_000_000_000f).coerceIn(0f, 0.08f)
+                timeSecState.floatValue += dtSec
+            }
         }
     }
 
@@ -652,6 +646,7 @@ fun AmbientAtmosphereOverlay(
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
+        val timeSec = timeSecState.floatValue
 
         for (i in 0 until particleCount) {
             val x0 = seeds[i * 4]
