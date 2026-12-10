@@ -20,8 +20,8 @@ object LimioRemoteConfig {
 
     val CONFIG_URLS = listOf(
         "https://31-187-64-184.sslip.io:8443/limio/remote_config.json",
-        "https://github.com/k1romusic/limio-updates/releases/latest/download/remote_config.json",
-        "https://raw.githubusercontent.com/k1romusic/limio-updates/main/remote_config.json"
+        "https://raw.githubusercontent.com/k1romusic/limio-updates/main/remote_config.json",
+        "https://github.com/k1romusic/limio-updates/releases/latest/download/remote_config.json"
     )
 
     @Volatile

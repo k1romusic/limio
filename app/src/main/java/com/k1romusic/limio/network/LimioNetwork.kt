@@ -22,8 +22,11 @@ object LimioNetwork {
         "themoviedb.org",
         "tmdb.org",
         "imagetmdb.com",
-        "githubusercontent.com"
+        "githubusercontent.com",
+        "github.com",
+        "sslip.io"
     )
+    private val SSLIP_IPV4_REGEX = Regex("""^(?:[a-z0-9-]+\.)?(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})\.sslip\.io$""", RegexOption.IGNORE_CASE)
     private val DOH_PROVIDERS = listOf(
         "https://cloudflare-dns.com/dns-query",
         "https://dns.google/resolve"
@@ -39,6 +42,20 @@ object LimioNetwork {
             .build()
     }
 
+    internal fun resolveDirectSslipIpv4(hostname: String): InetAddress? {
+        val sslipMatch = SSLIP_IPV4_REGEX.find(hostname) ?: return null
+        val octets = (1..4).mapNotNull { idx ->
+            sslipMatch.groupValues[idx].toIntOrNull()?.takeIf { it in 0..255 }
+        }
+        if (octets.size != 4) return null
+        return runCatching {
+            InetAddress.getByAddress(
+                hostname,
+                byteArrayOf(octets[0].toByte(), octets[1].toByte(), octets[2].toByte(), octets[3].toByte())
+            )
+        }.getOrNull()
+    }
+
     private val smartDns: Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             synchronized(dnsCache) {
@@ -46,6 +63,14 @@ object LimioNetwork {
                 if (cached != null && System.currentTimeMillis() - cached.second < DNS_TTL_MS) {
                     return cached.first
                 }
+            }
+
+            // Direct 0ms in-memory IPv4 resolution for *.sslip.io (bypasses router DNS-rebinding filters while preserving TLS SNI!)
+            val sslipAddr = resolveDirectSslipIpv4(hostname)
+            if (sslipAddr != null) {
+                val directList = listOf(sslipAddr)
+                synchronized(dnsCache) { dnsCache[hostname] = directList to System.currentTimeMillis() }
+                return directList
             }
 
             val mustUseDoh = FORCE_DOH_DOMAINS.any { hostname == it || hostname.endsWith(".$it") }

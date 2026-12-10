@@ -90,7 +90,80 @@ if [ "$VPS_AVAILABLE" = "1" ]; then
   echo "✅ Опубликовано на основном HTTPS OTA-сервере: ${VPS_BASE_URL}/version.json"
 fi
 
-# 2. Резервная синхронизация с GitHub (если активна сессия gh)
+# 2. Публикация в резервную витрину GitHub k1romusic/limio-updates по SSH-ключу (стандартный HTTPS порт 443 + DoH без зависимости от gh OAuth!)
+GH_RAW_APK_URL="https://raw.githubusercontent.com/k1romusic/limio-updates/main/${APK_NAME}"
+if ssh -o BatchMode=yes -o ConnectTimeout=6 -T git@github.com 2>&1 | grep -qi "successfully authenticated"; then
+  UPD_STAGE="$(mktemp -d)"
+  python3 - "$VER_CODE" "$VER_NAME" "$GH_RAW_APK_URL" "$SHA256" "$SIZE_BYTES" "$NOTES" "$UPD_STAGE/version.json" <<'PYGH'
+import json, sys
+code = int(sys.argv[1])
+name = sys.argv[2]
+url = sys.argv[3]
+sha = sys.argv[4]
+size = int(sys.argv[5])
+notes = [x.strip() for x in sys.argv[6].split(";") if x.strip()]
+out_path = sys.argv[7]
+manifest = {
+    "versionCode": code,
+    "versionName": name,
+    "apkUrl": url,
+    "sha256": sha,
+    "apkSizeBytes": size,
+    "mandatory": False,
+    "changelog": notes
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PYGH
+  cp -f "tools/remote_config.json" "$UPD_STAGE/remote_config.json"
+  cp -f "$APK_PATH" "$UPD_STAGE/${APK_NAME}"
+  printf "# LIMIO OTA Updates\n\nLatest release: **LIMIO v%s** (code %s)\n" "$VER_NAME" "$VER_CODE" > "$UPD_STAGE/README.md"
+  mkdir -p "$UPD_STAGE/.github/workflows"
+  cat <<'YML' > "$UPD_STAGE/.github/workflows/publish-release.yml"
+name: Sync Latest OTA Release
+
+on:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create or Update Latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER_NAME=$(python3 -c 'import json; print(json.load(open("version.json"))["versionName"])')
+          APK_FILE="LIMIO_v${VER_NAME}.apk"
+          if gh release view "v${VER_NAME}" >/dev/null 2>&1; then
+            gh release upload "v${VER_NAME}" "$APK_FILE" version.json remote_config.json --clobber
+            gh release edit "v${VER_NAME}" --latest
+          else
+            gh release create "v${VER_NAME}" "$APK_FILE" version.json remote_config.json \
+              --title "LIMIO v${VER_NAME}" \
+              --notes "Automatic OTA sync for LIMIO v${VER_NAME}" \
+              --latest
+          fi
+YML
+  (
+    cd "$UPD_STAGE"
+    git init -q -b main
+    git config user.name "k1romusic"
+    git config user.email "k1romusic@users.noreply.github.com"
+    git add README.md version.json remote_config.json "${APK_NAME}" .github/workflows/publish-release.yml
+    git commit -q -m "Publish LIMIO v${VER_NAME} (code ${VER_CODE})"
+    git push -f -q git@github.com:k1romusic/limio-updates.git main
+  ) && echo "✅ Синхронизирована резервная HTTPS-витрина (порт 443 + DoH + GitHub Release): https://raw.githubusercontent.com/k1romusic/limio-updates/main/version.json"
+  mv "$UPD_STAGE" "$HOME/.Trash/limio_upd_stage_$(date +%s)" 2>/dev/null || true
+fi
+
+# 3. Дополнительная синхронизация GitHub Releases (если активна сессия gh CLI)
 if gh auth status >/dev/null 2>&1; then
   if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git add -A
@@ -108,24 +181,7 @@ if gh auth status >/dev/null 2>&1; then
       --title "LIMIO v${VER_NAME}" \
       --notes "$NOTES"
   fi
-
-  for fname in version.json remote_config.json; do
-    EXISTING_SHA=$(gh api "repos/k1romusic/limio-updates/contents/${fname}" --jq '.sha' 2>/dev/null || true)
-    B64_CONTENT=$(base64 -i "tools/${fname}" | tr -d '\n')
-    if [ -n "$EXISTING_SHA" ]; then
-      gh api --method PUT "repos/k1romusic/limio-updates/contents/${fname}" \
-        -f message="Update ${fname} for v${VER_NAME}" \
-        -f content="$B64_CONTENT" \
-        -f sha="$EXISTING_SHA" >/dev/null
-    else
-      gh api --method PUT "repos/k1romusic/limio-updates/contents/${fname}" \
-        -f message="Add ${fname} for v${VER_NAME}" \
-        -f content="$B64_CONTENT" >/dev/null
-    fi
-  done
-  echo "✅ Резервная витрина GitHub k1romusic/limio-updates синхронизирована"
-else
-  echo "ℹ️ Сессия GitHub CLI (gh) сейчас не активна — обновление уже раздаётся со скоростного основного HTTPS-сервера."
+  echo "✅ GitHub Releases k1romusic/limio-updates синхронизированы"
 fi
 
 # Чистим временные сборочные кэши в Корзину

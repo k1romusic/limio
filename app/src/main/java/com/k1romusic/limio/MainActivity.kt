@@ -145,6 +145,7 @@ class MainActivity : ComponentActivity() {
         com.k1romusic.limio.util.LimioLogger.setForegroundState(true)
         if (vm.currentRoute.value !is ScreenRoute.Player) {
             TvCapabilitiesDetector.ensureFluidUiDisplayMode(this)
+            vm.checkUpdatesOnResumeIfStale()
         }
         vm.updateManager.onActivityResumed(this)
     }

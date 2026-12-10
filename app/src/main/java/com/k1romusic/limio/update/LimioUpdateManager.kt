@@ -98,8 +98,8 @@ class LimioUpdateManager(private val appContext: Context) {
 
         val VERSION_MANIFEST_URLS = listOf(
             "https://31-187-64-184.sslip.io:8443/limio/version.json",
-            "https://github.com/k1romusic/limio-updates/releases/latest/download/version.json",
-            "https://raw.githubusercontent.com/k1romusic/limio-updates/main/version.json"
+            "https://raw.githubusercontent.com/k1romusic/limio-updates/main/version.json",
+            "https://github.com/k1romusic/limio-updates/releases/latest/download/version.json"
         )
 
         @Volatile
@@ -123,6 +123,15 @@ class LimioUpdateManager(private val appContext: Context) {
     val state: StateFlow<UpdateUiState> = _state.asStateFlow()
 
     private var downloadedApkFile: File? = null
+    @Volatile
+    private var lastAutoCheckAtMs: Long = 0L
+
+    fun shouldAutoCheckOnResume(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return !_state.value.isChecking &&
+            !_state.value.isDownloading &&
+            !_state.value.isInstallingSession &&
+            (nowMs - lastAutoCheckAtMs >= 60_000L)
+    }
 
     init {
         activeInstance = this
@@ -162,6 +171,7 @@ class LimioUpdateManager(private val appContext: Context) {
         }
         val currentCode = installedVersionCode(appContext)
         val currentName = installedVersionName(appContext)
+        lastAutoCheckAtMs = System.currentTimeMillis()
 
         _state.value = _state.value.copy(
             isChecking = true,
@@ -174,8 +184,12 @@ class LimioUpdateManager(private val appContext: Context) {
             val sep = if (url.contains("?")) "&" else "?"
             val bustUrl = "${url}${sep}t=${System.currentTimeMillis() / 15_000L}"
             val raw = LimioNetwork.getString(bustUrl) ?: continue
-            parsedRelease = parseVersionManifest(raw)
-            if (parsedRelease != null) break
+            val candidate = parseVersionManifest(raw) ?: continue
+            if (parsedRelease == null || candidate.versionCode > parsedRelease.versionCode) {
+                parsedRelease = candidate
+            }
+            // Only stop early once we find a manifest genuinely newer than installed currentCode!
+            if (candidate.versionCode > currentCode) break
         }
 
         if (parsedRelease == null) {
@@ -254,62 +268,89 @@ class LimioUpdateManager(private val appContext: Context) {
         )
 
         val resultFile = withContext(Dispatchers.IO) {
-            runCatching {
-                val updatesDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
-                updatesDir.listFiles()?.forEach { runCatching { it.delete() } }
-                val targetFile = File(updatesDir, "LIMIO_v${rel.versionName}.apk")
+            val apkName = "LIMIO_v${rel.versionName}.apk"
+            val candidateApkUrls = listOf(
+                rel.apkUrl,
+                "https://31-187-64-184.sslip.io:8443/limio/$apkName",
+                "https://raw.githubusercontent.com/k1romusic/limio-updates/main/$apkName",
+                "https://github.com/k1romusic/limio-updates/releases/download/v${rel.versionName}/$apkName"
+            ).filter { it.startsWith("https://", ignoreCase = true) }.distinct()
 
-                val req = Request.Builder()
-                    .url(rel.apkUrl)
-                    .header("User-Agent", LimioNetwork.USER_AGENT)
-                    .build()
+            var downloadedOk: File? = null
+            var lastErr: Throwable? = null
 
-                LimioNetwork.streamHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IllegalStateException("HTTP ${resp.code}")
-                    }
-                    val body = resp.body ?: throw IllegalStateException("Пустой ответ сервера")
-                    val expectedBytes = body.contentLength().takeIf { it > 0L } ?: rel.apkSizeBytes
-                    val digest = MessageDigest.getInstance("SHA-256")
+            for (downloadUrl in candidateApkUrls) {
+                val attempt = runCatching {
+                    val updatesDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
+                    updatesDir.listFiles()?.forEach { runCatching { it.delete() } }
+                    val targetFile = File(updatesDir, apkName)
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(targetFile).use { output ->
-                            val buf = ByteArray(32 * 1024)
-                            var downloaded = 0L
-                            var lastEmitMs = 0L
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                output.write(buf, 0, read)
-                                digest.update(buf, 0, read)
-                                downloaded += read
+                    val req = Request.Builder()
+                        .url(downloadUrl)
+                        .header("User-Agent", LimioNetwork.USER_AGENT)
+                        .build()
 
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitMs >= 80L) {
-                                    lastEmitMs = now
-                                    val prog = if (expectedBytes > 0L) {
-                                        (downloaded.toFloat() / expectedBytes.toFloat()).coerceIn(0.02f, 0.99f)
-                                    } else 0.5f
-                                    _state.value = _state.value.copy(
-                                        downloadProgress = prog,
-                                        downloadedMb = downloaded / (1024f * 1024f),
-                                        totalMb = if (expectedBytes > 0L) expectedBytes / (1024f * 1024f) else 34f
-                                    )
+                    LimioNetwork.streamHttpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IllegalStateException("HTTP ${resp.code}")
+                        }
+                        val body = resp.body ?: throw IllegalStateException("Пустой ответ сервера")
+                        val expectedBytes = body.contentLength().takeIf { it > 0L } ?: rel.apkSizeBytes
+                        val digest = MessageDigest.getInstance("SHA-256")
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(targetFile).use { output ->
+                                val buf = ByteArray(32 * 1024)
+                                var downloaded = 0L
+                                var lastEmitMs = 0L
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    output.write(buf, 0, read)
+                                    digest.update(buf, 0, read)
+                                    downloaded += read
+
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmitMs >= 80L) {
+                                        lastEmitMs = now
+                                        val prog = if (expectedBytes > 0L) {
+                                            (downloaded.toFloat() / expectedBytes.toFloat()).coerceIn(0.02f, 0.99f)
+                                        } else 0.5f
+                                        _state.value = _state.value.copy(
+                                            downloadProgress = prog,
+                                            downloadedMb = downloaded / (1024f * 1024f),
+                                            totalMb = if (expectedBytes > 0L) expectedBytes / (1024f * 1024f) else 34f
+                                        )
+                                    }
                                 }
+                                output.flush()
                             }
-                            output.flush()
+                        }
+
+                        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (rel.sha256.isNotBlank() && !actualSha.equals(rel.sha256, ignoreCase = true)) {
+                            targetFile.delete()
+                            throw IllegalStateException("Контрольная сумма файла не совпала, попробуйте ещё раз.")
                         }
                     }
-
-                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (rel.sha256.isNotBlank() && !actualSha.equals(rel.sha256, ignoreCase = true)) {
-                        targetFile.delete()
-                        throw IllegalStateException("Контрольная сумма файла не совпала, попробуйте ещё раз.")
-                    }
+                    targetFile
+                }.onFailure { err ->
+                    lastErr = err
+                    LimioLogger.warn("OTA", "Mirror download failed ($downloadUrl): ${err.message}")
                 }
-                targetFile
-            }.onFailure { err ->
-                LimioLogger.error("OTA", "Update download failed: ${err.message}", err)
+
+                if (attempt.isSuccess) {
+                    downloadedOk = attempt.getOrNull()
+                    break
+                }
+            }
+
+            if (downloadedOk != null) {
+                Result.success(downloadedOk)
+            } else {
+                val err = lastErr ?: IllegalStateException("Все зеркала недоступны")
+                LimioLogger.error("OTA", "Update download failed across all mirrors: ${err.message}", err)
+                Result.failure(err)
             }
         }
 

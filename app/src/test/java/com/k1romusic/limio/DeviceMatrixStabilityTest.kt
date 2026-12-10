@@ -189,6 +189,19 @@ class DeviceMatrixStabilityTest {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val verCode = LimioUpdateManager.installedVersionCode(app)
         assertNotNull(verCode)
+
+        // Verify 0ms direct in-memory sslip.io IPv4 resolution (bypasses router DNS-rebinding filters while preserving TLS SNI!)
+        val sslip = com.k1romusic.limio.network.LimioNetwork.resolveDirectSslipIpv4("31-187-64-184.sslip.io")
+        assertNotNull(sslip)
+        assertEquals("31.187.64.184", sslip!!.hostAddress)
+        assertEquals("31-187-64-184.sslip.io", sslip.hostName)
+        assertEquals(null, com.k1romusic.limio.network.LimioNetwork.resolveDirectSslipIpv4("999-1-1-1.sslip.io"))
+        assertEquals(null, com.k1romusic.limio.network.LimioNetwork.resolveDirectSslipIpv4("raw.githubusercontent.com"))
+
+        // Verify onResume auto-check readiness & manifest ordering (raw port-443 ahead of releases/latest)
+        val mgr = LimioUpdateManager(app)
+        assertTrue(mgr.shouldAutoCheckOnResume(nowMs = 120_000L))
+        assertTrue(LimioUpdateManager.VERSION_MANIFEST_URLS[1].contains("raw.githubusercontent.com"))
     }
 
     @Test

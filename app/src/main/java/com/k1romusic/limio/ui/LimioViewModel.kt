@@ -202,6 +202,14 @@ class LimioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun checkUpdatesOnResumeIfStale() {
+        if (updateManager.shouldAutoCheckOnResume()) {
+            viewModelScope.launch {
+                updateManager.checkForUpdates(silent = true, autoInstall = false)
+            }
+        }
+    }
+
     fun startOtaInstall(context: Context) {
         viewModelScope.launch {
             updateManager.downloadAndInstallUpdate(context)
