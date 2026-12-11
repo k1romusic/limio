@@ -515,8 +515,9 @@ class DeviceMatrixStabilityTest {
             assertTrue(manifests.all { it.endsWith("/version_lite.json") })
             assertEquals("com.k1romusic.limio.lite.OTA_INSTALL_STATUS", LimioUpdateManager.ACTION_OTA_INSTALL_STATUS)
             val app = ApplicationProvider.getApplicationContext<Application>()
-            assertTrue(LimioImageCache.effectiveMaxPixelDim(app, 640) <= 340)
-            assertTrue(LimioImageCache.effectiveMaxPixelDim(app, 960) <= 540)
+            // Lite decodes w342 posters at crisp 1:1 (420 * 1.35 = 567 >= 513px) while keeping RGB_565 compactness
+            assertEquals(420, LimioImageCache.effectiveMaxPixelDim(app, 760))
+            assertTrue(LimioImageCache.effectiveMaxPixelDim(app, 960) <= 640)
         } else {
             assertTrue(manifests.all { it.endsWith("/version.json") })
             val app = ApplicationProvider.getApplicationContext<Application>()

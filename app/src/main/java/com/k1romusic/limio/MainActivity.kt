@@ -217,6 +217,10 @@ class MainActivity : ComponentActivity() {
 
     private fun enableImmersiveCinemaWindow() {
         runCatching {
+            if (!BuildConfig.IS_LITE_EDITION) {
+                // Force full 32-bit RGBA_8888 UI surface on Standard edition for banding-free 4K gradients
+                window.setFormat(android.graphics.PixelFormat.RGBA_8888)
+            }
             WindowCompat.setDecorFitsSystemWindows(window, false)
             WindowInsetsControllerCompat(window, window.decorView).apply {
                 hide(WindowInsetsCompat.Type.systemBars())

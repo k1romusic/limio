@@ -112,8 +112,8 @@ object LimioImageCache {
         useHighColor32Bit = !lowRamProfile
 
         val targetKb = if (lowRamProfile) {
-            // 1 GB – 2 GB Lite TV boxes (including spoofed-4GB kernels): keep poster RAM cache lean (12 MB)
-            12 * 1024
+            // 1 GB sticks: 12 MB; 2 GB Lite TV boxes: 18 MB holds ~50 native 342x513 RGB_565 posters without flicker
+            if (totalRamMb >= 1750 && !am.isLowRamDevice) 18 * 1024 else 12 * 1024
         } else {
             // Modern 2GB..4GB+ TVs & 4K Smart TVs: 40..96 MB holds ~55–65 full-res 32-bit w500 posters in RAM
             // so vertical shelf scrolling stays razor-sharp at 60/120 FPS without dark placeholder flashes!
@@ -145,11 +145,12 @@ object LimioImageCache {
 
     fun effectiveMaxPixelDim(context: Context, requestedMaxDim: Int): Int {
         if (BuildConfig.IS_LITE_EDITION) {
-            // Lite 2 GB profile: compact RGB_565 textures cut GPU/RAM poster footprint by ~3x
+            // Lite 2 GB profile: decode w342 posters 1:1 (342x513, since 513 <= 420*1.35=567) in compact RGB_565
+            // (~350 KB/poster) and w1280 backdrops cleanly at 640x360 without crushing posters to 171x256!
             return when {
-                requestedMaxDim <= 520 -> requestedMaxDim.coerceAtMost(300)
-                requestedMaxDim <= 800 -> 340
-                else -> 540
+                requestedMaxDim <= 520 -> requestedMaxDim.coerceAtMost(380)
+                requestedMaxDim <= 800 -> 420
+                else -> 640
             }
         }
         // Standard edition: preserve full native resolution (zero 0.75x downscale on 1080p-UI 4K TVs!)
