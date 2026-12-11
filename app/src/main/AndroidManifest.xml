@@ -73,7 +73,7 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <action android:name="com.k1romusic.limio.OTA_INSTALL_STATUS" />
+                <action android:name="${applicationId}.OTA_INSTALL_STATUS" />
             </intent-filter>
         </receiver>
     </application>

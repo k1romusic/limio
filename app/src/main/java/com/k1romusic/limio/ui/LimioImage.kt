@@ -24,6 +24,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import com.k1romusic.limio.BuildConfig
 import com.k1romusic.limio.network.LimioNetwork
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -70,8 +71,8 @@ object LimioImageCache {
     fun isRecentlyScrolling(cooldownMs: Long = 550L): Boolean =
         (System.currentTimeMillis() - lastScrollInteractionMs) < cooldownMs
 
-    // Bounded decode concurrency: leaves CPU & memory bus headroom for 60/120 fps Compose UI on 4-core TV SoCs
-    private val decodeSemaphore = Semaphore(2)
+    // Bounded decode concurrency: 1 worker on Lite 2 GB boxes so JPEG decode never starves UI cores; 2 on standard TVs
+    private val decodeSemaphore = Semaphore(if (BuildConfig.IS_LITE_EDITION) 1 else 2)
 
     // Sticky live mirror + penalty box so dead/blocked TMDB mirrors never stall every poster by 2.5-4s
     @Volatile
@@ -98,8 +99,8 @@ object LimioImageCache {
         runCatching { am.getMemoryInfo(mi) }
         val totalRamMb = if (mi.totalMem > 0L) (mi.totalMem / (1024L * 1024L)).toInt() else 2048
 
-        val targetKb = if (am.isLowRamDevice || memClassMb <= 128 || totalRamMb <= 1550) {
-            // 1 GB – 1.5 GB TV sticks: keep poster cache lean (12 MB) per Android TV Low-RAM guidelines
+        val targetKb = if (BuildConfig.IS_LITE_EDITION || am.isLowRamDevice || memClassMb <= 128 || totalRamMb <= 1550) {
+            // 1 GB – 2 GB Lite TV boxes (including spoofed-4GB kernels): keep poster RAM cache lean (12 MB)
             12 * 1024
         } else {
             // Modern 2GB..4GB+ TVs & 4K Smart TVs: 32..68 MB holds ~300 RGB_565 posters in RAM so vertical
@@ -129,6 +130,14 @@ object LimioImageCache {
     }
 
     fun effectiveMaxPixelDim(context: Context, requestedMaxDim: Int): Int {
+        if (BuildConfig.IS_LITE_EDITION) {
+            // Lite 2 GB profile: compact RGB_565 textures cut GPU/RAM poster footprint by ~3x
+            return when {
+                requestedMaxDim <= 520 -> requestedMaxDim.coerceAtMost(300)
+                requestedMaxDim <= 800 -> 340
+                else -> 540
+            }
+        }
         val screenW = context.resources.displayMetrics.widthPixels
         return if (screenW in 1..2000 && requestedMaxDim in 420..800) {
             (requestedMaxDim * 0.75f).toInt().coerceAtLeast(360)
@@ -331,8 +340,10 @@ object LimioImageCache {
         writeCounter++
         if (writeCounter % 50 != 0) return
         val files = dir.listFiles() ?: return
-        if (files.size > 380) {
-            files.sortedBy { it.lastModified() }.take(files.size - 280).forEach {
+        val maxFiles = if (BuildConfig.IS_LITE_EDITION) 180 else 380
+        val keepFiles = if (BuildConfig.IS_LITE_EDITION) 120 else 280
+        if (files.size > maxFiles) {
+            files.sortedBy { it.lastModified() }.take(files.size - keepFiles).forEach {
                 runCatching { it.delete() }
             }
         }
@@ -376,8 +387,8 @@ fun LimioRemoteImage(
             }
             val res = LimioImageCache.loadBitmapDetailed(context.cacheDir, url, effectiveMaxDim)
             if (res != null) {
-                if (!res.fromNetwork || LimioImageCache.isRecentlyScrolling(400L)) {
-                    // Disk/RAM hit or active scroll: snap directly to 1f (ZERO mid-scroll fade redraws!)
+                if (BuildConfig.IS_LITE_EDITION || !res.fromNetwork || LimioImageCache.isRecentlyScrolling(400L)) {
+                    // Lite edition / disk hit / active scroll: snap directly to 1f (ZERO mid-scroll fade redraws!)
                     fadeAnim.snapTo(1f)
                     bitmap = res.bitmap
                 } else {

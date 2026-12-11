@@ -1,5 +1,6 @@
 package com.k1romusic.limio.data
 
+import com.k1romusic.limio.model.CatalogFilterCatalog
 import com.k1romusic.limio.model.CatalogRow
 import com.k1romusic.limio.model.CastMember
 import com.k1romusic.limio.model.EpisodeItem
@@ -101,156 +102,331 @@ class CatalogRepository {
         return null
     }
 
+    private data class ShelfSpec(
+        val id: String,
+        val title: String,
+        val endpoint: String,
+        val secondaryEndpoint: String = "",
+        val defaultType: String = "",
+        val badgeHint: String = "",
+        val strictNoveltyMovie: Boolean = false,
+        val strictNoveltySeries: Boolean = false,
+        val openSection: NavSection? = null,
+        val openPresetId: String = "all",
+        val openGenreId: String = ""
+    )
+
+    internal fun noveltyWindowStart(now: LocalDate): LocalDate =
+        if (now.monthValue >= 4) LocalDate.of(now.year, 1, 1) else now.minusMonths(4)
+
+    internal fun filterStrictNoveltyMovies(
+        cards: List<MediaCard>,
+        minYear: Int,
+        maxYear: Int
+    ): List<MediaCard> = cards.filter { card ->
+        val y = card.year.toIntOrNull() ?: return@filter false
+        y in minYear..maxYear
+    }
+
+    internal fun mergeStrictNoveltySeries(
+        premieredThisYear: List<MediaCard>,
+        airingNewSeason: List<MediaCard>,
+        minYear: Int,
+        maxYear: Int
+    ): List<MediaCard> {
+        val strictNew = premieredThisYear.filter { card ->
+            val y = card.year.toIntOrNull() ?: return@filter false
+            y in minYear..maxYear
+        }.map { card ->
+            if (card.badge.isBlank()) card.copy(badge = "НОВИНКА") else card
+        }
+        val returningSeasons = airingNewSeason.mapNotNull { card ->
+            val y = card.year.toIntOrNull() ?: return@mapNotNull null
+            if (y > maxYear) return@mapNotNull null
+            val badge = when {
+                card.badge.startsWith("СКОРО") -> card.badge
+                y >= minYear -> "НОВИНКА"
+                else -> "НОВЫЙ СЕЗОН"
+            }
+            card.copy(badge = badge)
+        }
+        return (strictNew + returningSeasons).distinctBy { it.mediaKey }
+    }
+
+    private fun buildYearQueryParams(
+        mediaType: String,
+        yearId: String,
+        today: String
+    ): String {
+        val opt = CatalogFilterCatalog.findYearOption(yearId) ?: return ""
+        val start = opt.startYear ?: return ""
+        val end = opt.endYear ?: start
+        val dateField = if (mediaType == "tv") "first_air_date" else "primary_release_date"
+        val startDate = "$start-01-01"
+        val endDate = if (end >= LocalDate.now().year) today else "$end-12-31"
+        return "&$dateField.gte=$startDate&$dateField.lte=$endDate"
+    }
+
     suspend fun loadSectionRows(
         section: NavSection,
         maxRows: Int = Int.MAX_VALUE
     ): List<CatalogRow> = withContext(Dispatchers.IO) {
         val now = LocalDate.now()
+        val curYear = now.year
         val today = now.toString()
-        val soonCap = now.plusDays(14).toString()
+        val noveltyStart = noveltyWindowStart(now).toString()
+        val minNoveltyYear = noveltyWindowStart(now).year
+        val recentSeasonStart = now.minusDays(75).toString()
 
-        val specs: List<Triple<String, String, String>> = when (section) {
+        val specs: List<ShelfSpec> = when (section) {
             NavSection.HOME -> listOf(
-                Triple("trending_all", "Сейчас смотрят", "/trending/all/week?page=1"),
-                Triple("popular_tv", "Популярные сериалы", "/tv/popular?page=1"),
-                Triple("popular_movies", "Главные фильмы", "/movie/popular?page=1"),
-                Triple("new_episodes", "Новые серии этой недели", "/tv/on_the_air?page=1"),
-                Triple("top_rated", "Золотой фонд кино", "/movie/top_rated?page=1")
-            )
-
-            NavSection.TRAILERS -> listOf(
-                Triple("tr_upcoming", "Трейлеры самых ожидаемых премьер", "/movie/upcoming?page=1"),
-                Triple("tr_now_movies", "Трейлеры новинок кино", "/movie/now_playing?page=1"),
-                Triple("tr_trend_tv", "Трейлеры главных сериалов", "/trending/tv/week?page=1"),
-                Triple("tr_pop_movies", "Трейлеры кассовых хитов", "/movie/popular?page=1")
-            )
-
-            NavSection.ANNOUNCEMENTS -> listOf(
-                Triple("airing_today", "Новые серии вышли сегодня", "/tv/airing_today?page=1"),
-                Triple("on_the_air", "Свежие сезоны в эфире", "/tv/on_the_air?page=1"),
-                Triple("now_playing", "Свежие кинорелизы", "/movie/now_playing?region=RU&page=1"),
-                Triple("upcoming_movies", "Скоро выходят (Анонсы)", "/movie/upcoming?page=1"),
-                Triple("upcoming_tv", "Ожидаемые сериалы года", "/discover/tv?sort_by=popularity.desc&first_air_date.gte=${now.minusMonths(2)}&page=1")
+                ShelfSpec(
+                    id = "home_mov_foreign_new",
+                    title = "Новинки зарубежного кино $curYear",
+                    endpoint = "/discover/movie?without_origin_country=RU&without_genres=16&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=15&page=1",
+                    defaultType = "movie",
+                    badgeHint = "НОВИНКА",
+                    strictNoveltyMovie = true,
+                    openSection = NavSection.MOVIES,
+                    openPresetId = "foreign_new"
+                ),
+                ShelfSpec(
+                    id = "home_mov_ru_new",
+                    title = "Новые российские фильмы $curYear",
+                    endpoint = "/discover/movie?with_origin_country=RU&without_genres=16&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=1",
+                    defaultType = "movie",
+                    badgeHint = "НОВИНКА",
+                    strictNoveltyMovie = true,
+                    openSection = NavSection.MOVIES,
+                    openPresetId = "ru_new"
+                ),
+                ShelfSpec(
+                    id = "home_tv_foreign_new",
+                    title = "Новые зарубежные сериалы $curYear",
+                    endpoint = "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=5&page=1",
+                    secondaryEndpoint = "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767&air_date.gte=$recentSeasonStart&air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=15&page=1",
+                    defaultType = "tv",
+                    strictNoveltySeries = true,
+                    openSection = NavSection.SERIES,
+                    openPresetId = "foreign_new"
+                ),
+                ShelfSpec(
+                    id = "home_tv_ru_new",
+                    title = "Новые российские сериалы $curYear",
+                    endpoint = "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=1",
+                    secondaryEndpoint = "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767&air_date.gte=$recentSeasonStart&air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=2&page=1",
+                    defaultType = "tv",
+                    strictNoveltySeries = true,
+                    openSection = NavSection.SERIES,
+                    openPresetId = "ru_new"
+                ),
+                ShelfSpec(
+                    id = "home_anim_new",
+                    title = "Новые мультфильмы и аниме $curYear",
+                    endpoint = "/discover/movie?with_genres=16&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=5&page=1",
+                    defaultType = "movie",
+                    badgeHint = "НОВИНКА",
+                    strictNoveltyMovie = true,
+                    openSection = NavSection.ANIMATION,
+                    openPresetId = "anim_new"
+                ),
+                ShelfSpec(
+                    id = "home_upcoming",
+                    title = "Скоро выходят (Премьеры)",
+                    endpoint = "/discover/movie?without_genres=16&primary_release_date.gte=${now.plusDays(1)}&primary_release_date.lte=${now.plusMonths(4)}&sort_by=popularity.desc&page=1",
+                    defaultType = "movie",
+                    badgeHint = "СКОРО"
+                ),
+                ShelfSpec(
+                    id = "home_top_movies",
+                    title = "Золотой фонд кино",
+                    endpoint = "/movie/top_rated?page=1",
+                    defaultType = "movie",
+                    openSection = NavSection.MOVIES,
+                    openPresetId = "top_rated"
+                )
             )
 
             NavSection.MOVIES -> listOf(
-                Triple("mov_trend", "Главные фильмы недели", "/trending/movie/week?page=1"),
-                Triple("mov_new", "Свежие новинки кино", "/movie/now_playing?page=1"),
-                Triple(
-                    "mov_ru_pop",
-                    "Популярные российские фильмы",
-                    "/discover/movie?with_origin_country=RU&without_genres=16&sort_by=popularity.desc&vote_count.gte=8&page=1"
+                ShelfSpec(
+                    id = "mov_new",
+                    title = "Новинки кино $curYear",
+                    endpoint = "/discover/movie?without_genres=16&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=10&page=1",
+                    defaultType = "movie",
+                    badgeHint = "НОВИНКА",
+                    strictNoveltyMovie = true,
+                    openSection = NavSection.MOVIES,
+                    openPresetId = "new_cinema"
                 ),
-                Triple(
-                    "mov_ru_new",
-                    "Новые российские фильмы",
-                    "/discover/movie?with_origin_country=RU&without_genres=16&primary_release_date.gte=${now.minusMonths(15)}&primary_release_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=2&page=1"
+                ShelfSpec(
+                    id = "mov_ru_new",
+                    title = "Новые российские фильмы $curYear",
+                    endpoint = "/discover/movie?with_origin_country=RU&without_genres=16&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=1",
+                    defaultType = "movie",
+                    badgeHint = "НОВИНКА",
+                    strictNoveltyMovie = true,
+                    openSection = NavSection.MOVIES,
+                    openPresetId = "ru_new"
                 ),
-                Triple(
-                    "mov_foreign_pop",
-                    "Популярные зарубежные фильмы",
-                    "/discover/movie?without_origin_country=RU&without_genres=16&sort_by=popularity.desc&vote_count.gte=40&page=1"
+                ShelfSpec(
+                    id = "mov_foreign_pop",
+                    title = "Популярные зарубежные фильмы",
+                    endpoint = "/discover/movie?without_origin_country=RU&without_genres=16&sort_by=popularity.desc&vote_count.gte=40&page=1",
+                    defaultType = "movie",
+                    openSection = NavSection.MOVIES,
+                    openPresetId = "popular"
                 ),
-                Triple(
-                    "mov_foreign_new",
-                    "Новые зарубежные фильмы",
-                    "/discover/movie?without_origin_country=RU&without_genres=16&primary_release_date.gte=${now.minusMonths(8)}&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=25&page=1"
+                ShelfSpec(
+                    id = "mov_ru_pop",
+                    title = "Популярные российские фильмы",
+                    endpoint = "/discover/movie?with_origin_country=RU&without_genres=16&sort_by=popularity.desc&vote_count.gte=8&page=1",
+                    defaultType = "movie",
+                    openSection = NavSection.MOVIES,
+                    openPresetId = "ru_popular"
                 ),
-                Triple("mov_top", "Золотой фонд кино (Высший рейтинг)", "/movie/top_rated?page=1"),
-                Triple("mov_scifi", "Фантастика и фэнтези", "/discover/movie?with_genres=878%7C14&without_genres=16&sort_by=popularity.desc&page=1"),
-                Triple("mov_action", "Боевики и приключения", "/discover/movie?with_genres=28%7C12&without_genres=16&sort_by=popularity.desc&page=1"),
-                Triple("mov_thriller", "Триллеры, детективы и криминал", "/discover/movie?with_genres=53%7C9648%7C80&without_genres=16&sort_by=popularity.desc&page=1"),
-                Triple("mov_comedy", "Комедии на вечер", "/discover/movie?with_genres=35&without_genres=16&sort_by=popularity.desc&page=1"),
-                Triple("mov_horror", "Ужасы и мистика", "/discover/movie?with_genres=27&without_genres=16&sort_by=popularity.desc&page=1"),
-                Triple("mov_drama", "Драмы и реальные истории", "/discover/movie?with_genres=18%7C36&without_genres=16&sort_by=popularity.desc&page=1")
+                ShelfSpec(
+                    id = "mov_top",
+                    title = "Золотой фонд кино (Высший рейтинг)",
+                    endpoint = "/movie/top_rated?page=1",
+                    defaultType = "movie",
+                    openSection = NavSection.MOVIES,
+                    openPresetId = "top_rated"
+                )
             )
 
             NavSection.SERIES -> listOf(
-                Triple("tv_trend", "Главные сериалы недели", "/trending/tv/week?page=1"),
-                Triple("tv_air", "Выходят новые серии", "/tv/on_the_air?page=1"),
-                Triple(
-                    "tv_ru_pop",
-                    "Популярные российские сериалы",
-                    "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767&sort_by=popularity.desc&vote_count.gte=3&page=1"
+                ShelfSpec(
+                    id = "tv_ru_new",
+                    title = "Новые российские сериалы $curYear",
+                    endpoint = "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=1",
+                    secondaryEndpoint = "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767&air_date.gte=$recentSeasonStart&air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=2&page=1",
+                    defaultType = "tv",
+                    strictNoveltySeries = true,
+                    openSection = NavSection.SERIES,
+                    openPresetId = "ru_new"
                 ),
-                Triple(
-                    "tv_ru_new",
-                    "Новые российские сериалы",
-                    "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767&first_air_date.gte=${now.minusMonths(14)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=1&page=1"
+                ShelfSpec(
+                    id = "tv_foreign_new",
+                    title = "Новые зарубежные сериалы и сезоны $curYear",
+                    endpoint = "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=5&page=1",
+                    secondaryEndpoint = "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767&air_date.gte=$recentSeasonStart&air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=15&page=1",
+                    defaultType = "tv",
+                    strictNoveltySeries = true,
+                    openSection = NavSection.SERIES,
+                    openPresetId = "foreign_new"
                 ),
-                Triple(
-                    "tv_foreign_pop",
-                    "Популярные зарубежные сериалы",
-                    "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767&sort_by=popularity.desc&vote_count.gte=25&page=1"
+                ShelfSpec(
+                    id = "tv_ru_pop",
+                    title = "Популярные российские сериалы",
+                    endpoint = "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767&sort_by=popularity.desc&vote_count.gte=3&page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.SERIES,
+                    openPresetId = "ru_popular"
                 ),
-                Triple(
-                    "tv_foreign_new",
-                    "Новые зарубежные сериалы",
-                    "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767&first_air_date.gte=${now.minusMonths(9)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=8&page=1"
+                ShelfSpec(
+                    id = "tv_foreign_pop",
+                    title = "Популярные зарубежные сериалы",
+                    endpoint = "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767&sort_by=popularity.desc&vote_count.gte=25&page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.SERIES,
+                    openPresetId = "foreign_popular"
                 ),
-                Triple("tv_top", "Высший рейтинг зрителей", "/tv/top_rated?page=1"),
-                Triple("tv_crime", "Детективы и криминал", "/discover/tv?with_genres=80%7C9648&without_genres=16,10764,10767&sort_by=popularity.desc&page=1"),
-                Triple("tv_scifi", "Фантастика, фэнтези и антиутопии", "/discover/tv?with_genres=10765&without_genres=16,10764,10767&sort_by=popularity.desc&page=1"),
-                Triple("tv_comedy", "Комедийные сериалы", "/discover/tv?with_genres=35&without_genres=16,10764,10767&sort_by=popularity.desc&page=1"),
-                Triple("tv_drama", "Захватывающие драмы", "/discover/tv?with_genres=18&without_genres=16,10764,10767&sort_by=popularity.desc&page=1"),
-                Triple("tv_action", "Боевики и приключения", "/discover/tv?with_genres=10759&without_genres=16,10764,10767&sort_by=popularity.desc&page=1")
+                ShelfSpec(
+                    id = "tv_doramas",
+                    title = "Дорамы (Корея, Китай, Япония)",
+                    endpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP&without_genres=16,10764,10767,99&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=1",
+                    secondaryEndpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=5&page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.SERIES,
+                    openPresetId = "doramas"
+                ),
+                ShelfSpec(
+                    id = "tv_shows",
+                    title = "Шоу, реалити и документальные",
+                    endpoint = "/discover/tv?with_genres=10764%7C10767%7C99&sort_by=popularity.desc&page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.SERIES,
+                    openPresetId = "shows"
+                ),
+                ShelfSpec(
+                    id = "tv_top",
+                    title = "Высший рейтинг зрителей",
+                    endpoint = "/tv/top_rated?page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.SERIES,
+                    openPresetId = "top_rated"
+                )
+            )
+
+            NavSection.ANIMATION -> listOf(
+                ShelfSpec(
+                    id = "anim_new",
+                    title = "Новинки мультфильмов и аниме $curYear",
+                    endpoint = "/discover/movie?with_genres=16&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=5&page=1",
+                    defaultType = "movie",
+                    badgeHint = "НОВИНКА",
+                    strictNoveltyMovie = true,
+                    openSection = NavSection.ANIMATION,
+                    openPresetId = "anim_new"
+                ),
+                ShelfSpec(
+                    id = "anim_movies",
+                    title = "Полнометражные мультфильмы",
+                    endpoint = "/discover/movie?with_genres=16&sort_by=popularity.desc&page=1",
+                    defaultType = "movie",
+                    openSection = NavSection.ANIMATION,
+                    openPresetId = "anim_movies"
+                ),
+                ShelfSpec(
+                    id = "anime_tv",
+                    title = "Популярное аниме",
+                    endpoint = "/discover/tv?with_genres=16&with_origin_country=JP&sort_by=popularity.desc&page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.ANIMATION,
+                    openPresetId = "anime"
+                ),
+                ShelfSpec(
+                    id = "anim_tv",
+                    title = "Мультсериалы для всей семьи",
+                    endpoint = "/discover/tv?with_genres=16&without_origin_country=JP&sort_by=popularity.desc&page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.ANIMATION,
+                    openPresetId = "anim_tv"
+                )
+            )
+
+            NavSection.TRAILERS -> listOf(
+                ShelfSpec("tr_upcoming", "Трейлеры самых ожидаемых премьер", "/movie/upcoming?page=1", defaultType = "movie"),
+                ShelfSpec("tr_now_movies", "Трейлеры новинок кино $curYear", "/discover/movie?without_genres=16&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today&sort_by=popularity.desc&page=1", defaultType = "movie", strictNoveltyMovie = true),
+                ShelfSpec("tr_trend_tv", "Трейлеры главных сериалов", "/trending/tv/week?page=1", defaultType = "tv")
+            )
+
+            NavSection.ANNOUNCEMENTS -> listOf(
+                ShelfSpec("airing_today", "Новые серии вышли сегодня", "/tv/airing_today?page=1", defaultType = "tv", badgeHint = "НОВЫЕ СЕРИИ"),
+                ShelfSpec("on_the_air", "Свежие сезоны в эфире", "/tv/on_the_air?page=1", defaultType = "tv", badgeHint = "НОВЫЙ СЕЗОН"),
+                ShelfSpec("upcoming_movies", "Скоро выходят (Анонсы)", "/movie/upcoming?page=1", defaultType = "movie", badgeHint = "СКОРО")
             )
 
             NavSection.DORAMAS -> listOf(
-                Triple(
-                    "dor_pop_all",
-                    "Главные дорамы сейчас",
-                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=5&page=1"
+                ShelfSpec(
+                    id = "dor_new_all",
+                    title = "Новые дорамы $curYear",
+                    endpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=1",
+                    secondaryEndpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&air_date.gte=$recentSeasonStart&air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=2&page=1",
+                    defaultType = "tv",
+                    strictNoveltySeries = true
                 ),
-                Triple(
-                    "dor_new_all",
-                    "Новые дорамы и свежие серии",
-                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&first_air_date.gte=${now.minusMonths(12)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=1&page=1"
-                ),
-                Triple(
-                    "dor_kr_pop",
-                    "Популярные корейские дорамы (K-Drama)",
-                    "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=5&page=1"
-                ),
-                Triple(
-                    "dor_kr_new",
-                    "Новые корейские дорамы",
-                    "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99&first_air_date.gte=${now.minusMonths(12)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=1&page=1"
-                ),
-                Triple(
-                    "dor_top",
-                    "Золотой фонд дорам (Высший рейтинг)",
-                    "/discover/tv?with_origin_country=KR%7CCN%7CJP&without_genres=16,10764,10767,99&sort_by=vote_average.desc&vote_count.gte=80&page=1"
-                ),
-                Triple(
-                    "dor_cn_jp",
-                    "Популярные китайские и японские дорамы",
-                    "/discover/tv?with_origin_country=CN%7CJP%7CTW&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=3&page=1"
-                ),
-                Triple(
-                    "dor_fantasy",
-                    "Фэнтези, мистика и перемещения во времени",
-                    "/discover/tv?with_origin_country=KR%7CCN%7CJP&with_genres=10765&without_genres=16,10764,10767,99&sort_by=popularity.desc&page=1"
-                ),
-                Triple(
-                    "dor_thriller",
-                    "Корейские триллеры, детективы и криминал",
-                    "/discover/tv?with_origin_country=KR%7CJP&with_genres=9648%7C80&without_genres=16,10764,10767,99&sort_by=popularity.desc&page=1"
+                ShelfSpec(
+                    id = "dor_pop_all",
+                    title = "Популярные дорамы",
+                    endpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=5&page=1",
+                    defaultType = "tv"
                 )
             )
 
             NavSection.SHOWS -> listOf(
-                Triple("show_reality", "Реалити и популярные ТВ-шоу", "/discover/tv?with_genres=10764&sort_by=popularity.desc&page=1"),
-                Triple("show_talk", "Ток-шоу, интервью и вечерние шоу", "/discover/tv?with_genres=10767&sort_by=popularity.desc&page=1"),
-                Triple("show_ru", "Русскоязычные шоу и проекты", "/discover/tv?with_origin_country=RU&with_genres=10764%7C10767%7C35&sort_by=popularity.desc&page=1"),
-                Triple("show_doc_tv", "Документальные сериалы и расследования", "/discover/tv?with_genres=99&sort_by=popularity.desc&page=1"),
-                Triple("show_doc_mov", "Документальные фильмы и стендап", "/discover/movie?with_genres=99&sort_by=popularity.desc&page=1")
-            )
-
-            NavSection.ANIMATION -> listOf(
-                Triple("anim_movies", "Полнометражные мультфильмы", "/discover/movie?with_genres=16&sort_by=popularity.desc&page=1"),
-                Triple("anime_tv", "Популярное аниме", "/discover/tv?with_genres=16&with_origin_country=JP&sort_by=popularity.desc&page=1"),
-                Triple("anim_tv", "Мультсериалы для всей семьи", "/discover/tv?with_genres=16&without_origin_country=JP&sort_by=popularity.desc&page=1")
+                ShelfSpec("show_reality", "Реалити и популярные ТВ-шоу", "/discover/tv?with_genres=10764&sort_by=popularity.desc&page=1", defaultType = "tv"),
+                ShelfSpec("show_doc_tv", "Документальные сериалы", "/discover/tv?with_genres=99&sort_by=popularity.desc&page=1", defaultType = "tv")
             )
 
             else -> emptyList()
@@ -259,21 +435,39 @@ class CatalogRepository {
         val activeSpecs = if (maxRows in 1 until specs.size) specs.take(maxRows) else specs
 
         coroutineScope {
-            activeSpecs.map { (id, rowTitle, endpoint) ->
+            activeSpecs.map { spec ->
                 async {
-                    val defaultType = when {
-                        endpoint.contains("/tv") || endpoint.contains("discover/tv") -> "tv"
-                        else -> "movie"
+                    val defaultType = spec.defaultType.ifBlank {
+                        if (spec.endpoint.contains("/tv") || spec.endpoint.contains("discover/tv")) "tv" else "movie"
                     }
-                    val badgeHint = when (id) {
-                        "airing_today", "new_episodes", "tv_air", "dor_new_all" -> "НОВЫЕ СЕРИИ"
-                        "tv_ru_new", "tv_foreign_new", "mov_new", "mov_ru_new", "mov_foreign_new", "dor_kr_new" -> "НОВИНКА"
-                        "upcoming_movies" -> "СКОРО"
-                        else -> ""
+                    val json1 = fetchApiJson(spec.endpoint)
+                    val primaryItems = parseMediaCards(json1?.optJSONArray("results"), defaultType, spec.badgeHint)
+                    val items = when {
+                        spec.strictNoveltyMovie -> filterStrictNoveltyMovies(primaryItems, minNoveltyYear, curYear)
+                        spec.strictNoveltySeries -> {
+                            val secondaryItems = if (spec.secondaryEndpoint.isNotBlank()) {
+                                val json2 = fetchApiJson(spec.secondaryEndpoint)
+                                parseMediaCards(json2?.optJSONArray("results"), defaultType, "")
+                            } else emptyList()
+                            mergeStrictNoveltySeries(primaryItems, secondaryItems, minNoveltyYear, curYear)
+                        }
+                        spec.secondaryEndpoint.isNotBlank() -> {
+                            val json2 = fetchApiJson(spec.secondaryEndpoint)
+                            val secondaryItems = parseMediaCards(json2?.optJSONArray("results"), defaultType, "")
+                            (primaryItems + secondaryItems).distinctBy { it.mediaKey }
+                        }
+                        else -> primaryItems
                     }
-                    val json = fetchApiJson(endpoint)
-                    val items = parseMediaCards(json?.optJSONArray("results"), defaultType, badgeHint)
-                    if (items.isNotEmpty()) CatalogRow(id, rowTitle, items) else null
+                    if (items.isNotEmpty()) {
+                        CatalogRow(
+                            id = spec.id,
+                            title = spec.title,
+                            items = items,
+                            openSection = spec.openSection,
+                            openPresetId = spec.openPresetId,
+                            openGenreId = spec.openGenreId
+                        )
+                    } else null
                 }
             }.awaitAll().filterNotNull()
         }
@@ -282,80 +476,122 @@ class CatalogRepository {
     suspend fun loadFilteredCatalogCards(
         section: NavSection,
         presetId: String,
-        genreId: String
+        genreId: String,
+        yearId: String = ""
     ): List<MediaCard> = withContext(Dispatchers.IO) {
         val now = LocalDate.now()
+        val curYear = now.year
         val today = now.toString()
-        val soonCap = now.plusDays(14).toString()
+        val noveltyStart = noveltyWindowStart(now).toString()
+        val minNoveltyYear = noveltyWindowStart(now).year
+        val recentSeasonStart = now.minusDays(75).toString()
         val genreParam = if (genreId.isNotBlank()) "&with_genres=$genreId" else ""
+        val hasExplicitYear = CatalogFilterCatalog.findYearOption(yearId) != null
 
-        val defaultType = if (section == NavSection.MOVIES) "movie" else "tv"
-        val badgeHint = when (presetId) {
-            "new_episodes" -> "НОВЫЕ СЕРИИ"
-            "ru_new", "foreign_new", "new_cinema", "new_doramas" -> "НОВИНКА"
-            else -> ""
+        val isAnimTvPreset = section == NavSection.ANIMATION && (presetId == "anime" || presetId == "anim_tv")
+        val defaultType = when {
+            section == NavSection.MOVIES -> "movie"
+            section == NavSection.ANIMATION && !isAnimTvPreset -> "movie"
+            else -> "tv"
+        }
+        val yearParam = buildYearQueryParams(defaultType, yearId, today)
+        val isNovelty = !hasExplicitYear && CatalogFilterCatalog.isNoveltyPreset(section, presetId)
+        val badgeHint = if (isNovelty) "НОВИНКА" else ""
+
+        // Series novelty presets merge brand-new current-year series + currently airing new seasons
+        if (section == NavSection.SERIES && isNovelty) {
+            val originParam = when (presetId) {
+                "ru_new" -> "&with_origin_country=RU"
+                "foreign_new" -> "&without_origin_country=RU,KR,CN,JP"
+                else -> ""
+            }
+            val minVotesNew = if (presetId == "ru_new") 1 else 4
+            val minVotesSeason = if (presetId == "ru_new") 1 else 10
+            val base = "/discover/tv?without_genres=16,10764,10767$originParam$genreParam&sort_by=popularity.desc"
+            val (newPremieres, activeSeasons) = coroutineScope {
+                val p1 = async {
+                    val a = fetchApiJson("$base&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&vote_count.gte=$minVotesNew&page=1")
+                    val b = fetchApiJson("$base&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&vote_count.gte=$minVotesNew&page=2")
+                    parseMediaCards(a?.optJSONArray("results"), "tv", "НОВИНКА") +
+                        parseMediaCards(b?.optJSONArray("results"), "tv", "НОВИНКА")
+                }
+                val p2 = async {
+                    val a = fetchApiJson("$base&air_date.gte=$recentSeasonStart&air_date.lte=$today&vote_count.gte=$minVotesSeason&page=1")
+                    parseMediaCards(a?.optJSONArray("results"), "tv", "")
+                }
+                p1.await() to p2.await()
+            }
+            return@withContext mergeStrictNoveltySeries(newPremieres, activeSeasons, minNoveltyYear, curYear)
         }
 
         fun endpointForPage(page: Int): String = when (section) {
-            NavSection.SERIES -> when (presetId) {
-                "new_episodes" -> if (genreId.isBlank()) {
-                    "/tv/on_the_air?page=$page"
-                } else {
-                    "/discover/tv?without_genres=16,10764,10767$genreParam&air_date.gte=${now.minusDays(21)}&air_date.lte=${now.plusDays(7)}&sort_by=popularity.desc&page=$page"
-                }
-                "ru_popular" ->
-                    "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767$genreParam&sort_by=popularity.desc&vote_count.gte=2&page=$page"
+            NavSection.MOVIES -> when (presetId) {
+                "new_cinema" ->
+                    "/discover/movie?without_genres=16$genreParam${if (hasExplicitYear) yearParam else "&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today"}&sort_by=popularity.desc&vote_count.gte=5&page=$page"
                 "ru_new" ->
-                    "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767$genreParam&first_air_date.gte=${now.minusMonths(15)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&page=$page"
-                "foreign_popular" ->
-                    "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767$genreParam&sort_by=popularity.desc&vote_count.gte=20&page=$page"
+                    "/discover/movie?with_origin_country=RU&without_genres=16$genreParam${if (hasExplicitYear) yearParam else "&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today"}&sort_by=popularity.desc&vote_count.gte=1&page=$page"
                 "foreign_new" ->
-                    "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767$genreParam&first_air_date.gte=${now.minusMonths(9)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=5&page=$page"
-                "top_rated" -> if (genreId.isBlank()) {
-                    "/tv/top_rated?page=$page"
-                } else {
-                    "/discover/tv?without_genres=16,10764,10767$genreParam&sort_by=vote_average.desc&vote_count.gte=150&page=$page"
-                }
-                else ->
-                    "/discover/tv?without_genres=16,10764,10767$genreParam&sort_by=popularity.desc&vote_count.gte=10&page=$page"
+                    "/discover/movie?without_origin_country=RU&without_genres=16$genreParam${if (hasExplicitYear) yearParam else "&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today"}&sort_by=popularity.desc&vote_count.gte=10&page=$page"
+                "ru_popular" ->
+                    "/discover/movie?with_origin_country=RU&without_genres=16$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=3&page=$page"
+                "foreign_popular" ->
+                    "/discover/movie?without_origin_country=RU&without_genres=16$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=30&page=$page"
+                "top_rated" ->
+                    "/discover/movie?without_genres=16$genreParam$yearParam&sort_by=vote_average.desc&vote_count.gte=250&page=$page"
+                else -> // "popular" or "all"
+                    "/discover/movie?without_genres=16$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=15&page=$page"
             }
 
-            NavSection.MOVIES -> when (presetId) {
-                "new_cinema" -> if (genreId.isBlank()) {
-                    "/movie/now_playing?page=$page"
-                } else {
-                    "/discover/movie?without_genres=16$genreParam&primary_release_date.gte=${now.minusMonths(5)}&primary_release_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=8&page=$page"
-                }
+            NavSection.SERIES -> when (presetId) {
+                "new_episodes" ->
+                    "/discover/tv?without_genres=16,10764,10767$genreParam&air_date.gte=${now.minusDays(21)}&air_date.lte=$today&sort_by=popularity.desc&page=$page"
                 "ru_popular" ->
-                    "/discover/movie?with_origin_country=RU&without_genres=16$genreParam&sort_by=popularity.desc&vote_count.gte=5&page=$page"
-                "ru_new" ->
-                    "/discover/movie?with_origin_country=RU&without_genres=16$genreParam&primary_release_date.gte=${now.minusMonths(16)}&primary_release_date.lte=$soonCap&sort_by=popularity.desc&page=$page"
+                    "/discover/tv?with_origin_country=RU&without_genres=16,10764,10767$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=2&page=$page"
                 "foreign_popular" ->
-                    "/discover/movie?without_origin_country=RU&without_genres=16$genreParam&sort_by=popularity.desc&vote_count.gte=40&page=$page"
-                "foreign_new" ->
-                    "/discover/movie?without_origin_country=RU&without_genres=16$genreParam&primary_release_date.gte=${now.minusMonths(8)}&primary_release_date.lte=$today&sort_by=popularity.desc&vote_count.gte=20&page=$page"
-                "top_rated" -> if (genreId.isBlank()) {
-                    "/movie/top_rated?page=$page"
-                } else {
-                    "/discover/movie?without_genres=16$genreParam&sort_by=vote_average.desc&vote_count.gte=350&page=$page"
+                    "/discover/tv?without_origin_country=RU,KR,CN,JP&without_genres=16,10764,10767$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=20&page=$page"
+                "doramas" ->
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=3&page=$page"
+                "shows" -> {
+                    val showGenre = if (genreId.isNotBlank()) "&with_genres=$genreId" else "&with_genres=10764%7C10767%7C99"
+                    "/discover/tv?without_genres=16$showGenre$yearParam&sort_by=popularity.desc&page=$page"
                 }
+                "top_rated" ->
+                    "/discover/tv?without_genres=16,10764,10767$genreParam$yearParam&sort_by=vote_average.desc&vote_count.gte=150&page=$page"
                 else ->
-                    "/discover/movie?without_genres=16$genreParam&sort_by=popularity.desc&vote_count.gte=20&page=$page"
+                    "/discover/tv?without_genres=16,10764,10767$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=10&page=$page"
+            }
+
+            NavSection.ANIMATION -> {
+                val combinedAnimGenre = if (genreId.isNotBlank()) "16,$genreId" else "16"
+                when (presetId) {
+                    "anim_new" ->
+                        "/discover/movie?with_genres=$combinedAnimGenre${if (hasExplicitYear) yearParam else "&primary_release_date.gte=$noveltyStart&primary_release_date.lte=$today"}&sort_by=popularity.desc&vote_count.gte=3&page=$page"
+                    "anime" ->
+                        "/discover/tv?with_genres=$combinedAnimGenre&with_origin_country=JP$yearParam&sort_by=popularity.desc&page=$page"
+                    "anim_tv" ->
+                        "/discover/tv?with_genres=$combinedAnimGenre&without_origin_country=JP$yearParam&sort_by=popularity.desc&page=$page"
+                    "anim_ru" ->
+                        "/discover/movie?with_genres=$combinedAnimGenre&with_origin_country=RU$yearParam&sort_by=popularity.desc&page=$page"
+                    "top_rated" ->
+                        "/discover/movie?with_genres=$combinedAnimGenre$yearParam&sort_by=vote_average.desc&vote_count.gte=150&page=$page"
+                    else ->
+                        "/discover/movie?with_genres=$combinedAnimGenre$yearParam&sort_by=popularity.desc&page=$page"
+                }
             }
 
             NavSection.DORAMAS -> when (presetId) {
                 "new_doramas" ->
-                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam&first_air_date.gte=${now.minusMonths(12)}&first_air_date.lte=$soonCap&sort_by=popularity.desc&vote_count.gte=1&page=$page"
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=$page"
                 "top_rated" ->
-                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam&sort_by=vote_average.desc&vote_count.gte=60&page=$page"
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam$yearParam&sort_by=vote_average.desc&vote_count.gte=60&page=$page"
                 "kr" ->
-                    "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99$genreParam&sort_by=popularity.desc&vote_count.gte=3&page=$page"
+                    "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=3&page=$page"
                 "cn" ->
-                    "/discover/tv?with_origin_country=CN%7CTW&without_genres=16,10764,10767,99$genreParam&sort_by=popularity.desc&vote_count.gte=2&page=$page"
+                    "/discover/tv?with_origin_country=CN%7CTW&without_genres=16,10764,10767,99$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=2&page=$page"
                 "jp" ->
-                    "/discover/tv?with_origin_country=JP&without_genres=16,10764,10767,99$genreParam&sort_by=popularity.desc&vote_count.gte=3&page=$page"
+                    "/discover/tv?with_origin_country=JP&without_genres=16,10764,10767,99$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=3&page=$page"
                 else ->
-                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam&sort_by=popularity.desc&vote_count.gte=4&page=$page"
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam$yearParam&sort_by=popularity.desc&vote_count.gte=4&page=$page"
             }
 
             else -> "/trending/all/week?page=$page"
@@ -369,33 +605,138 @@ class CatalogRepository {
                 }
             }.awaitAll()
         }
-        pages.flatten().distinctBy { it.mediaKey }
+        val combined = pages.flatten().distinctBy { it.mediaKey }
+        if (isNovelty && defaultType == "movie") {
+            filterStrictNoveltyMovies(combined, minNoveltyYear, curYear)
+        } else {
+            combined
+        }
     }
 
-    suspend fun searchMulti(query: String): List<MediaCard> = withContext(Dispatchers.IO) {
+    suspend fun searchMulti(query: String): List<MediaCard> =
+        searchWithFilters(query = query, mediaTypeFilter = "", genreId = "", yearId = "")
+
+    suspend fun searchWithFilters(
+        query: String,
+        mediaTypeFilter: String,
+        genreId: String,
+        yearId: String
+    ): List<MediaCard> = withContext(Dispatchers.IO) {
         val clean = query.trim()
-        if (clean.isEmpty()) return@withContext emptyList()
-        val encoded = URLEncoder.encode(clean, "UTF-8")
-        val json = fetchApiJson("/search/multi?query=$encoded&include_adult=false&page=1")
-        val results = json?.optJSONArray("results") ?: return@withContext emptyList()
-        val cards = mutableListOf<MediaCard>()
-        for (i in 0 until results.length()) {
-            val o = results.optJSONObject(i) ?: continue
-            val mType = o.optString("media_type")
-            if (mType == "movie" || mType == "tv") {
-                parseSingleCard(o, mType, "")?.let { cards.add(it) }
-            } else if (mType == "person") {
-                val knownFor = o.optJSONArray("known_for")
-                if (knownFor != null) {
-                    for (j in 0 until knownFor.length()) {
-                        val kf = knownFor.optJSONObject(j) ?: continue
-                        val kfType = kf.optString("media_type", "movie")
-                        parseSingleCard(kf, kfType, "")?.let { cards.add(it) }
+        val yearOpt = CatalogFilterCatalog.findYearOption(yearId)
+        val hasFilters = mediaTypeFilter.isNotBlank() || genreId.isNotBlank() || yearOpt != null
+
+        if (clean.length < 2 && !hasFilters) return@withContext emptyList()
+
+        // Discovery mode inside Search: user picked Genre / Year / Type without typing a title!
+        if (clean.length < 2) {
+            val today = LocalDate.now().toString()
+            val movYearParam = buildYearQueryParams("movie", yearId, today)
+            val tvYearParam = buildYearQueryParams("tv", yearId, today)
+            val movGenre = when {
+                mediaTypeFilter == "animation" && genreId.isNotBlank() -> "&with_genres=16,$genreId"
+                mediaTypeFilter == "animation" -> "&with_genres=16"
+                genreId.isNotBlank() -> "&with_genres=$genreId&without_genres=16"
+                else -> "&without_genres=16"
+            }
+            val tvMappedGenre = CatalogFilterCatalog.tvGenreIdForUnified(genreId)
+            val tvGenre = when {
+                mediaTypeFilter == "animation" && tvMappedGenre.isNotBlank() -> "&with_genres=16,$tvMappedGenre"
+                mediaTypeFilter == "animation" -> "&with_genres=16"
+                tvMappedGenre.isNotBlank() -> "&with_genres=$tvMappedGenre&without_genres=16,10764,10767"
+                else -> "&without_genres=16,10764,10767"
+            }
+
+            return@withContext coroutineScope {
+                val movDeferred = if (mediaTypeFilter != "tv") {
+                    async {
+                        val j1 = fetchApiJson("/discover/movie?sort_by=popularity.desc$movGenre$movYearParam&vote_count.gte=5&page=1")
+                        val j2 = fetchApiJson("/discover/movie?sort_by=popularity.desc$movGenre$movYearParam&vote_count.gte=5&page=2")
+                        parseMediaCards(j1?.optJSONArray("results"), "movie", "") +
+                            parseMediaCards(j2?.optJSONArray("results"), "movie", "")
                     }
+                } else null
+
+                val tvDeferred = if (mediaTypeFilter != "movie") {
+                    async {
+                        val j1 = fetchApiJson("/discover/tv?sort_by=popularity.desc$tvGenre$tvYearParam&vote_count.gte=5&page=1")
+                        val j2 = fetchApiJson("/discover/tv?sort_by=popularity.desc$tvGenre$tvYearParam&vote_count.gte=5&page=2")
+                        parseMediaCards(j1?.optJSONArray("results"), "tv", "") +
+                            parseMediaCards(j2?.optJSONArray("results"), "tv", "")
+                    }
+                } else null
+
+                val movies = movDeferred?.await().orEmpty()
+                val tv = tvDeferred?.await().orEmpty()
+                // Interleave movies & TV cleanly when "Всё" is selected
+                val merged = if (movies.isNotEmpty() && tv.isNotEmpty()) {
+                    buildList {
+                        val maxLen = maxOf(movies.size, tv.size)
+                        for (i in 0 until maxLen) {
+                            if (i < movies.size) add(movies[i])
+                            if (i < tv.size) add(tv[i])
+                        }
+                    }
+                } else {
+                    movies + tv
                 }
+                merged.distinctBy { it.mediaKey }.take(48)
             }
         }
-        cards.distinctBy { it.mediaKey }
+
+        // Text / Voice Search + optional Type / Genre / Year post-filters
+        val encoded = URLEncoder.encode(clean, "UTF-8")
+        val rawCards = coroutineScope {
+            val pages = if (hasFilters) listOf(1, 2) else listOf(1)
+            pages.map { p ->
+                async {
+                    val json = fetchApiJson("/search/multi?query=$encoded&include_adult=false&page=$p")
+                    val results = json?.optJSONArray("results") ?: return@async emptyList<MediaCard>()
+                    val list = mutableListOf<MediaCard>()
+                    for (i in 0 until results.length()) {
+                        val o = results.optJSONObject(i) ?: continue
+                        val mType = o.optString("media_type")
+                        if (mType == "movie" || mType == "tv") {
+                            parseSingleCard(o, mType, "")?.let { list.add(it) }
+                        } else if (mType == "person") {
+                            val knownFor = o.optJSONArray("known_for")
+                            if (knownFor != null) {
+                                for (j in 0 until knownFor.length()) {
+                                    val kf = knownFor.optJSONObject(j) ?: continue
+                                    val kfType = kf.optString("media_type", "movie")
+                                    parseSingleCard(kf, kfType, "")?.let { list.add(it) }
+                                }
+                            }
+                        }
+                    }
+                    list
+                }
+            }.awaitAll().flatten().distinctBy { it.mediaKey }
+        }
+
+        if (!hasFilters) return@withContext rawCards
+
+        val wantedGenreInt = genreId.toIntOrNull()
+        val wantedTvGenreInt = CatalogFilterCatalog.tvGenreIdForUnified(genreId).toIntOrNull()
+        rawCards.filter { card ->
+            val typeOk = when (mediaTypeFilter) {
+                "movie" -> card.mediaType == "movie" && !card.genreIds.contains(16)
+                "tv" -> card.mediaType == "tv" && !card.genreIds.contains(16)
+                "animation" -> card.genreIds.contains(16)
+                else -> true
+            }
+            val genreOk = when {
+                wantedGenreInt == null -> true
+                card.mediaType == "tv" -> card.genreIds.contains(wantedGenreInt) ||
+                    (wantedTvGenreInt != null && card.genreIds.contains(wantedTvGenreInt))
+                else -> card.genreIds.contains(wantedGenreInt)
+            }
+            val yearOk = if (yearOpt?.startYear != null) {
+                val y = card.year.toIntOrNull()
+                y != null && y in yearOpt.startYear..(yearOpt.endYear ?: yearOpt.startYear)
+            } else true
+            typeOk && genreOk && yearOk
+        }
     }
 
     suspend fun getMediaDetails(mediaType: String, id: Int): MediaDetails? = withContext(Dispatchers.IO) {
@@ -691,6 +1032,16 @@ class CatalogRepository {
             else -> ""
         }
 
+        val parsedGenres = buildList {
+            val gArr = o.optJSONArray("genre_ids")
+            if (gArr != null) {
+                for (gIdx in 0 until gArr.length()) {
+                    val gVal = gArr.optInt(gIdx, 0)
+                    if (gVal > 0) add(gVal)
+                }
+            }
+        }
+
         return MediaCard(
             id = id,
             mediaType = mediaType,
@@ -702,7 +1053,8 @@ class CatalogRepository {
             rating = o.optDouble("vote_average", 0.0),
             releaseDate = relDate,
             overview = o.optString("overview"),
-            badge = computedBadge
+            badge = computedBadge,
+            genreIds = parsedGenres
         )
     }
 

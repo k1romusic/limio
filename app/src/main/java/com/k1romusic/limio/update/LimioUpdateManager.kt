@@ -68,7 +68,7 @@ data class UpdateUiState(
 class LimioUpdateManager(private val appContext: Context) {
 
     companion object {
-        const val ACTION_OTA_INSTALL_STATUS = "com.k1romusic.limio.OTA_INSTALL_STATUS"
+        const val ACTION_OTA_INSTALL_STATUS = "${BuildConfig.APPLICATION_ID}.OTA_INSTALL_STATUS"
         const val OTA_PREFS_NAME = "limio_ota_prefs"
         const val KEY_RELAUNCH_UNTIL_MS = "pending_relaunch_until_ms"
         const val KEY_SKIPPED_VERSION_CODE = "skipped_version_code"
@@ -96,10 +96,12 @@ class LimioUpdateManager(private val appContext: Context) {
             }
         }
 
+        private val MANIFEST_FILE_NAME = if (BuildConfig.IS_LITE_EDITION) "version_lite.json" else "version.json"
+
         val VERSION_MANIFEST_URLS = listOf(
-            "https://31-187-64-184.sslip.io:8443/limio/version.json",
-            "https://raw.githubusercontent.com/k1romusic/limio-updates/main/version.json",
-            "https://github.com/k1romusic/limio-updates/releases/latest/download/version.json"
+            "https://31-187-64-184.sslip.io:8443/limio/$MANIFEST_FILE_NAME",
+            "https://raw.githubusercontent.com/k1romusic/limio-updates/main/$MANIFEST_FILE_NAME",
+            "https://github.com/k1romusic/limio-updates/releases/latest/download/$MANIFEST_FILE_NAME"
         )
 
         @Volatile

@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.k1romusic.limio.BuildConfig
 import com.k1romusic.limio.model.TorrentVideoFile
 import com.k1romusic.limio.util.LimioLogger
 import kotlinx.coroutines.CancellationException
@@ -115,13 +116,36 @@ object LimioTorrentStreamer {
         "http://bt4.t-ru.org/ann?magnet"
     )
 
-    internal fun computeStreamingEngineConfig(isLowRam: Boolean): TorrentEngineConfig = TorrentEngineConfig(
-        connectionsLimit = if (isLowRam) 55 else 130,
-        connectionSpeed = if (isLowRam) 30 else 45,
-        torrentConnectBoost = if (isLowRam) 40 else 60,
-        unchokeSlotsLimit = if (isLowRam) 10 else 16,
-        maxOutRequestQueue = if (isLowRam) 250 else 500,
-        aioThreads = if (isLowRam) 2 else 4,
+    internal fun computeStreamingEngineConfig(
+        isLowRam: Boolean,
+        isLiteEdition: Boolean = BuildConfig.IS_LITE_EDITION
+    ): TorrentEngineConfig = TorrentEngineConfig(
+        connectionsLimit = when {
+            isLiteEdition -> 40
+            isLowRam -> 55
+            else -> 130
+        },
+        connectionSpeed = when {
+            isLiteEdition -> 24
+            isLowRam -> 30
+            else -> 45
+        },
+        torrentConnectBoost = when {
+            isLiteEdition -> 30
+            isLowRam -> 40
+            else -> 60
+        },
+        unchokeSlotsLimit = when {
+            isLiteEdition -> 8
+            isLowRam -> 10
+            else -> 16
+        },
+        maxOutRequestQueue = when {
+            isLiteEdition -> 180
+            isLowRam -> 250
+            else -> 500
+        },
+        aioThreads = if (isLowRam || isLiteEdition) 2 else 4,
         uploadRateLimitBytes = 160 * 1024,
         trackerCompletionTimeoutSec = 10,
         trackerReceiveTimeoutSec = 8,
@@ -451,7 +475,9 @@ object LimioTorrentStreamer {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val memInfo = ActivityManager.MemoryInfo()
             am?.getMemoryInfo(memInfo)
-            val isLowRam = (am?.isLowRamDevice == true) || (memInfo.totalMem in 1..2_800_000_000L)
+            val isLowRam = BuildConfig.IS_LITE_EDITION ||
+                (am?.isLowRamDevice == true) ||
+                (memInfo.totalMem in 1..2_800_000_000L)
             val cfg = computeStreamingEngineConfig(isLowRam)
 
             val sp = SettingsPack().apply {

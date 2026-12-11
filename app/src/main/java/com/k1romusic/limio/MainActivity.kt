@@ -25,6 +25,7 @@ import com.k1romusic.limio.ui.DarkLiquidGlass
 import com.k1romusic.limio.ui.DetailsScreen
 import com.k1romusic.limio.ui.LightLiquidGlass
 import com.k1romusic.limio.ui.LimioBrowseRoot
+import com.k1romusic.limio.ui.LimioImageCache
 import com.k1romusic.limio.ui.LimioViewModel
 import com.k1romusic.limio.ui.LocalFluidMotion
 import com.k1romusic.limio.ui.LocalGlassPalette
@@ -74,7 +75,12 @@ class MainActivity : ComponentActivity() {
                 MaterialTheme(colorScheme = scheme) {
                     val route by vm.currentRoute.collectAsStateWithLifecycle()
                     LaunchedEffect(route) {
-                        if (route !is ScreenRoute.Player) {
+                        if (route is ScreenRoute.Player) {
+                            if (BuildConfig.IS_LITE_EDITION) {
+                                // Free 100% of catalog poster bitmaps right before ExoPlayer/libtorrent4j starts on 2 GB boxes
+                                LimioImageCache.trimMemory(aggressive = true)
+                            }
+                        } else {
                             TvCapabilitiesDetector.ensureFluidUiDisplayMode(this@MainActivity)
                         }
                         val crumb = when (val cr = route) {
@@ -94,7 +100,13 @@ class MainActivity : ComponentActivity() {
                     when (val r = route) {
                         ScreenRoute.Browse -> {
                             browseStateHolder.SaveableStateProvider("limio_browse") {
-                                LimioBrowseRoot(vm = vm)
+                                LimioBrowseRoot(
+                                    vm = vm,
+                                    onExitApp = {
+                                        com.k1romusic.limio.player.LimioTorrentStreamer.stopStream()
+                                        finish()
+                                    }
+                                )
                             }
                         }
 
@@ -155,9 +167,49 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    private var backKeyDownTracking = false
+
+    override fun onPause() {
+        backKeyDownTracking = false
+        super.onPause()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) enableImmersiveCinemaWindow()
+        if (!hasFocus) {
+            backKeyDownTracking = false
+        } else {
+            enableImmersiveCinemaWindow()
+        }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        // 1) Compose 1.7+ maps KEYCODE_BACK / KEYCODE_ESCAPE to FocusDirection.Exit inside Modifier.focusGroup(),
+        //    silently consuming Back before ComponentActivity.onBackPressed() can invoke BackHandler.
+        // 2) Air-mice (G10S/G20S / SG Control Mic) and USB keyboards also send KEYCODE_ESCAPE for Back.
+        // Note: Soft keyboard (IME) intercepts KEYCODE_BACK earlier in ViewPreImeInputStage, so IME closing still works.
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK ||
+            event.keyCode == android.view.KeyEvent.KEYCODE_ESCAPE
+        ) {
+            when (event.action) {
+                android.view.KeyEvent.ACTION_DOWN -> {
+                    if (event.repeatCount == 0) {
+                        backKeyDownTracking = true
+                    }
+                    return true
+                }
+                android.view.KeyEvent.ACTION_UP -> {
+                    val shouldFire = backKeyDownTracking && !event.isCanceled
+                    backKeyDownTracking = false
+                    if (shouldFire) {
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                    return true
+                }
+                else -> return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun enableImmersiveCinemaWindow() {

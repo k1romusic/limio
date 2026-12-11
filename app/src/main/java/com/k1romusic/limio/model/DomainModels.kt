@@ -1,27 +1,38 @@
 package com.k1romusic.limio.model
 
 import androidx.compose.runtime.Immutable
+import java.time.LocalDate
 
-enum class NavSection(val title: String, val subtitle: String) {
-    SEARCH("Поиск", "Название фильма, сериала, актёр или голосовой поиск"),
-    HOME("Главная", "Продолжить просмотр и лучшие новинки"),
-    TRAILERS("Трейлеры", "Русские трейлеры новинок кино, сериалов и скорых премьер"),
-    ANNOUNCEMENTS("Анонсы", "Свежие серии и скорые премьеры"),
-    MOVIES("Фильмы", "Популярные и новые российские и зарубежные фильмы по жанрам"),
-    SERIES("Сериалы", "Все сезоны от первого до последнего · Российские и зарубежные по жанрам"),
-    DORAMAS("Дорамы", "Популярные и новые корейские, китайские и японские дорамы"),
-    SHOWS("Шоу", "Телешоу, юмор, реалити и документальные фильмы"),
-    ANIMATION("Мульт и Аниме", "Мультфильмы для всей семьи и аниме"),
-    LIVE_TV("ТВ-каналы", "Прямой эфир и телепрограмма"),
-    LIBRARY("Моё", "История просмотров и Избранное");
+enum class NavSection(
+    val title: String,
+    val subtitle: String,
+    val showInSidebar: Boolean = true
+) {
+    SEARCH("Поиск", "Поиск по названию, актёру, жанру и году", showInSidebar = true),
+    HOME("Главная", "Лучшие новинки и главные подборки", showInSidebar = true),
+    TRAILERS("Трейлеры", "Русские трейлеры новинок кино, сериалов и скорых премьер", showInSidebar = false),
+    ANNOUNCEMENTS("Анонсы", "Свежие серии и скорые премьеры", showInSidebar = false),
+    MOVIES("Фильмы", "Новинки, российские и зарубежные фильмы · фильтры по жанру и году", showInSidebar = true),
+    SERIES("Сериалы", "Новинки, свежие сезоны, российские, зарубежные, дорамы и шоу", showInSidebar = true),
+    DORAMAS("Дорамы", "Популярные и новые корейские, китайские и японские дорамы", showInSidebar = false),
+    SHOWS("Шоу", "Телешоу, юмор, реалити и документальные фильмы", showInSidebar = false),
+    ANIMATION("Мульт и Аниме", "Новинки, мультфильмы для всей семьи и аниме", showInSidebar = true),
+    LIVE_TV("ТВ-каналы", "Прямой эфир и телепрограмма", showInSidebar = true),
+    LIBRARY("Моё", "История просмотров и Избранное", showInSidebar = true);
 
     val supportsCatalogFilters: Boolean
-        get() = this == MOVIES || this == SERIES || this == DORAMAS
+        get() = this == MOVIES || this == SERIES || this == ANIMATION || this == DORAMAS
+
+    companion object {
+        val sidebarEntries: List<NavSection>
+            get() = entries.filter { it.showInSidebar }
+    }
 }
 
 data class CatalogPresetFilter(
     val id: String,
-    val label: String
+    val label: String,
+    val isNovelty: Boolean = false
 )
 
 data class CatalogGenreOption(
@@ -29,42 +40,103 @@ data class CatalogGenreOption(
     val label: String
 )
 
+data class CatalogYearOption(
+    val id: String, // "" = Все годы
+    val label: String,
+    val startYear: Int? = null,
+    val endYear: Int? = null
+)
+
+data class SearchMediaTypeFilter(
+    val id: String, // "", "movie", "tv", "animation"
+    val label: String
+)
+
+@Immutable
+data class GenrePreviewTile(
+    val id: String,
+    val label: String,
+    val subtitle: String,
+    val genreId: String,
+    val presetId: String = "all",
+    val accentHex: Long
+)
+
 object CatalogFilterCatalog {
-    fun presetsFor(section: NavSection): List<CatalogPresetFilter> = when (section) {
-        NavSection.SERIES -> listOf(
-            CatalogPresetFilter("all", "Все подборки"),
-            CatalogPresetFilter("new_episodes", "Новые серии"),
-            CatalogPresetFilter("ru_popular", "Популярные российские"),
-            CatalogPresetFilter("ru_new", "Новые российские"),
-            CatalogPresetFilter("foreign_popular", "Популярные зарубежные"),
-            CatalogPresetFilter("foreign_new", "Новые зарубежные"),
-            CatalogPresetFilter("top_rated", "Высший рейтинг")
-        )
+    fun currentYear(): Int = LocalDate.now().year
 
-        NavSection.MOVIES -> listOf(
-            CatalogPresetFilter("all", "Все подборки"),
-            CatalogPresetFilter("new_cinema", "Новинки кино"),
-            CatalogPresetFilter("ru_popular", "Популярные российские"),
-            CatalogPresetFilter("ru_new", "Новые российские"),
-            CatalogPresetFilter("foreign_popular", "Популярные зарубежные"),
-            CatalogPresetFilter("foreign_new", "Новые зарубежные"),
-            CatalogPresetFilter("top_rated", "Золотой фонд")
-        )
+    fun presetsFor(section: NavSection): List<CatalogPresetFilter> {
+        val y = currentYear()
+        return when (section) {
+            NavSection.MOVIES -> listOf(
+                CatalogPresetFilter("all", "Все подборки"),
+                CatalogPresetFilter("new_cinema", "Новинки $y", isNovelty = true),
+                CatalogPresetFilter("ru_new", "Российские новинки", isNovelty = true),
+                CatalogPresetFilter("foreign_new", "Зарубежные новинки", isNovelty = true),
+                CatalogPresetFilter("popular", "Популярные"),
+                CatalogPresetFilter("ru_popular", "Российские хиты"),
+                CatalogPresetFilter("top_rated", "Золотой фонд")
+            )
 
-        NavSection.DORAMAS -> listOf(
-            CatalogPresetFilter("all", "Все дорамы"),
-            CatalogPresetFilter("popular", "Популярные"),
-            CatalogPresetFilter("new_doramas", "Новые дорамы"),
-            CatalogPresetFilter("top_rated", "Высший рейтинг"),
-            CatalogPresetFilter("kr", "Корея"),
-            CatalogPresetFilter("cn", "Китай"),
-            CatalogPresetFilter("jp", "Япония")
-        )
+            NavSection.SERIES -> listOf(
+                CatalogPresetFilter("all", "Все подборки"),
+                CatalogPresetFilter("new_series", "Новинки $y", isNovelty = true),
+                CatalogPresetFilter("ru_new", "Российские новинки", isNovelty = true),
+                CatalogPresetFilter("foreign_new", "Зарубежные новинки", isNovelty = true),
+                CatalogPresetFilter("ru_popular", "Российские хиты"),
+                CatalogPresetFilter("foreign_popular", "Зарубежные хиты"),
+                CatalogPresetFilter("doramas", "Дорамы"),
+                CatalogPresetFilter("shows", "Шоу и реалити"),
+                CatalogPresetFilter("top_rated", "Высший рейтинг")
+            )
 
-        else -> emptyList()
+            NavSection.ANIMATION -> listOf(
+                CatalogPresetFilter("all", "Все подборки"),
+                CatalogPresetFilter("anim_new", "Новинки $y", isNovelty = true),
+                CatalogPresetFilter("anim_movies", "Мультфильмы"),
+                CatalogPresetFilter("anime", "Аниме"),
+                CatalogPresetFilter("anim_tv", "Мультсериалы"),
+                CatalogPresetFilter("anim_ru", "Российские"),
+                CatalogPresetFilter("top_rated", "Высший рейтинг")
+            )
+
+            NavSection.DORAMAS -> listOf(
+                CatalogPresetFilter("all", "Все дорамы"),
+                CatalogPresetFilter("new_doramas", "Новинки $y", isNovelty = true),
+                CatalogPresetFilter("popular", "Популярные"),
+                CatalogPresetFilter("top_rated", "Высший рейтинг"),
+                CatalogPresetFilter("kr", "Корея"),
+                CatalogPresetFilter("cn", "Китай"),
+                CatalogPresetFilter("jp", "Япония")
+            )
+
+            else -> emptyList()
+        }
     }
 
+    fun isNoveltyPreset(section: NavSection, presetId: String): Boolean =
+        presetsFor(section).any { it.id == presetId && it.isNovelty }
+
     fun genresFor(section: NavSection): List<CatalogGenreOption> = when (section) {
+        NavSection.MOVIES -> listOf(
+            CatalogGenreOption("", "Все жанры"),
+            CatalogGenreOption("27", "Ужасы"),
+            CatalogGenreOption("28", "Боевик"),
+            CatalogGenreOption("878", "Фантастика"),
+            CatalogGenreOption("14", "Фэнтези"),
+            CatalogGenreOption("35", "Комедия"),
+            CatalogGenreOption("53", "Триллер"),
+            CatalogGenreOption("9648", "Детектив"),
+            CatalogGenreOption("80", "Криминал"),
+            CatalogGenreOption("18", "Драма"),
+            CatalogGenreOption("10749", "Мелодрама"),
+            CatalogGenreOption("12", "Приключения"),
+            CatalogGenreOption("10751", "Семейный"),
+            CatalogGenreOption("36", "История"),
+            CatalogGenreOption("10752", "Военный"),
+            CatalogGenreOption("99", "Документальный")
+        )
+
         NavSection.SERIES -> listOf(
             CatalogGenreOption("", "Все жанры"),
             CatalogGenreOption("9648", "Детектив и мистика"),
@@ -74,25 +146,19 @@ object CatalogFilterCatalog {
             CatalogGenreOption("35", "Комедия"),
             CatalogGenreOption("10759", "Боевик и приключения"),
             CatalogGenreOption("10751", "Семейные"),
-            CatalogGenreOption("10768", "Военные и история")
+            CatalogGenreOption("10768", "Военные и история"),
+            CatalogGenreOption("99", "Документальные")
         )
 
-        NavSection.MOVIES -> listOf(
+        NavSection.ANIMATION -> listOf(
             CatalogGenreOption("", "Все жанры"),
-            CatalogGenreOption("28", "Боевик"),
-            CatalogGenreOption("878", "Фантастика"),
-            CatalogGenreOption("14", "Фэнтези"),
+            CatalogGenreOption("10751", "Семейные"),
             CatalogGenreOption("35", "Комедия"),
-            CatalogGenreOption("53", "Триллер"),
-            CatalogGenreOption("9648", "Детектив"),
-            CatalogGenreOption("80", "Криминал"),
-            CatalogGenreOption("27", "Ужасы"),
-            CatalogGenreOption("18", "Драма"),
-            CatalogGenreOption("10749", "Мелодрама"),
             CatalogGenreOption("12", "Приключения"),
-            CatalogGenreOption("10751", "Семейный"),
-            CatalogGenreOption("36", "История"),
-            CatalogGenreOption("10752", "Военный")
+            CatalogGenreOption("14", "Фэнтези"),
+            CatalogGenreOption("878", "Фантастика"),
+            CatalogGenreOption("28", "Боевик"),
+            CatalogGenreOption("18", "Драма")
         )
 
         NavSection.DORAMAS -> listOf(
@@ -104,6 +170,95 @@ object CatalogFilterCatalog {
             CatalogGenreOption("80", "Криминал"),
             CatalogGenreOption("10759", "Боевик и приключения"),
             CatalogGenreOption("10751", "Семейные")
+        )
+
+        else -> emptyList()
+    }
+
+    fun years(): List<CatalogYearOption> {
+        val y = currentYear()
+        return listOf(
+            CatalogYearOption("", "Все годы"),
+            CatalogYearOption("$y", "$y", startYear = y, endYear = y),
+            CatalogYearOption("${y - 1}", "${y - 1}", startYear = y - 1, endYear = y - 1),
+            CatalogYearOption("${y - 2}", "${y - 2}", startYear = y - 2, endYear = y - 2),
+            CatalogYearOption("2020_2023", "2020–2023", startYear = 2020, endYear = 2023),
+            CatalogYearOption("2010_2019", "2010–2019", startYear = 2010, endYear = 2019),
+            CatalogYearOption("classic", "До 2010", startYear = 1950, endYear = 2009)
+        )
+    }
+
+    fun findYearOption(yearId: String): CatalogYearOption? =
+        years().firstOrNull { it.id == yearId && yearId.isNotBlank() }
+
+    fun searchMediaTypes(): List<SearchMediaTypeFilter> = listOf(
+        SearchMediaTypeFilter("", "Всё"),
+        SearchMediaTypeFilter("movie", "Фильмы"),
+        SearchMediaTypeFilter("tv", "Сериалы"),
+        SearchMediaTypeFilter("animation", "Мульт и Аниме")
+    )
+
+    fun searchGenres(): List<CatalogGenreOption> = listOf(
+        CatalogGenreOption("", "Все жанры"),
+        CatalogGenreOption("27", "Ужасы"),
+        CatalogGenreOption("28", "Боевик"),
+        CatalogGenreOption("878", "Фантастика"),
+        CatalogGenreOption("14", "Фэнтези"),
+        CatalogGenreOption("35", "Комедия"),
+        CatalogGenreOption("53", "Триллер"),
+        CatalogGenreOption("9648", "Детектив"),
+        CatalogGenreOption("80", "Криминал"),
+        CatalogGenreOption("18", "Драма"),
+        CatalogGenreOption("10749", "Мелодрама"),
+        CatalogGenreOption("12", "Приключения"),
+        CatalogGenreOption("10751", "Семейный"),
+        CatalogGenreOption("10752", "Военный"),
+        CatalogGenreOption("99", "Документальный")
+    )
+
+    /**
+     * Maps a movie TMDB genre ID to the equivalent TV genre ID for unified Search filtering.
+     */
+    fun tvGenreIdForUnified(genreId: String): String = when (genreId) {
+        "28", "12" -> "10759" // Action & Adventure
+        "878", "14" -> "10765" // Sci-Fi & Fantasy
+        "10752", "36" -> "10768" // War & Politics
+        "27", "53" -> "9648" // Mystery / Suspense on TV
+        else -> genreId
+    }
+
+    fun genrePreviewTilesFor(section: NavSection): List<GenrePreviewTile> = when (section) {
+        NavSection.MOVIES -> listOf(
+            GenrePreviewTile("g_mov_horror", "Ужасы", "Мистика и хорроры", genreId = "27", accentHex = 0xFF7F1D1D),
+            GenrePreviewTile("g_mov_action", "Боевики", "Экшен и драйв", genreId = "28", accentHex = 0xFF9A3412),
+            GenrePreviewTile("g_mov_scifi", "Фантастика", "Космос и будущее", genreId = "878", accentHex = 0xFF0C4A6E),
+            GenrePreviewTile("g_mov_comedy", "Комедии", "Лёгкое кино на вечер", genreId = "35", accentHex = 0xFF854D0E),
+            GenrePreviewTile("g_mov_thriller", "Триллеры", "Напряжённый сюжет", genreId = "53", accentHex = 0xFF3B0764),
+            GenrePreviewTile("g_mov_detective", "Детективы", "Тайны и расследования", genreId = "9648", accentHex = 0xFF1E3A5F),
+            GenrePreviewTile("g_mov_crime", "Криминал", "Гангстеры и аферы", genreId = "80", accentHex = 0xFF334155),
+            GenrePreviewTile("g_mov_fantasy", "Фэнтези", "Магия и миры", genreId = "14", accentHex = 0xFF312E81),
+            GenrePreviewTile("g_mov_drama", "Драмы", "Сильные истории", genreId = "18", accentHex = 0xFF4C1D95),
+            GenrePreviewTile("g_mov_family", "Семейные", "Для всей семьи", genreId = "10751", accentHex = 0xFF065F46),
+            GenrePreviewTile("g_mov_war", "Военные", "История и подвиги", genreId = "10752", accentHex = 0xFF3F3F46)
+        )
+
+        NavSection.SERIES -> listOf(
+            GenrePreviewTile("g_tv_detective", "Детективы", "Загадки и мистика", genreId = "9648", accentHex = 0xFF1E3A5F),
+            GenrePreviewTile("g_tv_crime", "Криминал", "Расследования и мафия", genreId = "80", accentHex = 0xFF334155),
+            GenrePreviewTile("g_tv_scifi", "Фантастика", "Фэнтези и антиутопии", genreId = "10765", accentHex = 0xFF0C4A6E),
+            GenrePreviewTile("g_tv_drama", "Драмы", "Захватывающие истории", genreId = "18", accentHex = 0xFF4C1D95),
+            GenrePreviewTile("g_tv_comedy", "Комедии", "Ситкомы и юмор", genreId = "35", accentHex = 0xFF854D0E),
+            GenrePreviewTile("g_tv_action", "Боевики", "Приключения и экшен", genreId = "10759", accentHex = 0xFF9A3412),
+            GenrePreviewTile("g_tv_doramas", "Дорамы", "Корея, Китай, Япония", genreId = "", presetId = "doramas", accentHex = 0xFF831843),
+            GenrePreviewTile("g_tv_shows", "Шоу и реалити", "Юмор, реалити, док", genreId = "", presetId = "shows", accentHex = 0xFF115E59),
+            GenrePreviewTile("g_tv_war", "Военные", "Исторические саги", genreId = "10768", accentHex = 0xFF3F3F46)
+        )
+
+        NavSection.ANIMATION -> listOf(
+            GenrePreviewTile("g_an_movies", "Мультфильмы", "Полнометражные хиты", genreId = "", presetId = "anim_movies", accentHex = 0xFF0369A1),
+            GenrePreviewTile("g_an_anime", "Аниме", "Японская анимация", genreId = "", presetId = "anime", accentHex = 0xFF6D28D9),
+            GenrePreviewTile("g_an_tv", "Мультсериалы", "Для детей и взрослых", genreId = "", presetId = "anim_tv", accentHex = 0xFF047857),
+            GenrePreviewTile("g_an_ru", "Российские", "Наши мультфильмы", genreId = "", presetId = "anim_ru", accentHex = 0xFF9A3412)
         )
 
         else -> emptyList()
@@ -203,7 +358,8 @@ data class MediaCard(
     val rating: Double = 0.0,
     val releaseDate: String = "",
     val overview: String = "",
-    val badge: String = ""
+    val badge: String = "",
+    val genreIds: List<Int> = emptyList()
 ) {
     val mediaKey: String get() = "$mediaType:$id"
 }
@@ -212,7 +368,10 @@ data class MediaCard(
 data class CatalogRow(
     val id: String,
     val title: String,
-    val items: List<MediaCard>
+    val items: List<MediaCard>,
+    val openSection: NavSection? = null,
+    val openPresetId: String = "all",
+    val openGenreId: String = ""
 )
 
 data class SeasonSummary(

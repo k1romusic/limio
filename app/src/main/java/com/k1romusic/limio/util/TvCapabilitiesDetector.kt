@@ -12,6 +12,7 @@ import android.media.MediaCodecList
 import android.os.Build
 import android.provider.Settings
 import android.view.Display
+import com.k1romusic.limio.BuildConfig
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -393,6 +394,12 @@ object TvCapabilitiesDetector {
                     totalRamMb = (mi.totalMem / (1024L * 1024L)).toInt()
                 }
             }
+        }
+
+        if (BuildConfig.IS_LITE_EDITION) {
+            // Lite edition strictly enforces Low-RAM tier even on Chinese boxes whose patched /proc/meminfo spoofs 4 GB RAM!
+            isLowRam = true
+            totalRamMb = minOf(totalRamMb, 2048)
         }
 
         val result = TvCapabilities(

@@ -1,6 +1,7 @@
 package com.k1romusic.limio.data
 
 import android.content.Context
+import com.k1romusic.limio.BuildConfig
 import com.k1romusic.limio.model.AtmosphereTheme
 import com.k1romusic.limio.model.MediaCard
 import com.k1romusic.limio.model.MotionMode
@@ -48,10 +49,12 @@ class LimioStorage(context: Context) {
     private val _isDarkTheme = MutableStateFlow(true)
     val isDarkTheme: StateFlow<Boolean> = _isDarkTheme.asStateFlow()
 
-    private val _snowEnabled = MutableStateFlow(true)
+    private val _snowEnabled = MutableStateFlow(!BuildConfig.IS_LITE_EDITION)
     val snowEnabled: StateFlow<Boolean> = _snowEnabled.asStateFlow()
 
-    private val _atmosphereTheme = MutableStateFlow(AtmosphereTheme.WINTER)
+    private val _atmosphereTheme = MutableStateFlow(
+        if (BuildConfig.IS_LITE_EDITION) AtmosphereTheme.NONE else AtmosphereTheme.WINTER
+    )
     val atmosphereTheme: StateFlow<AtmosphereTheme> = _atmosphereTheme.asStateFlow()
 
     private val _motionMode = MutableStateFlow(MotionMode.MEMC_AUTO)
@@ -253,7 +256,7 @@ class LimioStorage(context: Context) {
         runCatching {
             val o = JSONObject(uiPrefsFile.readText())
             _isDarkTheme.value = o.optBoolean("isDarkTheme", true)
-            _snowEnabled.value = o.optBoolean("snowEnabled", true)
+            _snowEnabled.value = o.optBoolean("snowEnabled", !BuildConfig.IS_LITE_EDITION)
             val savedAtm = o.optString("atmosphereTheme", "")
             _atmosphereTheme.value = if (savedAtm.isNotBlank()) {
                 AtmosphereTheme.fromId(savedAtm)

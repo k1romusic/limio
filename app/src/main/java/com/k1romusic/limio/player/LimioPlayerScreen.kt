@@ -114,6 +114,7 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.k1romusic.limio.BuildConfig
 import com.k1romusic.limio.data.SkipIntroRepository
 import com.k1romusic.limio.data.VoiceNormalizer
 import com.k1romusic.limio.model.EpisodeItem
@@ -526,19 +527,33 @@ fun LimioPlayerScreen(
             .setEnableDecoderFallback(true)
 
         val bandwidthMeter = DefaultBandwidthMeter.Builder(context)
-            .setInitialBitrateEstimate(28_000_000L)
+            .setInitialBitrateEstimate(if (BuildConfig.IS_LITE_EDITION) 10_000_000L else 28_000_000L)
             .build()
 
         val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
-        val isLowRamBox = am?.isLowRamDevice == true || (am?.memoryClass ?: 256) <= 128
-        val targetBufferBytes = if (isLowRamBox) 24 * 1024 * 1024 else 48 * 1024 * 1024
+        val isLite = BuildConfig.IS_LITE_EDITION
+        val isLowRamBox = isLite || am?.isLowRamDevice == true || (am?.memoryClass ?: 256) <= 128
+        val targetBufferBytes = when {
+            isLite -> 14 * 1024 * 1024
+            isLowRamBox -> 24 * 1024 * 1024
+            else -> 48 * 1024 * 1024
+        }
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (isLowRamBox) 10_000 else 14_000,
-                if (isLowRamBox) 24_000 else 40_000,
+                when {
+                    isLite -> 8_000
+                    isLowRamBox -> 10_000
+                    else -> 14_000
+                },
+                when {
+                    isLite -> 18_000
+                    isLowRamBox -> 24_000
+                    else -> 40_000
+                },
                 1_500,
-                3_000
+                if (isLite) 2_500 else 3_000
             )
+            .setBackBuffer(if (isLite) 2_000 else 0, false)
             .setTargetBufferBytes(targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()

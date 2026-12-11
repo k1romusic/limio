@@ -21,8 +21,8 @@ android {
         applicationId = "com.k1romusic.limio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 40
-        versionName = "2.0.3"
+        versionCode = 42
+        versionName = "2.0.5"
 
         ndk {
             // Keep APK compact for Android TV & mobile ARM devices (zero x86/x86_64 bloat)
@@ -31,6 +31,22 @@ android {
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    flavorDimensions += "edition"
+    productFlavors {
+        create("standard") {
+            dimension = "edition"
+            buildConfigField("boolean", "IS_LITE_EDITION", "false")
+            resValue("string", "app_name", "LIMIO")
+        }
+        create("lite") {
+            dimension = "edition"
+            applicationIdSuffix = ".lite"
+            versionNameSuffix = "-lite"
+            buildConfigField("boolean", "IS_LITE_EDITION", "true")
+            resValue("string", "app_name", "LIMIO Lite")
         }
     }
 

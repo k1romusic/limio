@@ -493,7 +493,7 @@ class PlayerDpadControlsTest {
         composeRule.onNodeWithText("Популярное сейчас").assertIsDisplayed()
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 350L)
         composeRule.onNodeWithText("LIMIO").assertIsDisplayed()
-        composeRule.onNodeWithText("Трейлеры").assertIsDisplayed()
+        composeRule.onNodeWithText("Фильмы").assertIsDisplayed()
         captureRootPng(activityRef, "limio_v161_snowflakes.png")
 
         // Cycle atmosphere WINTER -> COSMOS -> AUTUMN to capture curved Autumn Leaves too!
@@ -860,8 +860,8 @@ class PlayerDpadControlsTest {
         composeRule.mainClock.advanceTimeBy(300L)
         composeRule.onNodeWithText("Сериалы").assertIsDisplayed()
 
-        // 2. Select "Сериалы" (uncached async load taking 350ms, zero real network race)
-        repeat(4) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 140L) }
+        // 2. Select "Сериалы" (in streamlined 7-tab sidebar: Главная[1] -> Фильмы[2] -> Сериалы[3] = 2 steps DOWN)
+        repeat(2) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 140L) }
         assertEquals(listOf("Сериалы"), focusedLabels())
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 40L)
         composeRule.runOnIdle {
@@ -1073,70 +1073,50 @@ class PlayerDpadControlsTest {
             fltField.isAccessible = true
             @Suppress("UNCHECKED_CAST")
             val fltCache = fltField.get(vm) as HashMap<String, List<MediaCard>>
-            fltCache["SERIES|ru_popular|"] = makeCards("РусСериалСетка", 51000, "tv", count = 18)
+            fltCache["SERIES|ru_popular||"] = makeCards("РусСериалСетка", 51000, "tv", count = 18)
 
             vm.selectSection(com.k1romusic.limio.model.NavSection.SERIES)
             setVmState("_isLoadingSection", false)
         }
         composeRule.mainClock.advanceTimeBy(400L)
 
-        // 1. Verify "Сериалы" header & filter chips are displayed at top on launch
+        // 1. Verify "Сериалы" header & filter chips (Preset + Genre + Year) are displayed at top on launch
         composeRule.onNodeWithText("Сериалы").assertIsDisplayed()
-        composeRule.onNodeWithText("Популярные российские").assertIsDisplayed()
+        composeRule.onNodeWithText("Российские новинки").assertIsDisplayed()
         composeRule.onNodeWithText("Все жанры").assertIsDisplayed()
+        composeRule.onNodeWithText("Все годы").assertIsDisplayed()
 
         // Scroll down 4 shelves so header leaves viewport, then scroll back UP to Row 0 -> header MUST come back 100%!
         repeat(4) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 300L) }
-        assertTrue(composeRule.onAllNodesWithText("Популярные российские").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("Российские новинки").fetchSemanticsNodes().isEmpty())
 
         repeat(4) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 300L) }
+        composeRule.mainClock.advanceTimeBy(450L)
         composeRule.onNodeWithText("Сериалы").assertIsDisplayed()
-        composeRule.onNodeWithText("Популярные российские").assertIsDisplayed()
+        composeRule.onNodeWithText("Российские новинки").assertIsDisplayed()
         val seriesHeaderY = composeRule.onNodeWithText("Сериалы").fetchSemanticsNode().positionInRoot.y
         assertTrue("Expected Сериалы header fully visible at top (y >= 0), got y=$seriesHeaderY", seriesHeaderY >= 0f)
 
-        // 2. Navigate UP into Genre bar -> UP into Preset bar -> select "Популярные российские" -> verify 6-col grid!
-        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 200L) // Genre row ("Все жанры")
-        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 200L) // Preset row ("Все подборки")
-        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 150L) // "Новые серии"
-        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 150L) // "Популярные российские"
-        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 300L)
-        composeRule.onNodeWithText("Популярные российские (18)").assertIsDisplayed()
+        // 2. Select "Российские хиты" preset -> verify filtered grid displays!
+        composeRule.runOnIdle { vm.selectCatalogPreset("ru_popular") }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.onNodeWithText("Российские хиты (18)").assertIsDisplayed()
         composeRule.onNodeWithText("РусСериалСетка 1").assertIsDisplayed()
+        composeRule.runOnIdle { vm.resetCatalogFilters() }
+        composeRule.mainClock.advanceTimeBy(250L)
 
-        // 3. Verify "Шоу" header scroll-back when scrolling down and back up!
-        composeRule.runOnIdle {
-            vm.selectSection(com.k1romusic.limio.model.NavSection.SHOWS)
-            setVmState("_isLoadingSection", false)
-        }
-        composeRule.mainClock.advanceTimeBy(350L)
-        composeRule.onNodeWithText("Шоу").assertIsDisplayed()
-        repeat(3) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 300L) }
-        repeat(3) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 300L) }
-        composeRule.onNodeWithText("Шоу").assertIsDisplayed()
-        val showsHeaderY = composeRule.onNodeWithText("Шоу").fetchSemanticsNode().positionInRoot.y
-        assertTrue("Expected Шоу header fully visible at top (y >= 0), got y=$showsHeaderY", showsHeaderY >= 0f)
-
-        // 4. Open sidebar Curtain -> verify dedicated "Дорамы" section is in menu -> open "Дорамы"!
+        // 3. Verify streamlined 7-tab Zona-style sidebar navigation: navigate DOWN to bottom footer row ("Выйти из приложения")
+        // and climb smoothly back UP to "Сериалы" without ever getting trapped!
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 300L)
-        composeRule.onNodeWithText("Дорамы").assertIsDisplayed()
-        // From "Шоу", press UP once to reach "Дорамы" and press OK!
-        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 150L)
-        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 350L)
-        assertEquals(com.k1romusic.limio.model.NavSection.DORAMAS, vm.activeSection.value)
-        composeRule.onNodeWithText("Главные дорамы сейчас").assertIsDisplayed()
-        composeRule.onNodeWithText("Корея").assertIsDisplayed()
-
-        // 5. Regression check: navigate DOWN in Curtain all the way through MEMC -> Тёмная тема -> Зима,
-        // and verify pressing UP climbs smoothly right back up to "Сериалы" without ever getting trapped!
-        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 300L)
-        // Currently on DORAMAS (index 6 of 11). Press DOWN 7 times to reach bottom footer row ("Зима")
-        repeat(8) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 100L) }
-        // From bottom footer row (atmoIdx), press UP back to SERIES (index 5):
-        // totalRows is 14 if showMemcToggle else 13 -> atmoIdx is (totalRows - 1). Steps UP to index 5 = (totalRows - 1 - 5).
+        val sidebarEntries = com.k1romusic.limio.model.NavSection.sidebarEntries
+        assertEquals(7, sidebarEntries.size)
+        val seriesIdx = sidebarEntries.indexOf(com.k1romusic.limio.model.NavSection.SERIES)
         val showMemc = vm.tvCapabilities.value.showMemcControls
-        val stepsUpToSeries = (if (showMemc) 14 else 13) - 1 - com.k1romusic.limio.model.NavSection.SERIES.ordinal
-        repeat(stepsUpToSeries) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 100L) }
+        val totalRows = sidebarEntries.size + (if (showMemc) 4 else 3)
+        // Currently focused on SERIES (index 3). Press DOWN enough times to reach bottom footer row ("Выйти из приложения")
+        repeat(totalRows - 1 - seriesIdx) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 100L) }
+        // Climb back UP to SERIES and confirm
+        repeat(totalRows - 1 - seriesIdx) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 100L) }
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 350L)
         assertEquals(com.k1romusic.limio.model.NavSection.SERIES, vm.activeSection.value)
 
@@ -1685,5 +1665,88 @@ class PlayerDpadControlsTest {
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
         assertEquals(0, vm.storage.history.value.size)
         composeRule.onNodeWithText("История пока пуста — включите любой фильм или сериал, и он сохранится здесь.").assertIsDisplayed()
+    }
+
+    @Test
+    fun exitConfirmationDialogBackFlowTest() {
+        composeRule.mainClock.autoAdvance = false
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = LimioViewModel(app)
+        var exited = false
+        var actRef: androidx.activity.ComponentActivity? = null
+
+        composeRule.setContent {
+            actRef = androidx.compose.ui.platform.LocalContext.current as? androidx.activity.ComponentActivity
+            CompositionLocalProvider(
+                LocalGlassPalette provides DarkLiquidGlass,
+                com.k1romusic.limio.ui.LocalFluidMotion provides false
+            ) {
+                LimioBrowseRoot(
+                    vm = vm,
+                    onExitApp = { exited = true }
+                )
+            }
+        }
+        composeRule.mainClock.advanceTimeBy(300L)
+        val act = actRef!!
+
+        // 1. From non-HOME section (MOVIES), Back returns to HOME first without showing exit modal
+        composeRule.runOnIdle { vm.selectSection(com.k1romusic.limio.model.NavSection.MOVIES) }
+        composeRule.mainClock.advanceTimeBy(200L)
+        composeRule.runOnIdle { act.onBackPressedDispatcher.onBackPressed() }
+        composeRule.mainClock.advanceTimeBy(200L)
+        assertEquals(com.k1romusic.limio.model.NavSection.HOME, vm.activeSection.value)
+        org.junit.Assert.assertFalse(exited)
+
+        // 2. From HOME, Back opens Wink-style ExitAppConfirmOverlay
+        composeRule.runOnIdle { act.onBackPressedDispatcher.onBackPressed() }
+        composeRule.mainClock.advanceTimeBy(250L)
+        val expectedTitle = if (BuildConfig.IS_LITE_EDITION) "Закрыть LIMIO Lite?" else "Закрыть LIMIO?"
+        composeRule.onNodeWithText(expectedTitle).assertIsDisplayed()
+        composeRule.onNodeWithText("Вы действительно хотите выйти и закрыть приложение?").assertIsDisplayed()
+        composeRule.onNodeWithText("Закрыть").assertIsDisplayed()
+        composeRule.onNodeWithText("Отмена").assertIsDisplayed()
+
+        // 3. Second Back dismisses dialog without exiting
+        composeRule.runOnIdle { act.onBackPressedDispatcher.onBackPressed() }
+        composeRule.mainClock.advanceTimeBy(200L)
+        org.junit.Assert.assertFalse(exited)
+
+        // 4. Open dialog again -> press OK on focused "Закрыть" -> calls onExitApp()
+        composeRule.runOnIdle { act.onBackPressedDispatcher.onBackPressed() }
+        composeRule.mainClock.advanceTimeBy(250L)
+        composeRule.onNodeWithText(expectedTitle).assertIsDisplayed()
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 200L)
+        assertTrue("Pressing OK on focused 'Закрыть' must exit app!", exited)
+    }
+
+    @Test
+    fun strictNoveltiesRejectOldYearsAndAllowActiveNewSeasonsTest() {
+        val repo = com.k1romusic.limio.data.CatalogRepository()
+        val dec2026 = java.time.LocalDate.of(2026, 12, 11)
+        assertEquals(java.time.LocalDate.of(2026, 1, 1), repo.noveltyWindowStart(dec2026))
+
+        // Movies: 2025 must NEVER survive strict 2026 novelty filtering
+        val rawMovies = listOf(
+            MediaCard(id = 1, mediaType = "movie", title = "Старый хит", year = "2025"),
+            MediaCard(id = 2, mediaType = "movie", title = "Новинка 2026", year = "2026"),
+            MediaCard(id = 3, mediaType = "movie", title = "Классика", year = "2019")
+        )
+        val filteredMovies = repo.filterStrictNoveltyMovies(rawMovies, minYear = 2026, maxYear = 2026)
+        assertEquals(listOf(2), filteredMovies.map { it.id })
+
+        // Series: brand-new 2026 premiere + returning 2024 hit with active 2026 new season (tagged "НОВЫЙ СЕЗОН"),
+        // while stale 2025 shows that are NOT airing in 2026 are rejected!
+        val premiered2026 = listOf(
+            MediaCard(id = 10, mediaType = "tv", title = "Новый русский сериал", year = "2026"),
+            MediaCard(id = 11, mediaType = "tv", title = "Старый 2025 сериал", year = "2025")
+        )
+        val airingNow = listOf(
+            MediaCard(id = 12, mediaType = "tv", title = "Хит со 2 сезоном", year = "2024")
+        )
+        val merged = repo.mergeStrictNoveltySeries(premiered2026, airingNow, minYear = 2026, maxYear = 2026)
+        assertEquals(listOf(10, 12), merged.map { it.id })
+        assertEquals("НОВИНКА", merged[0].badge)
+        assertEquals("НОВЫЙ СЕЗОН", merged[1].badge)
     }
 }

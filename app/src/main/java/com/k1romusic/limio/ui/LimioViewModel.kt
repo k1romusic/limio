@@ -6,6 +6,7 @@ import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import com.k1romusic.limio.BuildConfig
 import com.k1romusic.limio.data.AggregatedSources
 import com.k1romusic.limio.data.CatalogRepository
 import com.k1romusic.limio.data.IptvRepository
@@ -89,7 +90,7 @@ class LimioViewModel(
 
     private val sectionRowsCache = HashMap<NavSection, List<CatalogRow>>()
     private val filteredCatalogCache = HashMap<String, List<MediaCard>>()
-    private val sectionFilterState = HashMap<NavSection, Pair<String, String>>()
+    private val sectionFilterState = HashMap<NavSection, Triple<String, String, String>>()
     private val lastFocusedBrowseKeys = HashMap<NavSection, String>()
     private val shelfScrollOffsets = HashMap<String, Pair<Int, Int>>()
     private var sectionLoadJob: Job? = null
@@ -118,15 +119,27 @@ class LimioViewModel(
     private val _catalogGenreId = MutableStateFlow("")
     val catalogGenreId: StateFlow<String> = _catalogGenreId.asStateFlow()
 
+    private val _catalogYearId = MutableStateFlow("")
+    val catalogYearId: StateFlow<String> = _catalogYearId.asStateFlow()
+
     private val _filteredCatalogCards = MutableStateFlow<List<MediaCard>>(emptyList())
     val filteredCatalogCards: StateFlow<List<MediaCard>> = _filteredCatalogCards.asStateFlow()
 
     private val _isLoadingFilteredCatalog = MutableStateFlow(false)
     val isLoadingFilteredCatalog: StateFlow<Boolean> = _isLoadingFilteredCatalog.asStateFlow()
 
-    // Search state
+    // Search state (supports both text/voice query AND Zona/Kinopoisk-style Type + Genre + Year filters)
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _searchMediaType = MutableStateFlow("")
+    val searchMediaType: StateFlow<String> = _searchMediaType.asStateFlow()
+
+    private val _searchGenreId = MutableStateFlow("")
+    val searchGenreId: StateFlow<String> = _searchGenreId.asStateFlow()
+
+    private val _searchYearId = MutableStateFlow("")
+    val searchYearId: StateFlow<String> = _searchYearId.asStateFlow()
 
     private val _searchResults = MutableStateFlow<List<MediaCard>>(emptyList())
     val searchResults: StateFlow<List<MediaCard>> = _searchResults.asStateFlow()
@@ -289,8 +302,8 @@ class LimioViewModel(
             reloadLiveTvChannels()
             return
         }
-        if (sec.supportsCatalogFilters && (_catalogPresetId.value != "all" || _catalogGenreId.value.isNotBlank())) {
-            val cacheKey = "${sec.name}|${_catalogPresetId.value}|${_catalogGenreId.value}"
+        if (sec.supportsCatalogFilters && (_catalogPresetId.value != "all" || _catalogGenreId.value.isNotBlank() || _catalogYearId.value.isNotBlank())) {
+            val cacheKey = "${sec.name}|${_catalogPresetId.value}|${_catalogGenreId.value}|${_catalogYearId.value}"
             filteredCatalogCache.remove(cacheKey)
             refreshFilteredCatalogIfNeeded(sec)
             return
@@ -304,7 +317,11 @@ class LimioViewModel(
         if (!sec.supportsCatalogFilters) return
         if (_catalogPresetId.value == presetId) return
         _catalogPresetId.value = presetId
-        sectionFilterState[sec] = presetId to _catalogGenreId.value
+        // If switching to a current-year novelty preset, clear any older year chip to prevent empty contradictions
+        if (com.k1romusic.limio.model.CatalogFilterCatalog.isNoveltyPreset(sec, presetId)) {
+            _catalogYearId.value = ""
+        }
+        sectionFilterState[sec] = Triple(presetId, _catalogGenreId.value, _catalogYearId.value)
         refreshFilteredCatalogIfNeeded(sec)
     }
 
@@ -313,22 +330,63 @@ class LimioViewModel(
         if (!sec.supportsCatalogFilters) return
         if (_catalogGenreId.value == genreId) return
         _catalogGenreId.value = genreId
-        sectionFilterState[sec] = _catalogPresetId.value to genreId
+        sectionFilterState[sec] = Triple(_catalogPresetId.value, genreId, _catalogYearId.value)
         refreshFilteredCatalogIfNeeded(sec)
+    }
+
+    fun selectCatalogYear(yearId: String) {
+        val sec = _activeSection.value
+        if (!sec.supportsCatalogFilters) return
+        if (_catalogYearId.value == yearId) return
+        _catalogYearId.value = yearId
+        val curYearStr = com.k1romusic.limio.model.CatalogFilterCatalog.currentYear().toString()
+        // If user picks an older year while on a novelty preset, switch preset smoothly to matching non-novelty scope
+        if (yearId.isNotBlank() && yearId != curYearStr &&
+            com.k1romusic.limio.model.CatalogFilterCatalog.isNoveltyPreset(sec, _catalogPresetId.value)
+        ) {
+            _catalogPresetId.value = when (_catalogPresetId.value) {
+                "ru_new" -> "ru_popular"
+                "foreign_new" -> if (sec == NavSection.SERIES) "foreign_popular" else "popular"
+                "anim_new" -> "anim_movies"
+                else -> if (sec == NavSection.MOVIES) "popular" else "all"
+            }
+        }
+        sectionFilterState[sec] = Triple(_catalogPresetId.value, _catalogGenreId.value, yearId)
+        refreshFilteredCatalogIfNeeded(sec)
+    }
+
+    fun openCatalogList(
+        section: NavSection,
+        presetId: String = "all",
+        genreId: String = "",
+        yearId: String = ""
+    ) {
+        if (_activeSection.value != section || _currentRoute.value != ScreenRoute.Browse) {
+            selectSection(section)
+        }
+        if (!section.supportsCatalogFilters) return
+        _catalogPresetId.value = presetId
+        _catalogGenreId.value = genreId
+        _catalogYearId.value = yearId
+        sectionFilterState[section] = Triple(presetId, genreId, yearId)
+        lastFocusedBrowseKeys.remove(section)
+        refreshFilteredCatalogIfNeeded(section)
     }
 
     fun resetCatalogFilters() {
         val sec = _activeSection.value
         _catalogPresetId.value = "all"
         _catalogGenreId.value = ""
-        sectionFilterState[sec] = "all" to ""
+        _catalogYearId.value = ""
+        sectionFilterState[sec] = Triple("all", "", "")
         refreshFilteredCatalogIfNeeded(sec)
     }
 
     private fun refreshFilteredCatalogIfNeeded(section: NavSection) {
         val preset = _catalogPresetId.value
         val genre = _catalogGenreId.value
-        if (!section.supportsCatalogFilters || (preset == "all" && genre.isBlank())) {
+        val year = _catalogYearId.value
+        if (!section.supportsCatalogFilters || (preset == "all" && genre.isBlank() && year.isBlank())) {
             filteredLoadJob?.cancel()
             _isLoadingFilteredCatalog.value = false
             _filteredCatalogCards.value = emptyList()
@@ -343,7 +401,7 @@ class LimioViewModel(
             return
         }
 
-        val cacheKey = "${section.name}|$preset|$genre"
+        val cacheKey = "${section.name}|$preset|$genre|$year"
         val cached = filteredCatalogCache[cacheKey]
         if (!cached.isNullOrEmpty()) {
             filteredLoadJob?.cancel()
@@ -356,13 +414,14 @@ class LimioViewModel(
         _filteredCatalogCards.value = emptyList()
         _isLoadingFilteredCatalog.value = true
         filteredLoadJob = viewModelScope.launch {
-            val loaded = catalogRepo.loadFilteredCatalogCards(section, preset, genre)
+            val loaded = catalogRepo.loadFilteredCatalogCards(section, preset, genre, year)
             if (loaded.isNotEmpty()) {
                 filteredCatalogCache[cacheKey] = loaded
             }
             if (_activeSection.value == section &&
                 _catalogPresetId.value == preset &&
-                _catalogGenreId.value == genre
+                _catalogGenreId.value == genre &&
+                _catalogYearId.value == year
             ) {
                 _filteredCatalogCards.value = loaded
                 _isLoadingFilteredCatalog.value = false
@@ -414,9 +473,10 @@ class LimioViewModel(
             // Fresh tab switch from sidebar starts cleanly at the top-left of the chosen section
             lastFocusedBrowseKeys.remove(section)
             shelfScrollOffsets.keys.removeAll { it.startsWith("${section.name}|") }
-            sectionFilterState[section] = "all" to ""
+            sectionFilterState[section] = Triple("all", "", "")
             _catalogPresetId.value = "all"
             _catalogGenreId.value = ""
+            _catalogYearId.value = ""
             filteredLoadJob?.cancel()
             _isLoadingFilteredCatalog.value = false
             _filteredCatalogCards.value = emptyList()
@@ -476,18 +536,15 @@ class LimioViewModel(
     }
 
     private fun startBackgroundTabPrefetch() {
-        if (prefetchJob != null) return
+        // In Lite 2 GB edition, load catalog tabs strictly on demand to keep heap & network usage minimal
+        if (BuildConfig.IS_LITE_EDITION || prefetchJob != null) return
         prefetchJob = viewModelScope.launch {
             // Wait 2.6s so initial HOME shelves + poster GPU textures finish decoding with ZERO CPU contention!
             delay(2_600L)
             val orderedSections = listOf(
-                NavSection.SERIES,
                 NavSection.MOVIES,
-                NavSection.DORAMAS,
-                NavSection.TRAILERS,
-                NavSection.ANNOUNCEMENTS,
-                NavSection.ANIMATION,
-                NavSection.SHOWS
+                NavSection.SERIES,
+                NavSection.ANIMATION
             )
             // Sequential 1-at-a-time prefetch leaves 3 of 4 TV CPU cores completely free for 60/120Hz D-Pad UI!
             for (sec in orderedSections) {
@@ -504,17 +561,63 @@ class LimioViewModel(
 
     fun updateSearchQuery(query: String) {
         _searchQuery.value = query
+        triggerSearch(debounceMs = 300L)
+    }
+
+    fun updateSearchMediaType(mediaType: String) {
+        if (_searchMediaType.value == mediaType) return
+        _searchMediaType.value = mediaType
+        triggerSearch(debounceMs = 60L)
+    }
+
+    fun updateSearchGenre(genreId: String) {
+        if (_searchGenreId.value == genreId) return
+        _searchGenreId.value = genreId
+        triggerSearch(debounceMs = 60L)
+    }
+
+    fun updateSearchYear(yearId: String) {
+        if (_searchYearId.value == yearId) return
+        _searchYearId.value = yearId
+        triggerSearch(debounceMs = 60L)
+    }
+
+    fun resetSearchFilters() {
+        _searchMediaType.value = ""
+        _searchGenreId.value = ""
+        _searchYearId.value = ""
+        triggerSearch(debounceMs = 0L)
+    }
+
+    private fun triggerSearch(debounceMs: Long) {
         searchJob?.cancel()
-        if (query.trim().length < 2) {
+        val q = _searchQuery.value.trim()
+        val mType = _searchMediaType.value
+        val genre = _searchGenreId.value
+        val year = _searchYearId.value
+        val hasFilters = mType.isNotBlank() || genre.isNotBlank() || year.isNotBlank()
+        if (q.length < 2 && !hasFilters) {
             _searchResults.value = emptyList()
             _isSearching.value = false
             return
         }
         searchJob = viewModelScope.launch {
             _isSearching.value = true
-            delay(320)
-            _searchResults.value = catalogRepo.searchMulti(query)
-            _isSearching.value = false
+            if (debounceMs > 0L) delay(debounceMs)
+            val found = catalogRepo.searchWithFilters(
+                query = q,
+                mediaTypeFilter = mType,
+                genreId = genre,
+                yearId = year
+            )
+            if (_searchQuery.value.trim() == q &&
+                _searchMediaType.value == mType &&
+                _searchGenreId.value == genre &&
+                _searchYearId.value == year
+            ) {
+                _searchResults.value = found
+                _isSearching.value = false
+            }
         }
     }
 

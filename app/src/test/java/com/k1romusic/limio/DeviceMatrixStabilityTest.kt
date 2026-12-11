@@ -368,7 +368,10 @@ class DeviceMatrixStabilityTest {
     @Test
     fun torrentEngineReliabilityHonestSpeedAndSilkyVerticalScrollSpec() {
         // 1. Embedded libtorrent streaming tuning (4 GB TV vs 1 GB low-RAM stick)
-        val tvCfg = com.k1romusic.limio.player.LimioTorrentStreamer.computeStreamingEngineConfig(isLowRam = false)
+        val tvCfg = com.k1romusic.limio.player.LimioTorrentStreamer.computeStreamingEngineConfig(
+            isLowRam = false,
+            isLiteEdition = false
+        )
         assertTrue(tvCfg.announceToAllTrackers)
         assertTrue(tvCfg.announceToAllTiers)
         assertFalse("DHT must run in parallel with trackers, never fallback-only!", tvCfg.useDhtAsFallback)
@@ -379,7 +382,10 @@ class DeviceMatrixStabilityTest {
         assertTrue(tvCfg.dhtBootstrapNodes.contains("router.bittorrent.com:6881"))
         assertEquals(130, tvCfg.connectionsLimit)
 
-        val stickCfg = com.k1romusic.limio.player.LimioTorrentStreamer.computeStreamingEngineConfig(isLowRam = true)
+        val stickCfg = com.k1romusic.limio.player.LimioTorrentStreamer.computeStreamingEngineConfig(
+            isLowRam = true,
+            isLiteEdition = false
+        )
         assertEquals(55, stickCfg.connectionsLimit)
         assertTrue(stickCfg.usePosixDiskIo)
 
@@ -484,6 +490,36 @@ class DeviceMatrixStabilityTest {
         val torRoute = vm.currentRoute.value as com.k1romusic.limio.ui.ScreenRoute.Player
         assertEquals(1, torRoute.request.alternativeTorrents.size)
         assertEquals("fast_webdl", torRoute.request.alternativeTorrents.first().id)
+    }
+
+    @Test
+    fun liteEditionEnforces2GbProfileAndIsolatedOta() {
+        val liteCfg = com.k1romusic.limio.player.LimioTorrentStreamer.computeStreamingEngineConfig(
+            isLowRam = false,
+            isLiteEdition = true
+        )
+        assertEquals(40, liteCfg.connectionsLimit)
+        assertEquals(180, liteCfg.maxOutRequestQueue)
+        assertEquals(2, liteCfg.aioThreads)
+        assertTrue(liteCfg.usePosixDiskIo)
+
+        val stdCfg = com.k1romusic.limio.player.LimioTorrentStreamer.computeStreamingEngineConfig(
+            isLowRam = false,
+            isLiteEdition = false
+        )
+        assertEquals(130, stdCfg.connectionsLimit)
+        assertEquals(500, stdCfg.maxOutRequestQueue)
+
+        val manifests = LimioUpdateManager.VERSION_MANIFEST_URLS
+        if (BuildConfig.IS_LITE_EDITION) {
+            assertTrue(manifests.all { it.endsWith("/version_lite.json") })
+            assertEquals("com.k1romusic.limio.lite.OTA_INSTALL_STATUS", LimioUpdateManager.ACTION_OTA_INSTALL_STATUS)
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            assertTrue(LimioImageCache.effectiveMaxPixelDim(app, 640) <= 340)
+            assertTrue(LimioImageCache.effectiveMaxPixelDim(app, 960) <= 540)
+        } else {
+            assertTrue(manifests.all { it.endsWith("/version.json") })
+        }
     }
 }
 

@@ -68,6 +68,7 @@ import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.TheaterComedy
@@ -112,6 +113,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -119,6 +123,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -139,12 +144,16 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun LimioBrowseRoot(vm: LimioViewModel) {
+fun LimioBrowseRoot(
+    vm: LimioViewModel,
+    onExitApp: (() -> Unit)? = null
+) {
     val activeSection by vm.activeSection.collectAsStateWithLifecycle()
     val rows by vm.rows.collectAsStateWithLifecycle()
     val isLoadingSection by vm.isLoadingSection.collectAsStateWithLifecycle()
     val catalogPresetId by vm.catalogPresetId.collectAsStateWithLifecycle()
     val catalogGenreId by vm.catalogGenreId.collectAsStateWithLifecycle()
+    val catalogYearId by vm.catalogYearId.collectAsStateWithLifecycle()
     val filteredCatalogCards by vm.filteredCatalogCards.collectAsStateWithLifecycle()
     val isLoadingFilteredCatalog by vm.isLoadingFilteredCatalog.collectAsStateWithLifecycle()
     val tvChannels by vm.tvChannels.collectAsStateWithLifecycle()
@@ -164,6 +173,12 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
     val context = LocalContext.current
 
     var curtainOpen by rememberSaveable { mutableStateOf(false) }
+    var lastCurtainClosedAtMs by remember { mutableStateOf(0L) }
+    LaunchedEffect(curtainOpen) {
+        if (!curtainOpen) {
+            lastCurtainClosedAtMs = System.currentTimeMillis()
+        }
+    }
     val curtainProgressState = animateFloatAsState(
         targetValue = if (curtainOpen) 1f else 0f,
         animationSpec = if (fluidMotion) {
@@ -194,24 +209,55 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
     var focusRetryTick by remember { mutableIntStateOf(0) }
     var historyActionTarget by remember { mutableStateOf<com.k1romusic.limio.model.WatchHistoryEntry?>(null) }
     var confirmClearAllHistory by remember { mutableStateOf(false) }
+    var confirmExitApp by remember { mutableStateOf(false) }
     val resumeStageFocus = remember { FocusRequester() }
     val stageFallbackFocus = remember { FocusRequester() }
     val emptyStageFocus = remember { FocusRequester() }
     val showUpdateModal = updateState.shouldShowPromptModal
-    val anyModalOpen = showUpdateModal || historyActionTarget != null || confirmClearAllHistory
+    val anyModalOpen = showUpdateModal || historyActionTarget != null || confirmClearAllHistory || confirmExitApp
 
-    BackHandler(enabled = historyActionTarget != null || confirmClearAllHistory) {
-        historyActionTarget = null
-        confirmClearAllHistory = false
-        focusRetryTick++
-    }
-
-    BackHandler(enabled = showUpdateModal && !updateState.isDownloading && !updateState.isInstallingSession) {
-        vm.updateManager.dismissPromptForSession()
-    }
-
-    BackHandler(enabled = curtainOpen && !anyModalOpen) {
-        curtainOpen = false
+    // Unified single BackHandler on Browse (zero multi-BackHandler ordering/R8 edge cases):
+    // 1) Close open modal -> 2) Close curtain -> 3) Reset active catalog filter -> 4) Return to HOME -> 5) Prompt exit confirmation
+    BackHandler(enabled = true) {
+        LimioLogger.info(
+            "NAV_BACK",
+            "Browse Back pressed: exit=$confirmExitApp, hist=${historyActionTarget != null}, clear=$confirmClearAllHistory, upd=$showUpdateModal, curtain=$curtainOpen, sec=$activeSection, preset=$catalogPresetId, genre=$catalogGenreId, year=$catalogYearId"
+        )
+        when {
+            confirmExitApp -> {
+                confirmExitApp = false
+                stageChildHasFocus = false
+                focusRetryTick++
+            }
+            historyActionTarget != null || confirmClearAllHistory -> {
+                historyActionTarget = null
+                confirmClearAllHistory = false
+                stageChildHasFocus = false
+                focusRetryTick++
+            }
+            showUpdateModal -> {
+                if (!updateState.isDownloading && !updateState.isInstallingSession) {
+                    vm.updateManager.dismissPromptForSession()
+                }
+            }
+            curtainOpen -> {
+                curtainOpen = false
+            }
+            activeSection.supportsCatalogFilters &&
+                (catalogPresetId != "all" || catalogGenreId.isNotBlank() || catalogYearId.isNotBlank()) -> {
+                vm.resetCatalogFilters()
+                stageChildHasFocus = false
+                focusRetryTick++
+            }
+            activeSection != NavSection.HOME -> {
+                vm.selectSection(NavSection.HOME)
+                stageChildHasFocus = false
+                focusRetryTick++
+            }
+            else -> {
+                confirmExitApp = true
+            }
+        }
     }
 
     val contentSignature by remember {
@@ -222,7 +268,7 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                 NavSection.LIBRARY -> "LIBRARY|${history.size}|${favorites.size}"
                 else -> {
                     val firstRowId = rows.firstOrNull()?.id.orEmpty()
-                    "${activeSection.name}|$isLoadingSection|$firstRowId|${rows.size}|$catalogPresetId|$catalogGenreId|$isLoadingFilteredCatalog|${filteredCatalogCards.size}|${history.size}"
+                    "${activeSection.name}|$isLoadingSection|$firstRowId|${rows.size}|$catalogPresetId|$catalogGenreId|$catalogYearId|$isLoadingFilteredCatalog|${filteredCatalogCards.size}|${history.size}"
                 }
             }
         }
@@ -410,6 +456,36 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             )
         }
 
+        // Air-Mouse / USB Mouse left-edge hover trigger: sliding cursor to the left edge reveals the Curtain!
+        // Non-focusable (zero D-Pad interference), accepts any pointer/HID air-mouse hover, and respects a short close cooldown.
+        if (!curtainOpen && !anyModalOpen) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(28.dp)
+                    .fillMaxHeight()
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (event.type == PointerEventType.Enter || event.type == PointerEventType.Move) {
+                                    val sinceClose = System.currentTimeMillis() - lastCurtainClosedAtMs
+                                    if (sinceClose >= 450L && event.changes.any {
+                                            it.type == PointerType.Mouse ||
+                                                it.type == PointerType.Unknown ||
+                                                it.pressed ||
+                                                event.type == PointerEventType.Enter
+                                        }
+                                    ) {
+                                        curtainOpen = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+            )
+        }
+
         // Pre-mounted GPU Sliding Liquid Glass Curtain (0 ms mount latency, pure RenderNode translationX at 60/120 FPS!)
         SlidingGlassCurtain(
             isOpen = curtainOpen,
@@ -431,6 +507,10 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
             },
             onToggleTheme = { vm.storage.toggleTheme() },
             onCycleAtmosphere = { vm.storage.cycleAtmosphere() },
+            onRequestExit = {
+                curtainOpen = false
+                confirmExitApp = true
+            },
             onCloseCurtain = { curtainOpen = false }
         )
 
@@ -483,6 +563,26 @@ fun LimioBrowseRoot(vm: LimioViewModel) {
                 },
                 onDismiss = {
                     confirmClearAllHistory = false
+                    stageChildHasFocus = false
+                    focusRetryTick++
+                }
+            )
+        }
+
+        if (confirmExitApp) {
+            ExitAppConfirmOverlay(
+                isLiteEdition = BuildConfig.IS_LITE_EDITION,
+                onConfirmExit = {
+                    confirmExitApp = false
+                    if (onExitApp != null) {
+                        onExitApp()
+                    } else {
+                        com.k1romusic.limio.player.LimioTorrentStreamer.stopStream()
+                        (context as? android.app.Activity)?.finish()
+                    }
+                },
+                onDismiss = {
+                    confirmExitApp = false
                     stageChildHasFocus = false
                     focusRetryTick++
                 }
@@ -588,6 +688,102 @@ private fun HistoryItemActionOverlay(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = onDismiss
             )
+        }
+    }
+}
+
+@Composable
+private fun ExitAppConfirmOverlay(
+    isLiteEdition: Boolean,
+    onConfirmExit: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    val exitFocus = remember { FocusRequester() }
+    val cancelFocus = remember { FocusRequester() }
+    val appTitle = if (isLiteEdition) "LIMIO Lite" else "LIMIO"
+
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { exitFocus.requestFocus() }
+    }
+
+    // Full-screen Wink-style cinema confirmation screen so accidental Back presses are impossible to miss
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.stageBgColor.copy(alpha = 0.94f))
+            .pointerInput(Unit) { detectTapGestures { onDismiss() } }
+    ) {
+        val modalShape = RoundedCornerShape(28.dp)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .width(580.dp)
+                .clip(modalShape)
+                .background(palette.glassModalFill, modalShape)
+                .border(1.dp, palette.accentSky.copy(alpha = 0.40f), modalShape)
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(horizontal = 36.dp, vertical = 32.dp)
+        ) {
+            LimioBrandEmblem(size = 54.dp, withTitaniumTile = true)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "Закрыть $appTitle?",
+                color = palette.textPrimary,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "Вы действительно хотите выйти и закрыть приложение?",
+                color = palette.textPrimary.copy(alpha = 0.90f),
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "Чтобы вернуться в приложение, нажмите «Отмена» или кнопку «Назад» на пульте.",
+                color = palette.textSecondary,
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                LimioActionButton(
+                    text = "Закрыть",
+                    primary = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(exitFocus)
+                        .focusProperties {
+                            right = cancelFocus
+                            down = cancelFocus
+                            left = exitFocus
+                            up = exitFocus
+                        },
+                    onClick = onConfirmExit
+                )
+                LimioActionButton(
+                    text = "Отмена",
+                    primary = false,
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(cancelFocus)
+                        .focusProperties {
+                            left = exitFocus
+                            up = exitFocus
+                            right = cancelFocus
+                            down = cancelFocus
+                        },
+                    onClick = onDismiss
+                )
+            }
         }
     }
 }
@@ -837,12 +1033,13 @@ private fun SlidingGlassCurtain(
     onCycleMotion: () -> Unit,
     onToggleTheme: () -> Unit,
     onCycleAtmosphere: () -> Unit,
+    onRequestExit: () -> Unit,
     onCloseCurtain: () -> Unit
 ) {
     val palette = LocalGlassPalette.current
     val shape = RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp)
-    val navEntries = NavSection.entries
-    val footerCount = if (showMemcToggle) 3 else 2
+    val navEntries = remember { NavSection.sidebarEntries }
+    val footerCount = if (showMemcToggle) 4 else 3
     val totalRows = navEntries.size + footerCount
     val rowRequesters = remember(totalRows) { List(totalRows) { FocusRequester() } }
     val drawerScrollState = rememberScrollState()
@@ -928,7 +1125,7 @@ private fun SlidingGlassCurtain(
                     maxLines = 1
                 )
                 Text(
-                    text = "by K1RO MUSIC",
+                    text = if (BuildConfig.IS_LITE_EDITION) "LITE · K1RO MUSIC" else "by K1RO MUSIC",
                     color = palette.accentSky,
                     fontSize = 8.5.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -981,13 +1178,21 @@ private fun SlidingGlassCurtain(
                     modifier = rowFocusModifier(themeIdx),
                     onClick = onToggleTheme
                 )
-                val atmoIdx = footerIdx
+                val atmoIdx = footerIdx++
                 DrawerNavRow(
                     title = atmosphereTheme.menuLabel,
                     icon = Icons.Rounded.AcUnit,
                     isSelected = atmosphereTheme != AtmosphereTheme.NONE,
                     modifier = rowFocusModifier(atmoIdx),
                     onClick = onCycleAtmosphere
+                )
+                val exitIdx = footerIdx
+                DrawerNavRow(
+                    title = "Выйти из приложения",
+                    icon = Icons.Rounded.PowerSettingsNew,
+                    isSelected = false,
+                    modifier = rowFocusModifier(exitIdx),
+                    onClick = onRequestExit
                 )
             }
         }
@@ -1124,11 +1329,11 @@ private fun CatalogFilterChip(
         Text(
             text = text,
             color = fg,
-            fontSize = 12.2.sp,
+            fontSize = 11.8.sp,
             fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.5.dp)
         )
     }
 }
@@ -1150,6 +1355,7 @@ private fun CatalogShelvesPane(
     val isLoading by vm.isLoadingSection.collectAsStateWithLifecycle()
     val selectedPresetId by vm.catalogPresetId.collectAsStateWithLifecycle()
     val selectedGenreId by vm.catalogGenreId.collectAsStateWithLifecycle()
+    val selectedYearId by vm.catalogYearId.collectAsStateWithLifecycle()
     val filteredCards by vm.filteredCatalogCards.collectAsStateWithLifecycle()
     val isLoadingFiltered by vm.isLoadingFilteredCatalog.collectAsStateWithLifecycle()
     val history by vm.storage.history.collectAsStateWithLifecycle()
@@ -1179,14 +1385,18 @@ private fun CatalogShelvesPane(
         if (rows.isEmpty() && filteredCards.isEmpty()) return@LaunchedEffect
         delay(360L)
         val isTrailerTab = section == NavSection.TRAILERS
+        if (BuildConfig.IS_LITE_EDITION && isTrailerTab) return@LaunchedEffect
+        val maxCards = if (BuildConfig.IS_LITE_EDITION) 10 else 48
+        val maxShelves = if (BuildConfig.IS_LITE_EDITION) 2 else 10
+        val maxPerShelf = if (BuildConfig.IS_LITE_EDITION) 5 else 8
         val urlsToPrewarm = buildList {
             if (filteredCards.isNotEmpty()) {
-                for (card in filteredCards.take(48)) {
+                for (card in filteredCards.take(maxCards)) {
                     if (card.posterUrl.isNotBlank()) add(card.posterUrl)
                 }
             } else {
-                for (shelf in rows.take(10)) {
-                    for (card in shelf.items.take(8)) {
+                for (shelf in rows.take(maxShelves)) {
+                    for (card in shelf.items.take(maxPerShelf)) {
                         val u = if (isTrailerTab) card.backdropUrl.ifBlank { card.posterUrl } else card.posterUrl
                         if (u.isNotBlank()) add(u)
                     }
@@ -1222,6 +1432,11 @@ private fun CatalogShelvesPane(
     LaunchedEffect(topRegionFocused, topRegionFocusTick) {
         if (topRegionFocused) {
             delay(140L)
+            var waits = 0
+            while (topRegionFocused && columnState.isScrollInProgress && waits < 8) {
+                delay(40L)
+                waits++
+            }
             if (topRegionFocused && !columnState.isScrollInProgress) {
                 val firstIdx = columnState.firstVisibleItemIndex
                 val firstOff = columnState.firstVisibleItemScrollOffset
@@ -1257,9 +1472,19 @@ private fun CatalogShelvesPane(
     }
 
     val supportsFilters = section.supportsCatalogFilters
-    val isFilteredMode = supportsFilters && (selectedPresetId != "all" || selectedGenreId.isNotBlank())
+    val isFilteredMode = supportsFilters &&
+        (selectedPresetId != "all" || selectedGenreId.isNotBlank() || selectedYearId.isNotBlank())
     val presets = remember(section) { CatalogFilterCatalog.presetsFor(section) }
     val genres = remember(section) { CatalogFilterCatalog.genresFor(section) }
+    val years = remember { CatalogFilterCatalog.years() }
+    val genrePreviewTiles = remember(section) {
+        if (section == NavSection.HOME) {
+            CatalogFilterCatalog.genrePreviewTilesFor(NavSection.MOVIES).take(6) +
+                CatalogFilterCatalog.genrePreviewTilesFor(NavSection.SERIES).filter { it.id in setOf("g_tv_detective", "g_tv_crime", "g_tv_doramas") }
+        } else {
+            CatalogFilterCatalog.genrePreviewTilesFor(section)
+        }
+    }
 
     if (!isFilteredMode && isLoading && rows.isEmpty()) {
         val loadingMsg = if (section == NavSection.HOME) {
@@ -1366,23 +1591,33 @@ private fun CatalogShelvesPane(
             } else {
                 item(key = "section_header", contentType = "section_header") {
                     Column {
-                        Text(
-                            text = section.title,
-                            color = palette.textPrimary,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        Text(
-                            text = section.subtitle,
-                            color = palette.textSecondary,
-                            fontSize = 12.sp
-                        )
+                        Row(
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = section.title,
+                                color = palette.textPrimary,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = section.subtitle,
+                                color = palette.textSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(bottom = 2.dp)
+                            )
+                        }
 
                         if (supportsFilters) {
-                            Spacer(Modifier.height(7.dp))
+                            Spacer(Modifier.height(5.dp))
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp),
-                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 items(
                                     items = presets,
@@ -1405,10 +1640,10 @@ private fun CatalogShelvesPane(
                                 }
                             }
 
-                            Spacer(Modifier.height(4.dp))
+                            Spacer(Modifier.height(3.dp))
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp),
-                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 items(
                                     items = genres,
@@ -1429,6 +1664,31 @@ private fun CatalogShelvesPane(
                                     )
                                 }
                             }
+
+                            Spacer(Modifier.height(3.dp))
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                items(
+                                    items = years,
+                                    key = { "year_${it.id.ifEmpty { "all" }}" },
+                                    contentType = { "filter_chip" }
+                                ) { yearOpt ->
+                                    val chipKey = "chip_year_${yearOpt.id.ifEmpty { "all" }}"
+                                    val isSel = selectedYearId == yearOpt.id
+                                    CatalogFilterChip(
+                                        text = yearOpt.label,
+                                        selected = isSel,
+                                        modifier = Modifier
+                                            .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                            .onFocusChanged {
+                                                if (it.isFocused) recordFocus(chipKey, true)
+                                            },
+                                        onClick = { vm.selectCatalogYear(yearOpt.id) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1437,9 +1697,11 @@ private fun CatalogShelvesPane(
             if (isFilteredMode) {
                 val activePresetLabel = presets.firstOrNull { it.id == selectedPresetId }?.label.orEmpty()
                 val activeGenreLabel = genres.firstOrNull { it.id == selectedGenreId }?.label.orEmpty()
+                val activeYearLabel = years.firstOrNull { it.id == selectedYearId }?.label.orEmpty()
                 val summaryTitle = buildList {
                     if (selectedPresetId != "all" && activePresetLabel.isNotBlank()) add(activePresetLabel)
                     if (selectedGenreId.isNotBlank() && activeGenreLabel.isNotBlank()) add(activeGenreLabel)
+                    if (selectedYearId.isNotBlank() && activeYearLabel.isNotBlank()) add(activeYearLabel)
                 }.joinToString("  ·  ").ifBlank { section.title }
 
                 item(key = "filtered_summary_bar", contentType = "filtered_summary") {
@@ -1622,11 +1884,201 @@ private fun CatalogShelvesPane(
                         stageFallbackFocus = stageFallbackFocus,
                         onSaveScroll = onSaveShelfScroll,
                         onRecordFocus = recordFocus,
-                        onOpenCard = openCardAction
+                        onOpenCard = openCardAction,
+                        onOpenAll = row.openSection?.let { targetSec ->
+                            {
+                                vm.openCatalogList(
+                                    section = targetSec,
+                                    presetId = row.openPresetId,
+                                    genreId = row.openGenreId
+                                )
+                            }
+                        }
+                    )
+                }
+
+                // Kinopoisk-style visual Genre Preview Cards at the bottom of Home / Movies / Series / Animation
+                if (genrePreviewTiles.isNotEmpty() && rows.isNotEmpty()) {
+                    item(key = "genre_preview_shelf_${section.name}", contentType = "genre_preview_shelf") {
+                        val shelfTitle = when (section) {
+                            NavSection.MOVIES -> "Фильмы по жанрам"
+                            NavSection.SERIES -> "Сериалы по жанрам"
+                            NavSection.ANIMATION -> "Категории анимации"
+                            else -> "Выбрать по жанру"
+                        }
+                        val allLoadedCards = remember(rows) { rows.flatMap { it.items } }
+                        GenrePreviewShelf(
+                            title = shelfTitle,
+                            tiles = genrePreviewTiles,
+                            backdropCandidates = allLoadedCards,
+                            rememberedKey = rememberedKey,
+                            resumeStageFocus = resumeStageFocus,
+                            onRecordFocus = recordFocus,
+                            onSelectTile = { tile ->
+                                val targetSection = when {
+                                    section != NavSection.HOME -> section
+                                    tile.id.startsWith("g_tv_") -> NavSection.SERIES
+                                    else -> NavSection.MOVIES
+                                }
+                                vm.openCatalogList(
+                                    section = targetSection,
+                                    presetId = tile.presetId,
+                                    genreId = tile.genreId
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GenrePreviewShelf(
+    title: String,
+    tiles: List<com.k1romusic.limio.model.GenrePreviewTile>,
+    backdropCandidates: List<MediaCard>,
+    rememberedKey: String,
+    resumeStageFocus: FocusRequester,
+    onRecordFocus: (String, Boolean) -> Unit,
+    onSelectTile: (com.k1romusic.limio.model.GenrePreviewTile) -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    val tileBackdrops = remember(tiles, backdropCandidates) {
+        val usedUrls = HashSet<String>()
+        tiles.associate { tile ->
+            val wantedInt = tile.genreId.toIntOrNull()
+            val matched = backdropCandidates.firstOrNull { card ->
+                card.backdropUrl.isNotBlank() &&
+                    !usedUrls.contains(card.backdropUrl) &&
+                    (wantedInt == null || card.genreIds.contains(wantedInt))
+            } ?: backdropCandidates.firstOrNull { card ->
+                card.backdropUrl.isNotBlank() && !usedUrls.contains(card.backdropUrl)
+            }
+            val url = matched?.backdropUrl.orEmpty()
+            if (url.isNotBlank()) usedUrls.add(url)
+            tile.id to url
+        }
+    }
+
+    Column {
+        Text(
+            text = title,
+            color = palette.textPrimary,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(Modifier.height(8.dp))
+        CompositionLocalProvider(LocalBringIntoViewSpec provides CalmTvBringIntoViewSpec) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.focusRestorer()
+            ) {
+                items(
+                    items = tiles,
+                    key = { it.id },
+                    contentType = { "genre_preview_card" }
+                ) { tile ->
+                    val itemKey = "gtile_${tile.id}"
+                    GenrePreviewCard(
+                        tile = tile,
+                        backdropUrl = tileBackdrops[tile.id].orEmpty(),
+                        modifier = Modifier
+                            .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                            .onFocusChanged { if (it.isFocused) onRecordFocus(itemKey, false) },
+                        onClick = { onSelectTile(tile) }
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun GenrePreviewCard(
+    tile: com.k1romusic.limio.model.GenrePreviewTile,
+    backdropUrl: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = LocalGlassPalette.current
+    var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.045f)
+    val shape = RoundedCornerShape(16.dp)
+    val accent = Color(tile.accentHex)
+
+    Box(
+        modifier = modifier
+            .width(204.dp)
+            .height(110.dp)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .clip(shape)
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(accent.copy(alpha = 0.92f), Color(0xFF0A0E17))
+                )
+            )
+            .border(
+                width = if (focused) 2.2.dp else 1.dp,
+                color = if (focused) palette.focusBorder else palette.glassSubtleBorder,
+                shape = shape
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        if (backdropUrl.isNotBlank()) {
+            LimioRemoteImage(
+                url = backdropUrl,
+                contentDescription = tile.label,
+                contentScale = ContentScale.Crop,
+                maxPixelDim = 420,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = if (focused) 0.62f else 0.48f }
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            accent.copy(alpha = 0.28f),
+                            Color(0xDD060910)
+                        )
+                    )
+                )
+        )
+        Column(
+            verticalArrangement = Arrangement.Bottom,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            Text(
+                text = tile.label,
+                color = Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = tile.subtitle,
+                color = if (focused) palette.accentSky else Color(0xCCCBD5E1),
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -1646,7 +2098,8 @@ private fun CatalogShelfRow(
     stageFallbackFocus: FocusRequester,
     onSaveScroll: (Int, Int) -> Unit,
     onRecordFocus: (String, Boolean) -> Unit,
-    onOpenCard: (MediaCard) -> Unit
+    onOpenCard: (MediaCard) -> Unit,
+    onOpenAll: (() -> Unit)? = null
 ) {
     val palette = LocalGlassPalette.current
     val rowState = rememberSaveable(sectionName, row.id, saver = LazyListState.Saver) {
@@ -1662,12 +2115,32 @@ private fun CatalogShelfRow(
     } else -1
 
     Column {
-        Text(
-            text = row.title,
-            color = palette.textPrimary,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = row.title,
+                color = palette.textPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (onOpenAll != null) {
+                val allBtnKey = "openall_${row.id}"
+                CatalogFilterChip(
+                    text = "Все →",
+                    selected = false,
+                    modifier = Modifier
+                        .then(if (rememberedKey == allBtnKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .onFocusChanged { if (it.isFocused) onRecordFocus(allBtnKey, rowRevealsPageHeader) },
+                    onClick = onOpenAll
+                )
+            }
+        }
         Spacer(Modifier.height(7.dp))
         CompositionLocalProvider(LocalBringIntoViewSpec provides CalmTvBringIntoViewSpec) {
             LazyRow(
@@ -1796,8 +2269,15 @@ private fun SearchPane(
 ) {
     val palette = LocalGlassPalette.current
     val query by vm.searchQuery.collectAsStateWithLifecycle()
+    val searchMediaType by vm.searchMediaType.collectAsStateWithLifecycle()
+    val searchGenreId by vm.searchGenreId.collectAsStateWithLifecycle()
+    val searchYearId by vm.searchYearId.collectAsStateWithLifecycle()
     val results by vm.searchResults.collectAsStateWithLifecycle()
     val isSearching by vm.isSearching.collectAsStateWithLifecycle()
+    val mediaTypes = remember { CatalogFilterCatalog.searchMediaTypes() }
+    val searchGenres = remember { CatalogFilterCatalog.searchGenres() }
+    val searchYears = remember { CatalogFilterCatalog.years() }
+    val hasSearchFilters = searchMediaType.isNotBlank() || searchGenreId.isNotBlank() || searchYearId.isNotBlank()
     var voiceStatusHint by remember { mutableStateOf("") }
     val gridCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.85f, behindFraction = 0.5f) }
     val gridState = rememberLazyGridState(cacheWindow = gridCacheWindow)
@@ -1915,7 +2395,7 @@ private fun SearchPane(
         // Quick remote-friendly Russian letter strip so typing with TV remote takes seconds even without keyboard!
         val firstSearchResultFocus = remember { FocusRequester() }
         val firstAlphabetFocus = remember { FocusRequester() }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
         LazyRow(
             contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1928,16 +2408,7 @@ private fun SearchPane(
                 LimioActionButton(
                     text = key,
                     modifier = Modifier
-                        .then(if (idx == 0) Modifier.focusRequester(firstAlphabetFocus) else Modifier)
-                        .onPreviewKeyEvent { ev ->
-                            if (ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
-                                ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN &&
-                                results.isNotEmpty() && !isSearching
-                            ) {
-                                runCatching { firstSearchResultFocus.requestFocus() }
-                                true
-                            } else false
-                        },
+                        .then(if (idx == 0) Modifier.focusRequester(firstAlphabetFocus) else Modifier),
                     onClick = {
                         when (key) {
                             "Пробел" -> vm.updateSearchQuery("$query ")
@@ -1949,7 +2420,85 @@ private fun SearchPane(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        // Zona / Kinopoisk-style Search Filters: Type + Year + Genre (works both standalone and with query!)
+        Spacer(Modifier.height(8.dp))
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            items(
+                items = mediaTypes,
+                key = { "stype_${it.id.ifEmpty { "all" }}" },
+                contentType = { "search_filter_chip" }
+            ) { typeOpt ->
+                val chipKey = "s_type_${typeOpt.id.ifEmpty { "all" }}"
+                CatalogFilterChip(
+                    text = typeOpt.label,
+                    selected = searchMediaType == typeOpt.id,
+                    modifier = Modifier
+                        .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .onFocusChanged { if (it.isFocused) recordFocus(chipKey) },
+                    onClick = { vm.updateSearchMediaType(typeOpt.id) }
+                )
+            }
+            items(
+                items = searchYears,
+                key = { "syear_${it.id.ifEmpty { "all" }}" },
+                contentType = { "search_filter_chip" }
+            ) { yearOpt ->
+                val chipKey = "s_year_${yearOpt.id.ifEmpty { "all" }}"
+                CatalogFilterChip(
+                    text = yearOpt.label,
+                    selected = searchYearId == yearOpt.id,
+                    modifier = Modifier
+                        .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .onFocusChanged { if (it.isFocused) recordFocus(chipKey) },
+                    onClick = { vm.updateSearchYear(yearOpt.id) }
+                )
+            }
+            if (hasSearchFilters) {
+                item(key = "sfilter_reset", contentType = "search_filter_chip") {
+                    CatalogFilterChip(
+                        text = "✕ Сбросить",
+                        selected = false,
+                        onClick = { vm.resetSearchFilters() }
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(5.dp))
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            items(
+                items = searchGenres,
+                key = { "sgenre_${it.id.ifEmpty { "all" }}" },
+                contentType = { "search_filter_chip" }
+            ) { genreOpt ->
+                val chipKey = "s_genre_${genreOpt.id.ifEmpty { "all" }}"
+                CatalogFilterChip(
+                    text = genreOpt.label,
+                    selected = searchGenreId == genreOpt.id,
+                    modifier = Modifier
+                        .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
+                                ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN &&
+                                results.isNotEmpty() && !isSearching
+                            ) {
+                                runCatching { firstSearchResultFocus.requestFocus() }
+                                true
+                            } else false
+                        }
+                        .onFocusChanged { if (it.isFocused) recordFocus(chipKey) },
+                    onClick = { vm.updateSearchGenre(genreOpt.id) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
 
         if (isSearching) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1982,11 +2531,21 @@ private fun SearchPane(
                     }
                 }
             }
-        } else if (query.trim().length >= 2) {
+        } else if (query.trim().length >= 2 || hasSearchFilters) {
             Text(
-                text = "Ничего не найдено по запросу «$query».",
+                text = if (query.trim().length >= 2) {
+                    "Ничего не найдено по запросу «$query» с выбранными фильтрами."
+                } else {
+                    "По выбранным фильтрам ничего не найдено — попробуйте изменить год или жанр."
+                },
                 color = palette.textSecondary,
                 fontSize = 15.sp
+            )
+        } else {
+            Text(
+                text = "Введите название, нажмите «🎤 Голос» или выберите жанр и год выше — каталог подберётся сразу.",
+                color = palette.textMuted,
+                fontSize = 14.sp
             )
         }
     }
