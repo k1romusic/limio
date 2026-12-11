@@ -543,7 +543,8 @@ data class TvChannel(
     val streamUrls: List<String>,
     val epgId: String = "",
     val currentProgram: TvProgramItem? = null,
-    val nextProgram: TvProgramItem? = null
+    val nextProgram: TvProgramItem? = null,
+    val streamHeaders: Map<String, Map<String, String>> = emptyMap()
 )
 
 data class PlaybackRequest(

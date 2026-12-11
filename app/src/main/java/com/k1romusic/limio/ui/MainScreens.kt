@@ -1,9 +1,15 @@
 package com.k1romusic.limio.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.KeyEvent as AndroidKeyEvent
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -54,17 +60,23 @@ import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AcUnit
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayCircle
@@ -121,8 +133,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -2273,6 +2287,8 @@ private fun SearchPane(
     curtainOpen: Boolean = false
 ) {
     val palette = LocalGlassPalette.current
+    val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val query by vm.searchQuery.collectAsStateWithLifecycle()
     val searchMediaType by vm.searchMediaType.collectAsStateWithLifecycle()
     val searchGenreId by vm.searchGenreId.collectAsStateWithLifecycle()
@@ -2284,8 +2300,15 @@ private fun SearchPane(
     val searchYears = remember { CatalogFilterCatalog.years() }
     val hasSearchFilters = searchMediaType.isNotBlank() || searchGenreId.isNotBlank() || searchYearId.isNotBlank()
     var voiceStatusHint by remember { mutableStateOf("") }
+    var isVoiceListening by remember { mutableStateOf(false) }
+    var liveVoicePartial by remember { mutableStateOf("") }
+    var showFullOnScreenKeyboard by remember { mutableStateOf(false) }
+    var speechRecognizerRef by remember { mutableStateOf<SpeechRecognizer?>(null) }
+
     val gridCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.85f, behindFraction = 0.5f) }
     val gridState = rememberLazyGridState(cacheWindow = gridCacheWindow)
+    val searchFieldFocus = remember { FocusRequester() }
+    val firstSearchResultFocus = remember { FocusRequester() }
     var rememberedKey by remember {
         mutableStateOf(vm.getRememberedBrowseFocusKey(NavSection.SEARCH))
     }
@@ -2305,7 +2328,30 @@ private fun SearchPane(
         vm.rememberBrowseFocusKey(NavSection.SEARCH, itemKey)
     }
 
-    val voiceLauncher = rememberLauncherForActivityResult(
+    fun stopInlineVoice() {
+        runCatching { speechRecognizerRef?.stopListening() }
+        runCatching { speechRecognizerRef?.cancel() }
+        runCatching { speechRecognizerRef?.destroy() }
+        speechRecognizerRef = null
+        isVoiceListening = false
+        liveVoicePartial = ""
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            stopInlineVoice()
+        }
+    }
+
+    BackHandler(enabled = isVoiceListening || showFullOnScreenKeyboard) {
+        if (isVoiceListening) {
+            stopInlineVoice()
+        } else {
+            showFullOnScreenKeyboard = false
+        }
+    }
+
+    val voiceFallbackLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
@@ -2320,238 +2366,533 @@ private fun SearchPane(
         }
     }
 
-    val quickRusAlphabet = remember {
+    fun launchSystemVoiceFallback() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Произнесите название фильма или сериала")
+        }
+        runCatching {
+            voiceFallbackLauncher.launch(intent)
+        }.onFailure {
+            voiceStatusHint = "Голосовой сервис Google недоступен на этом устройстве — используйте клавиатуру."
+        }
+    }
+
+    fun startInlineVoiceRecognition() {
+        if (isVoiceListening) {
+            stopInlineVoice()
+            return
+        }
+        voiceStatusHint = ""
+        keyboardController?.hide()
+        showFullOnScreenKeyboard = false
+
+        val canUseInline = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+        if (!canUseInline) {
+            launchSystemVoiceFallback()
+            return
+        }
+
+        val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+        if (sr == null) {
+            launchSystemVoiceFallback()
+            return
+        }
+        speechRecognizerRef = sr
+        isVoiceListening = true
+        liveVoicePartial = ""
+
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                isVoiceListening = true
+            }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) {
+                stopInlineVoice()
+                if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    voiceStatusHint = "Не расслышал — нажмите на микрофон и повторите."
+                } else {
+                    launchSystemVoiceFallback()
+                }
+            }
+            override fun onResults(resultsBundle: Bundle?) {
+                val spoken = resultsBundle
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    .orEmpty()
+                stopInlineVoice()
+                if (spoken.isNotBlank()) {
+                    voiceStatusHint = ""
+                    vm.updateSearchQuery(spoken)
+                }
+            }
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    .orEmpty()
+                if (partial.isNotBlank()) {
+                    liveVoicePartial = partial
+                }
+            }
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        val listenIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+        runCatching {
+            sr.startListening(listenIntent)
+        }.onFailure {
+            stopInlineVoice()
+            launchSystemVoiceFallback()
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startInlineVoiceRecognition()
+        } else {
+            launchSystemVoiceFallback()
+        }
+    }
+
+    fun onMicPressed() {
+        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            startInlineVoiceRecognition()
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    // Full Russian ЙЦУКЕН 4-row TV keyboard (fits 100% of screen width with ZERO scrolling; toggled by ⌨ button)
+    val fullTvKeyboardRows = remember {
         listOf(
-            "А","Б","В","Г","Д","Е","Ж","З","И","К","Л","М","Н","О","П","Р",
-            "С","Т","У","Ф","Х","Ц","Ч","Ш","Щ","Э","Ю","Я","Пробел","⌫"
+            listOf("Й", "Ц", "У", "К", "Е", "Н", "Г", "Ш", "Щ", "З", "Х", "Ъ"),
+            listOf("Ф", "Ы", "В", "А", "П", "Р", "О", "Л", "Д", "Ж", "Э", "⌫"),
+            listOf("Я", "Ч", "С", "М", "И", "Т", "Ь", "Б", "Ю", "Ё", "Пробел", "Найти")
         )
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(start = 40.dp, end = 40.dp, top = 26.dp, bottom = 24.dp)
-    ) {
-        Text(
-            text = "Поиск кино, сериалов, шоу и актёров",
-            color = palette.textPrimary,
-            fontSize = 23.sp,
-            fontWeight = FontWeight.ExtraBold
-        )
-        Spacer(Modifier.height(12.dp))
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxWidth()
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 40.dp, end = 40.dp, top = 20.dp, bottom = 20.dp)
         ) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { vm.updateSearchQuery(it) },
-                placeholder = { Text("Название фильма, сериала или актёр...", color = palette.textMuted) },
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = palette.textPrimary,
-                    unfocusedTextColor = palette.textPrimary,
-                    focusedBorderColor = palette.accentSky,
-                    unfocusedBorderColor = palette.glassSubtleBorder,
-                    cursorColor = palette.accentSky,
-                    focusedContainerColor = palette.cardPlaceholder.copy(alpha = 0.7f),
-                    unfocusedContainerColor = palette.cardPlaceholder.copy(alpha = 0.5f)
-                ),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(1f)
-            )
-
-            LimioActionButton(
-                text = "🎤 Голос",
-                primary = true,
-                modifier = Modifier
-                    .then(if (rememberedKey == "search_voice") Modifier.focusRequester(resumeStageFocus) else Modifier)
-                    .focusRequester(stageFallbackFocus)
-                    .onFocusChanged { if (it.isFocused) recordFocus("search_voice") },
-                onClick = {
-                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
-                        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Произнесите название фильма или сериала")
-                    }
-                    runCatching {
-                        voiceLauncher.launch(intent)
-                    }.onFailure {
-                        voiceStatusHint = "На этом устройстве нет голосового сервиса Google — используйте экранные буквы ниже или микрофон на клавиатуре пульта."
-                    }
-                }
-            )
-            if (query.isNotBlank()) {
-                LimioActionButton(
-                    text = "Очистить",
-                    onClick = { vm.updateSearchQuery("") }
-                )
-            }
-        }
-
-        if (voiceStatusHint.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(text = voiceStatusHint, color = palette.accentSky, fontSize = 12.sp)
-        }
-
-        // Quick remote-friendly Russian letter strip so typing with TV remote takes seconds even without keyboard!
-        val firstSearchResultFocus = remember { FocusRequester() }
-        val firstAlphabetFocus = remember { FocusRequester() }
-        Spacer(Modifier.height(8.dp))
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            itemsIndexed(
-                items = quickRusAlphabet,
-                key = { _, key -> "ru_key_$key" },
-                contentType = { _, _ -> "alphabet_key" }
-            ) { idx, key ->
-                LimioActionButton(
-                    text = key,
+            // Zona-style clean top Search Bar: [ 🎤 ]  [ 🔍 Поиск... ✕ ]  [ ⌨ ]
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                // Circular Zona-style Mic button — click and speak immediately!
+                var micFocused by remember { mutableStateOf(false) }
+                val micScale = rememberFluidFocusScale(micFocused, focusedScale = 1.08f)
+                Surface(
+                    color = when {
+                        isVoiceListening -> Color(0xFFEF4444)
+                        micFocused -> palette.focusFill
+                        else -> Color(0xFF0284C7)
+                    },
+                    shape = CircleShape,
+                    border = BorderStroke(
+                        width = if (micFocused || isVoiceListening) 2.2.dp else 1.dp,
+                        color = if (micFocused) palette.focusBorder else palette.accentSky.copy(alpha = 0.7f)
+                    ),
                     modifier = Modifier
-                        .then(if (idx == 0) Modifier.focusRequester(firstAlphabetFocus) else Modifier),
-                    onClick = {
-                        when (key) {
-                            "Пробел" -> vm.updateSearchQuery("$query ")
-                            "⌫" -> if (query.isNotEmpty()) vm.updateSearchQuery(query.dropLast(1))
-                            else -> vm.updateSearchQuery(query + key.lowercase(Locale.ROOT))
+                        .size(50.dp)
+                        .graphicsLayer {
+                            val s = micScale.value
+                            scaleX = s
+                            scaleY = s
                         }
+                        .then(if (rememberedKey == "search_voice") Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .focusRequester(stageFallbackFocus)
+                        .onFocusChanged {
+                            micFocused = it.isFocused
+                            if (it.isFocused) recordFocus("search_voice")
+                        }
+                        .tvClickable(onClick = { onMicPressed() })
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "Голосовой поиск",
+                            tint = if (micFocused && !isVoiceListening) palette.focusText else Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
                     }
-                )
-            }
-        }
-
-        // Zona / Kinopoisk-style Search Filters: Type + Year + Genre (works both standalone and with query!)
-        Spacer(Modifier.height(8.dp))
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            items(
-                items = mediaTypes,
-                key = { "stype_${it.id.ifEmpty { "all" }}" },
-                contentType = { "search_filter_chip" }
-            ) { typeOpt ->
-                val chipKey = "s_type_${typeOpt.id.ifEmpty { "all" }}"
-                CatalogFilterChip(
-                    text = typeOpt.label,
-                    selected = searchMediaType == typeOpt.id,
-                    modifier = Modifier
-                        .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
-                        .onFocusChanged { if (it.isFocused) recordFocus(chipKey) },
-                    onClick = { vm.updateSearchMediaType(typeOpt.id) }
-                )
-            }
-            items(
-                items = searchYears,
-                key = { "syear_${it.id.ifEmpty { "all" }}" },
-                contentType = { "search_filter_chip" }
-            ) { yearOpt ->
-                val chipKey = "s_year_${yearOpt.id.ifEmpty { "all" }}"
-                CatalogFilterChip(
-                    text = yearOpt.label,
-                    selected = searchYearId == yearOpt.id,
-                    modifier = Modifier
-                        .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
-                        .onFocusChanged { if (it.isFocused) recordFocus(chipKey) },
-                    onClick = { vm.updateSearchYear(yearOpt.id) }
-                )
-            }
-            if (hasSearchFilters) {
-                item(key = "sfilter_reset", contentType = "search_filter_chip") {
-                    CatalogFilterChip(
-                        text = "✕ Сбросить",
-                        selected = false,
-                        onClick = { vm.resetSearchFilters() }
-                    )
                 }
-            }
-        }
 
-        Spacer(Modifier.height(5.dp))
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            items(
-                items = searchGenres,
-                key = { "sgenre_${it.id.ifEmpty { "all" }}" },
-                contentType = { "search_filter_chip" }
-            ) { genreOpt ->
-                val chipKey = "s_genre_${genreOpt.id.ifEmpty { "all" }}"
-                CatalogFilterChip(
-                    text = genreOpt.label,
-                    selected = searchGenreId == genreOpt.id,
+                // Rounded Pill Search Input — opens full system keyboard on click/OK just like Zona
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { vm.updateSearchQuery(it) },
+                    placeholder = {
+                        Text(
+                            text = "Поиск фильма, сериала или актёра…",
+                            color = palette.textMuted
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
+                    trailingIcon = if (query.isNotBlank()) {
+                        {
+                            Surface(
+                                color = Color.Transparent,
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .tvClickable(onClick = { vm.updateSearchQuery("") })
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Очистить",
+                                        tint = palette.textSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else null,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = {
+                            keyboardController?.hide()
+                            if (results.isNotEmpty()) {
+                                runCatching { firstSearchResultFocus.requestFocus() }
+                            }
+                        }
+                    ),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = palette.textPrimary,
+                        unfocusedTextColor = palette.textPrimary,
+                        focusedBorderColor = palette.accentSky,
+                        unfocusedBorderColor = palette.glassSubtleBorder,
+                        cursorColor = palette.accentSky,
+                        focusedContainerColor = palette.cardPlaceholder.copy(alpha = 0.78f),
+                        unfocusedContainerColor = palette.cardPlaceholder.copy(alpha = 0.52f)
+                    ),
+                    shape = RoundedCornerShape(26.dp),
                     modifier = Modifier
-                        .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .weight(1f)
+                        .focusRequester(searchFieldFocus)
+                        .onFocusChanged {
+                            if (it.isFocused) recordFocus("search_input")
+                        }
                         .onPreviewKeyEvent { ev ->
                             if (ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
-                                ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN &&
-                                results.isNotEmpty() && !isSearching
+                                (ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
+                                    ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_ENTER)
                             ) {
-                                runCatching { firstSearchResultFocus.requestFocus() }
-                                true
+                                keyboardController?.show()
+                                false
                             } else false
                         }
-                        .onFocusChanged { if (it.isFocused) recordFocus(chipKey) },
-                    onClick = { vm.updateSearchGenre(genreOpt.id) }
                 )
-            }
-        }
 
-        Spacer(Modifier.height(12.dp))
-
-        if (isSearching) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = palette.accentSky)
-            }
-        } else if (results.isNotEmpty()) {
-            CompositionLocalProvider(LocalBringIntoViewSpec provides SmoothVerticalCatalogBringIntoViewSpec) {
-                LazyVerticalGrid(
-                    state = gridState,
-                    columns = GridCells.Adaptive(minSize = 144.dp),
-                    contentPadding = PaddingValues(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier.fillMaxSize()
+                // Toggle full 3-row on-screen Russian ЙЦУКЕН TV keyboard (fits 100% of screen width)
+                var kbFocused by remember { mutableStateOf(false) }
+                val kbScale = rememberFluidFocusScale(kbFocused, focusedScale = 1.06f)
+                Surface(
+                    color = when {
+                        kbFocused -> palette.focusFill
+                        showFullOnScreenKeyboard -> palette.accentFill
+                        else -> if (palette.isDark) Color(0x1EFFFFFF) else Color(0xCCFFFFFF)
+                    },
+                    shape = CircleShape,
+                    border = BorderStroke(
+                        width = if (kbFocused) 2.dp else 1.dp,
+                        color = when {
+                            kbFocused -> palette.focusBorder
+                            showFullOnScreenKeyboard -> palette.accentSky
+                            else -> palette.glassSubtleBorder
+                        }
+                    ),
+                    modifier = Modifier
+                        .size(50.dp)
+                        .graphicsLayer {
+                            val s = kbScale.value
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .then(if (rememberedKey == "search_kb") Modifier.focusRequester(resumeStageFocus) else Modifier)
+                        .onFocusChanged {
+                            kbFocused = it.isFocused
+                            if (it.isFocused) recordFocus("search_kb")
+                        }
+                        .tvClickable(onClick = {
+                            showFullOnScreenKeyboard = !showFullOnScreenKeyboard
+                            if (showFullOnScreenKeyboard) {
+                                keyboardController?.hide()
+                            } else {
+                                runCatching { searchFieldFocus.requestFocus() }
+                                keyboardController?.show()
+                            }
+                        })
                 ) {
-                    gridItemsIndexed(
-                        items = results,
-                        key = { _, it -> it.mediaKey },
-                        contentType = { _, _ -> "poster_card" }
-                    ) { idx, card ->
-                        val itemKey = "sr_${card.mediaKey}"
-                        PosterMediaCard(
-                            card = card,
-                            modifier = Modifier
-                                .then(if (idx == 0) Modifier.focusRequester(firstSearchResultFocus) else Modifier)
-                                .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
-                                .onFocusChanged { if (it.isFocused) recordFocus(itemKey) },
-                            onClick = { vm.openDetails(card.mediaType, card.id, card) }
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        Icon(
+                            imageVector = Icons.Rounded.Keyboard,
+                            contentDescription = "Экранная клавиатура",
+                            tint = when {
+                                kbFocused -> palette.focusText
+                                showFullOnScreenKeyboard -> palette.accentSky
+                                else -> palette.textPrimary
+                            },
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
             }
-        } else if (query.trim().length >= 2 || hasSearchFilters) {
-            Text(
-                text = if (query.trim().length >= 2) {
-                    "Ничего не найдено по запросу «$query» с выбранными фильтрами."
-                } else {
-                    "По выбранным фильтрам ничего не найдено — попробуйте изменить год или жанр."
-                },
-                color = palette.textSecondary,
-                fontSize = 15.sp
-            )
-        } else {
-            Text(
-                text = "Введите название, нажмите «🎤 Голос» или выберите жанр и год выше — каталог подберётся сразу.",
-                color = palette.textMuted,
-                fontSize = 14.sp
-            )
+
+            if (voiceStatusHint.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(text = voiceStatusHint, color = palette.accentSky, fontSize = 12.sp)
+            }
+
+            // Full 3-row ЙЦУКЕН TV keyboard fitting 100% of the screen width (only visible when toggled via ⌨)
+            if (showFullOnScreenKeyboard) {
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(palette.glassModalFill.copy(alpha = 0.86f))
+                        .border(1.dp, palette.glassSubtleBorder, RoundedCornerShape(18.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    fullTvKeyboardRows.forEach { rowKeys ->
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            rowKeys.forEach { key ->
+                                val weight = when (key) {
+                                    "Пробел" -> 1.8f
+                                    "Найти" -> 1.5f
+                                    else -> 1f
+                                }
+                                CatalogFilterChip(
+                                    text = key,
+                                    selected = key == "Найти",
+                                    modifier = Modifier.weight(weight),
+                                    onClick = {
+                                        when (key) {
+                                            "Пробел" -> vm.updateSearchQuery("$query ")
+                                            "⌫" -> if (query.isNotEmpty()) vm.updateSearchQuery(query.dropLast(1))
+                                            "Найти" -> {
+                                                showFullOnScreenKeyboard = false
+                                                if (results.isNotEmpty()) {
+                                                    runCatching { firstSearchResultFocus.requestFocus() }
+                                                }
+                                            }
+                                            else -> vm.updateSearchQuery(query + key.lowercase(Locale.ROOT))
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Zona / Kinopoisk-style Search Filters: Type + Year + Genre (works both standalone and with query!)
+            Spacer(Modifier.height(10.dp))
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(
+                    items = mediaTypes,
+                    key = { "stype_${it.id.ifEmpty { "all" }}" },
+                    contentType = { "search_filter_chip" }
+                ) { typeOpt ->
+                    val chipKey = "s_type_${typeOpt.id.ifEmpty { "all" }}"
+                    CatalogFilterChip(
+                        text = typeOpt.label,
+                        selected = searchMediaType == typeOpt.id,
+                        modifier = Modifier
+                            .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                            .onFocusChanged { if (it.isFocused) recordFocus(chipKey) },
+                        onClick = { vm.updateSearchMediaType(typeOpt.id) }
+                    )
+                }
+                items(
+                    items = searchYears,
+                    key = { "syear_${it.id.ifEmpty { "all" }}" },
+                    contentType = { "search_filter_chip" }
+                ) { yearOpt ->
+                    val chipKey = "s_year_${yearOpt.id.ifEmpty { "all" }}"
+                    CatalogFilterChip(
+                        text = yearOpt.label,
+                        selected = searchYearId == yearOpt.id,
+                        modifier = Modifier
+                            .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                            .onFocusChanged { if (it.isFocused) recordFocus(chipKey) },
+                        onClick = { vm.updateSearchYear(yearOpt.id) }
+                    )
+                }
+                if (hasSearchFilters) {
+                    item(key = "sfilter_reset", contentType = "search_filter_chip") {
+                        CatalogFilterChip(
+                            text = "✕ Сбросить",
+                            selected = false,
+                            onClick = { vm.resetSearchFilters() }
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(4.dp))
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(
+                    items = searchGenres,
+                    key = { "sgenre_${it.id.ifEmpty { "all" }}" },
+                    contentType = { "search_filter_chip" }
+                ) { genreOpt ->
+                    val chipKey = "s_genre_${genreOpt.id.ifEmpty { "all" }}"
+                    CatalogFilterChip(
+                        text = genreOpt.label,
+                        selected = searchGenreId == genreOpt.id,
+                        modifier = Modifier
+                            .then(if (rememberedKey == chipKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                            .onPreviewKeyEvent { ev ->
+                                if (ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
+                                    ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN &&
+                                    results.isNotEmpty() && !isSearching
+                                ) {
+                                    runCatching { firstSearchResultFocus.requestFocus() }
+                                    true
+                                } else false
+                            }
+                            .onFocusChanged { if (it.isFocused) recordFocus(chipKey) },
+                        onClick = { vm.updateSearchGenre(genreOpt.id) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            if (isSearching) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = palette.accentSky)
+                }
+            } else if (results.isNotEmpty()) {
+                CompositionLocalProvider(LocalBringIntoViewSpec provides SmoothVerticalCatalogBringIntoViewSpec) {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Adaptive(minSize = 144.dp),
+                        contentPadding = PaddingValues(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        gridItemsIndexed(
+                            items = results,
+                            key = { _, it -> it.mediaKey },
+                            contentType = { _, _ -> "poster_card" }
+                        ) { idx, card ->
+                            val itemKey = "sr_${card.mediaKey}"
+                            PosterMediaCard(
+                                card = card,
+                                modifier = Modifier
+                                    .then(if (idx == 0) Modifier.focusRequester(firstSearchResultFocus) else Modifier)
+                                    .then(if (rememberedKey == itemKey) Modifier.focusRequester(resumeStageFocus) else Modifier)
+                                    .onFocusChanged { if (it.isFocused) recordFocus(itemKey) },
+                                onClick = { vm.openDetails(card.mediaType, card.id, card) }
+                            )
+                        }
+                    }
+                }
+            } else if (query.trim().length >= 2 || hasSearchFilters) {
+                Text(
+                    text = if (query.trim().length >= 2) {
+                        "Ничего не найдено по запросу «$query» с выбранными фильтрами."
+                    } else {
+                        "По выбранным фильтрам ничего не найдено — попробуйте изменить год или жанр."
+                    },
+                    color = palette.textSecondary,
+                    fontSize = 15.sp
+                )
+            } else {
+                Text(
+                    text = "Нажмите на микрофон слева и говорите, откройте строку поиска или выберите жанр и год выше.",
+                    color = palette.textMuted,
+                    fontSize = 14.sp
+                )
+            }
+        }
+
+        // Zona-style centered floating Blue Microphone overlay while inline speech recognition is active!
+        if (isVoiceListening) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xB804070E))
+                    .pointerInput(Unit) { detectTapGestures { stopInlineVoice() } }
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Surface(
+                        color = Color(0xFF0284C7),
+                        shape = CircleShape,
+                        border = BorderStroke(4.dp, palette.accentSky.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .size(92.dp)
+                            .tvClickable(onClick = { stopInlineVoice() })
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                            Icon(
+                                imageVector = Icons.Rounded.Mic,
+                                contentDescription = "Слушаю",
+                                tint = Color.White,
+                                modifier = Modifier.size(44.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (liveVoicePartial.isNotBlank()) "«$liveVoicePartial»" else "Говорите… назовите фильм или сериал",
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "Нажмите OK или «Назад», чтобы остановить",
+                        color = Color(0xB3CBD5E1),
+                        fontSize = 12.5.sp
+                    )
+                }
+            }
         }
     }
 }

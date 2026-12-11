@@ -1331,18 +1331,43 @@ class LimioViewModel(
     }
 
     fun playTvChannel(channel: TvChannel) {
-        val url = channel.streamUrls.firstOrNull() ?: return
-        val backupChannelStreams = channel.streamUrls.mapIndexed { idx, sUrl ->
+        if (channel.streamUrls.isEmpty()) return
+        // 1) Open Player immediately (0 ms UI latency) with all mirrors & per-stream headers ready for ExoPlayer failover
+        val initialReq = buildTvPlaybackRequest(channel, channel.streamUrls) ?: return
+        pushRoute(ScreenRoute.Player(initialReq))
+
+        // 2) Parallel health probe: if mirror #1 is dead/geo-blocked (e.g. rtk_block), proactively promote the
+        //    first verified live mirror before ExoPlayer wastes time timing out!
+        if (channel.streamUrls.size > 1) {
+            val expectedKey = initialReq.mediaKey
+            viewModelScope.launch {
+                val ordered = iptvRepo.resolveOrderedStreams(channel)
+                val bestUrl = ordered.firstOrNull().orEmpty()
+                if (bestUrl.isNotBlank() && bestUrl != initialReq.streamUrl) {
+                    val curPlayer = _currentRoute.value as? ScreenRoute.Player
+                    if (curPlayer != null && curPlayer.request.mediaKey == expectedKey) {
+                        val updatedReq = buildTvPlaybackRequest(channel, ordered) ?: return@launch
+                        updateCurrentRoute(ScreenRoute.Player(updatedReq))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildTvPlaybackRequest(channel: TvChannel, orderedUrls: List<String>): PlaybackRequest? {
+        val url = orderedUrls.firstOrNull() ?: return null
+        val backupChannelStreams = orderedUrls.mapIndexed { idx, sUrl ->
             OnlineStreamOption(
                 id = "live_${channel.id}_$idx",
                 providerName = channel.category,
                 studioName = if (idx == 0) "Основной эфир" else "Резервный эфир #${idx + 1}",
                 qualityLabel = "Прямой эфир",
                 audioFormatLabel = channel.name,
-                streamUrl = sUrl
+                streamUrl = sUrl,
+                headers = channel.streamHeaders[sUrl].orEmpty()
             )
         }
-        val req = PlaybackRequest(
+        return PlaybackRequest(
             mediaKey = "tv_live:${channel.id}",
             mediaId = 0,
             mediaType = "live",
@@ -1355,11 +1380,11 @@ class LimioViewModel(
             rating = 0.0,
             imdbId = "",
             streamUrl = url,
-            fallbackUrl = channel.streamUrls.getOrNull(1).orEmpty(),
+            fallbackUrl = orderedUrls.getOrNull(1).orEmpty(),
             alternativeStreams = backupChannelStreams,
+            headers = channel.streamHeaders[url].orEmpty(),
             isLiveTv = true
         )
-        pushRoute(ScreenRoute.Player(req))
     }
 
     /**

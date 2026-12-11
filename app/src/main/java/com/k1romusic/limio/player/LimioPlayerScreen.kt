@@ -882,7 +882,7 @@ fun LimioPlayerScreen(
                     activeDashUrl = nextAlt.dashUrl
                     activeFallbackUrl = nextAlt.fallbackUrl
                     if (nextAlt.subtitles.isNotEmpty()) activeExternalSubs = nextAlt.subtitles
-                    if (nextAlt.headers.isNotEmpty()) activeHeaders = nextAlt.headers
+                    activeHeaders = nextAlt.headers
                     activeStreamUrl = nextAlt.streamUrl
                 } else if (activeMagnetUri.isNotBlank() && !hasRenderedFirstFrame) {
                     // Torrent contour failover:

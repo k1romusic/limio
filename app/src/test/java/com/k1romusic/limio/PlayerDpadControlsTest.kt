@@ -1750,4 +1750,40 @@ class PlayerDpadControlsTest {
         assertEquals("НОВИНКА", merged[0].badge)
         assertEquals("НОВЫЙ СЕЗОН", merged[1].badge)
     }
+
+    @Test
+    fun iptvMultiMirrorMergeFiltersJunkAndPrioritizesFederalChannelsTest() {
+        val repo = com.k1romusic.limio.data.IptvRepository()
+        val m3u1 = """
+            #EXTM3U
+            #EXTINF:-1 group-title="🔺 INFO 🔺",Обновление: 11.12.2026
+            http://194.26.229.213/zastavka/index.m3u8
+            #EXTINF:-1 group-title="Региональные",Деревня ТВ
+            https://example.com/village.m3u8
+            #EXTINF:-1 group-title="Основные" tvg-id="pervy" tvg-logo="https://logo/1tv.png",Первый
+            https://zabava-htlive.cdn.ngenix.net/hls/CH_1TVSD/variant.m3u8
+            #EXTINF:-1 group-title="Основные" tvg-id="pervy-pl2",Первый +2
+            https://zabava-htlive.cdn.ngenix.net/hls/CH_1TVSD_2/variant.m3u8
+            #EXTINF:-1 group-title="Музыка",Broken Channel [Geo-blocked]
+            https://example.com/blocked.m3u8
+            #EXTINF:-1 group-title="Кино и сериалы",Кинопремьера HD
+            #EXTVLCOPT:http-user-agent=ExoPlayer2/2.37
+            #EXTVLCOPT:http-referrer=https://ref.example/
+            https://cdn.example.com/kino.m3u8
+        """.trimIndent()
+        val m3u2 = """
+            #EXTM3U
+            #EXTINF:-1 group-title="General",Channel One (1080p)
+            https://backup.example.com/1tv.m3u8
+            #EXTINF:-1 group-title="General",Russia-1 HD
+            https://stream.smotrim.ru/hls2/russia_hd/playlist_6.m3u8
+        """.trimIndent()
+
+        val channels = repo.parseAndMergePlaylists(listOf(m3u1, m3u2))
+        assertEquals(listOf("Первый канал", "Россия 1", "Кинопремьера"), channels.map { it.name })
+        assertEquals(2, channels[0].streamUrls.size)
+        assertEquals("HlsWinkPlayer", channels[0].streamHeaders[channels[0].streamUrls[0]]?.get("User-Agent"))
+        assertEquals("ExoPlayer2/2.37", channels[2].streamHeaders[channels[2].streamUrls[0]]?.get("User-Agent"))
+        assertEquals("https://ref.example/", channels[2].streamHeaders[channels[2].streamUrls[0]]?.get("Referer"))
+    }
 }
