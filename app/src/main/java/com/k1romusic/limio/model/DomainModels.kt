@@ -14,7 +14,7 @@ enum class NavSection(
     ANNOUNCEMENTS("Анонсы", "Свежие серии и скорые премьеры", showInSidebar = false),
     MOVIES("Фильмы", "Новинки, российские и зарубежные фильмы · фильтры по жанру и году", showInSidebar = true),
     SERIES("Сериалы", "Новинки, свежие сезоны, российские, зарубежные, дорамы и шоу", showInSidebar = true),
-    DORAMAS("Дорамы", "Популярные и новые корейские, китайские и японские дорамы", showInSidebar = false),
+    DORAMAS("Дорамы", "Новинки, корейские, китайские и японские дорамы · фильтры по жанру и году", showInSidebar = true),
     SHOWS("Шоу", "Телешоу, юмор, реалити и документальные фильмы", showInSidebar = false),
     ANIMATION("Мульт и Аниме", "Новинки, мультфильмы для всей семьи и аниме", showInSidebar = true),
     LIVE_TV("ТВ-каналы", "Прямой эфир и телепрограмма", showInSidebar = true),
@@ -101,13 +101,14 @@ object CatalogFilterCatalog {
             )
 
             NavSection.DORAMAS -> listOf(
-                CatalogPresetFilter("all", "Все дорамы"),
+                CatalogPresetFilter("all", "Все подборки"),
                 CatalogPresetFilter("new_doramas", "Новинки $y", isNovelty = true),
-                CatalogPresetFilter("popular", "Популярные"),
-                CatalogPresetFilter("top_rated", "Высший рейтинг"),
-                CatalogPresetFilter("kr", "Корея"),
+                CatalogPresetFilter("kr_new", "Корея новинки", isNovelty = true),
+                CatalogPresetFilter("kr", "Корея хиты"),
                 CatalogPresetFilter("cn", "Китай"),
-                CatalogPresetFilter("jp", "Япония")
+                CatalogPresetFilter("jp", "Япония"),
+                CatalogPresetFilter("popular", "Популярные"),
+                CatalogPresetFilter("top_rated", "Высший рейтинг")
             )
 
             else -> emptyList()
@@ -252,6 +253,18 @@ object CatalogFilterCatalog {
             GenrePreviewTile("g_tv_doramas", "Дорамы", "Корея, Китай, Япония", genreId = "", presetId = "doramas", accentHex = 0xFF831843),
             GenrePreviewTile("g_tv_shows", "Шоу и реалити", "Юмор, реалити, док", genreId = "", presetId = "shows", accentHex = 0xFF115E59),
             GenrePreviewTile("g_tv_war", "Военные", "Исторические саги", genreId = "10768", accentHex = 0xFF3F3F46)
+        )
+
+        NavSection.DORAMAS -> listOf(
+            GenrePreviewTile("g_dor_kr", "Корея (K-Drama)", "Лучшие корейские дорамы", genreId = "", presetId = "kr", accentHex = 0xFF831843),
+            GenrePreviewTile("g_dor_cn", "Китай (C-Drama)", "Уся, фэнтези и романтика", genreId = "", presetId = "cn", accentHex = 0xFF991B1B),
+            GenrePreviewTile("g_dor_jp", "Япония (J-Drama)", "Японские сериалы", genreId = "", presetId = "jp", accentHex = 0xFF1E3A8A),
+            GenrePreviewTile("g_dor_drama", "Драма и романтика", "Чувственные истории", genreId = "18", accentHex = 0xFF701A75),
+            GenrePreviewTile("g_dor_fantasy", "Фэнтези и мистика", "Магия и перемещения", genreId = "10765", accentHex = 0xFF312E81),
+            GenrePreviewTile("g_dor_mystery", "Детектив и триллер", "Загадки и саспенс", genreId = "9648", accentHex = 0xFF1E3A5F),
+            GenrePreviewTile("g_dor_comedy", "Комедия", "Лёгкие дорамы", genreId = "35", accentHex = 0xFF854D0E),
+            GenrePreviewTile("g_dor_crime", "Криминал", "Расследования и месть", genreId = "80", accentHex = 0xFF334155),
+            GenrePreviewTile("g_dor_action", "Боевик", "Экшен и приключения", genreId = "10759", accentHex = 0xFF9A3412)
         )
 
         NavSection.ANIMATION -> listOf(

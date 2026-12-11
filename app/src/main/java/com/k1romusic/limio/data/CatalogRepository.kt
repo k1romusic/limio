@@ -337,8 +337,8 @@ class CatalogRepository {
                     endpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP&without_genres=16,10764,10767,99&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=1",
                     secondaryEndpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=5&page=1",
                     defaultType = "tv",
-                    openSection = NavSection.SERIES,
-                    openPresetId = "doramas"
+                    openSection = NavSection.DORAMAS,
+                    openPresetId = "all"
                 ),
                 ShelfSpec(
                     id = "tv_shows",
@@ -414,13 +414,43 @@ class CatalogRepository {
                     endpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=1",
                     secondaryEndpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&air_date.gte=$recentSeasonStart&air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=2&page=1",
                     defaultType = "tv",
-                    strictNoveltySeries = true
+                    strictNoveltySeries = true,
+                    openSection = NavSection.DORAMAS,
+                    openPresetId = "new_doramas"
                 ),
                 ShelfSpec(
-                    id = "dor_pop_all",
-                    title = "Популярные дорамы",
-                    endpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=5&page=1",
-                    defaultType = "tv"
+                    id = "dor_kr_new",
+                    title = "Новые корейские дорамы $curYear",
+                    endpoint = "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=1",
+                    secondaryEndpoint = "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99&air_date.gte=$recentSeasonStart&air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=2&page=1",
+                    defaultType = "tv",
+                    strictNoveltySeries = true,
+                    openSection = NavSection.DORAMAS,
+                    openPresetId = "kr_new"
+                ),
+                ShelfSpec(
+                    id = "dor_kr_pop",
+                    title = "Популярные корейские дорамы (K-Drama)",
+                    endpoint = "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=5&page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.DORAMAS,
+                    openPresetId = "kr"
+                ),
+                ShelfSpec(
+                    id = "dor_cn_jp",
+                    title = "Китайские и японские дорамы",
+                    endpoint = "/discover/tv?with_origin_country=CN%7CJP%7CTW&without_genres=16,10764,10767,99&sort_by=popularity.desc&vote_count.gte=3&page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.DORAMAS,
+                    openPresetId = "cn"
+                ),
+                ShelfSpec(
+                    id = "dor_top",
+                    title = "Золотой фонд дорам (Высший рейтинг)",
+                    endpoint = "/discover/tv?with_origin_country=KR%7CCN%7CJP&without_genres=16,10764,10767,99&sort_by=vote_average.desc&vote_count.gte=80&page=1",
+                    defaultType = "tv",
+                    openSection = NavSection.DORAMAS,
+                    openPresetId = "top_rated"
                 )
             )
 
@@ -498,16 +528,19 @@ class CatalogRepository {
         val isNovelty = !hasExplicitYear && CatalogFilterCatalog.isNoveltyPreset(section, presetId)
         val badgeHint = if (isNovelty) "НОВИНКА" else ""
 
-        // Series novelty presets merge brand-new current-year series + currently airing new seasons
-        if (section == NavSection.SERIES && isNovelty) {
-            val originParam = when (presetId) {
-                "ru_new" -> "&with_origin_country=RU"
-                "foreign_new" -> "&without_origin_country=RU,KR,CN,JP"
+        // Series & Doramas novelty presets merge brand-new current-year series + currently airing new seasons
+        if ((section == NavSection.SERIES || section == NavSection.DORAMAS) && isNovelty) {
+            val originParam = when {
+                section == NavSection.DORAMAS && presetId == "kr_new" -> "&with_origin_country=KR"
+                section == NavSection.DORAMAS -> "&with_origin_country=KR%7CCN%7CJP%7CTW%7CTH"
+                presetId == "ru_new" -> "&with_origin_country=RU"
+                presetId == "foreign_new" -> "&without_origin_country=RU,KR,CN,JP"
                 else -> ""
             }
-            val minVotesNew = if (presetId == "ru_new") 1 else 4
-            val minVotesSeason = if (presetId == "ru_new") 1 else 10
-            val base = "/discover/tv?without_genres=16,10764,10767$originParam$genreParam&sort_by=popularity.desc"
+            val excludedGenres = if (section == NavSection.DORAMAS) "16,10764,10767,99" else "16,10764,10767"
+            val minVotesNew = if (presetId == "ru_new" || section == NavSection.DORAMAS) 1 else 4
+            val minVotesSeason = if (presetId == "ru_new" || section == NavSection.DORAMAS) 1 else 10
+            val base = "/discover/tv?without_genres=$excludedGenres$originParam$genreParam&sort_by=popularity.desc"
             val (newPremieres, activeSeasons) = coroutineScope {
                 val p1 = async {
                     val a = fetchApiJson("$base&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&vote_count.gte=$minVotesNew&page=1")
@@ -581,7 +614,9 @@ class CatalogRepository {
 
             NavSection.DORAMAS -> when (presetId) {
                 "new_doramas" ->
-                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam&first_air_date.gte=$noveltyStart&first_air_date.lte=$today&sort_by=popularity.desc&vote_count.gte=1&page=$page"
+                    "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam${if (hasExplicitYear) yearParam else "&first_air_date.gte=$noveltyStart&first_air_date.lte=$today"}&sort_by=popularity.desc&vote_count.gte=1&page=$page"
+                "kr_new" ->
+                    "/discover/tv?with_origin_country=KR&without_genres=16,10764,10767,99$genreParam${if (hasExplicitYear) yearParam else "&first_air_date.gte=$noveltyStart&first_air_date.lte=$today"}&sort_by=popularity.desc&vote_count.gte=1&page=$page"
                 "top_rated" ->
                     "/discover/tv?with_origin_country=KR%7CCN%7CJP%7CTW%7CTH&without_genres=16,10764,10767,99$genreParam$yearParam&sort_by=vote_average.desc&vote_count.gte=60&page=$page"
                 "kr" ->

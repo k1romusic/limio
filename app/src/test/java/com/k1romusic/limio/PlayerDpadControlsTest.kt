@@ -1105,11 +1105,12 @@ class PlayerDpadControlsTest {
         composeRule.runOnIdle { vm.resetCatalogFilters() }
         composeRule.mainClock.advanceTimeBy(250L)
 
-        // 3. Verify streamlined 7-tab Zona-style sidebar navigation: navigate DOWN to bottom footer row ("Выйти из приложения")
-        // and climb smoothly back UP to "Сериалы" without ever getting trapped!
+        // 3. Verify streamlined 8-tab Zona-style sidebar navigation (incl. dedicated "Дорамы"):
+        // navigate DOWN to bottom footer row ("Выйти из приложения") and climb smoothly back UP to "Сериалы"!
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_LEFT, advanceMs = 300L)
         val sidebarEntries = com.k1romusic.limio.model.NavSection.sidebarEntries
-        assertEquals(7, sidebarEntries.size)
+        assertEquals(8, sidebarEntries.size)
+        assertTrue(sidebarEntries.contains(com.k1romusic.limio.model.NavSection.DORAMAS))
         val seriesIdx = sidebarEntries.indexOf(com.k1romusic.limio.model.NavSection.SERIES)
         val showMemc = vm.tvCapabilities.value.showMemcControls
         val totalRows = sidebarEntries.size + (if (showMemc) 4 else 3)

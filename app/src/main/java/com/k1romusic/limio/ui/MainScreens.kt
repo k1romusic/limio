@@ -1903,6 +1903,7 @@ private fun CatalogShelvesPane(
                         val shelfTitle = when (section) {
                             NavSection.MOVIES -> "Фильмы по жанрам"
                             NavSection.SERIES -> "Сериалы по жанрам"
+                            NavSection.DORAMAS -> "Дорамы по странам и жанрам"
                             NavSection.ANIMATION -> "Категории анимации"
                             else -> "Выбрать по жанру"
                         }
@@ -1917,12 +1918,16 @@ private fun CatalogShelvesPane(
                             onSelectTile = { tile ->
                                 val targetSection = when {
                                     section != NavSection.HOME -> section
+                                    tile.id == "g_tv_doramas" -> NavSection.DORAMAS
                                     tile.id.startsWith("g_tv_") -> NavSection.SERIES
                                     else -> NavSection.MOVIES
                                 }
+                                val targetPreset = if (tile.id == "g_tv_doramas" && targetSection == NavSection.DORAMAS) {
+                                    "all"
+                                } else tile.presetId
                                 vm.openCatalogList(
                                     section = targetSection,
-                                    presetId = tile.presetId,
+                                    presetId = targetPreset,
                                     genreId = tile.genreId
                                 )
                             }

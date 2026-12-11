@@ -348,7 +348,9 @@ class LimioViewModel(
                 "ru_new" -> "ru_popular"
                 "foreign_new" -> if (sec == NavSection.SERIES) "foreign_popular" else "popular"
                 "anim_new" -> "anim_movies"
-                else -> if (sec == NavSection.MOVIES) "popular" else "all"
+                "kr_new" -> "kr"
+                "new_doramas" -> "popular"
+                else -> if (sec == NavSection.MOVIES || sec == NavSection.DORAMAS) "popular" else "all"
             }
         }
         sectionFilterState[sec] = Triple(_catalogPresetId.value, _catalogGenreId.value, yearId)
@@ -544,6 +546,7 @@ class LimioViewModel(
             val orderedSections = listOf(
                 NavSection.MOVIES,
                 NavSection.SERIES,
+                NavSection.DORAMAS,
                 NavSection.ANIMATION
             )
             // Sequential 1-at-a-time prefetch leaves 3 of 4 TV CPU cores completely free for 60/120Hz D-Pad UI!
