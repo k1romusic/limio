@@ -141,6 +141,9 @@ class MainActivity : ComponentActivity() {
                                 onSwitchEpisode = { nextEp, studio ->
                                     vm.switchEpisodeInPlayer(nextEp, studio)
                                 },
+                                onLoadSeasonEpisodes = if (r.request.mediaType == "tv" || r.request.seasonNumber > 0 || r.request.seasons.isNotEmpty()) {
+                                    { seasonNum -> vm.loadSeasonEpisodesForPlayer(r.request.mediaId, seasonNum) }
+                                } else null,
                                 onClose = {
                                     vm.navigateBack()
                                 }

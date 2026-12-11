@@ -511,7 +511,7 @@ class PlayerDpadControlsTest {
         // Press DPAD_RIGHT -> Curtain slides smoothly off-screen!
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 350L)
 
-        // 2. Navigate to Details screen with 4 buttons ("▶ Смотреть · С1 Е1", "⚡ Торренты", "🎬 Трейлер", "☆ В Избранное")
+        // 2. Navigate to Details screen with 5 buttons ("▶ Смотреть · С1 Е1", "🎙 Озвучка", "⚡ Торренты", "🎬 Трейлер", "☆ В Избранное")
         composeRule.runOnIdle {
             setVmState("_currentRoute", ScreenRoute.Details("tv", 95396))
             setVmState("_isLoadingDetails", false)
@@ -522,13 +522,15 @@ class PlayerDpadControlsTest {
         composeRule.mainClock.advanceTimeBy(350L)
 
         composeRule.onNodeWithText("▶ Смотреть · С1 Е1").assertIsDisplayed()
+        composeRule.onNodeWithText("🎙 Озвучка").assertIsDisplayed()
         composeRule.onNodeWithText("⚡ Торренты").assertIsDisplayed()
         composeRule.onNodeWithText("🎬 Трейлер").assertIsDisplayed()
         composeRule.onNodeWithText("☆ В Избранное").assertIsDisplayed()
         val titleYOnWatchBtn = composeRule.onNodeWithText("Разделение").fetchSemanticsNode().positionInRoot.y
         captureRootPng(activityRef, "limio_v16_details.png")
 
-        // 3. Move right from "Смотреть" -> "⚡ Торренты" -> "🎬 Трейлер" -> "☆ В Избранное" and assert 0.0px vertical shift!
+        // 3. Move right from "Смотреть" -> "🎙 Озвучка" -> "⚡ Торренты" -> "🎬 Трейлер" -> "☆ В Избранное" and assert 0.0px vertical shift!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT) // 🎙 Озвучка
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT) // ⚡ Торренты
         val titleYOnTorrentsBtn = composeRule.onNodeWithText("Разделение").fetchSemanticsNode().positionInRoot.y
         assertEquals(titleYOnWatchBtn, titleYOnTorrentsBtn, 0.01f)
@@ -1647,9 +1649,9 @@ class PlayerDpadControlsTest {
             setVmField("_currentRoute", ScreenRoute.Details("tv", 200))
         }
         composeRule.mainClock.advanceTimeBy(250L)
+        // Move right across hero LazyRow buttons: Продолжить (0) -> Озвучка (1) -> Торренты (2) -> Трейлер (3) -> В Избранное (4) -> Убрать из истории (5) -> OK!
+        repeat(5) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 150L) }
         composeRule.onNodeWithText("✕ Убрать из истории").assertIsDisplayed()
-        // Move right across hero buttons: Продолжить (0) -> Торренты (1) -> Трейлер (2) -> В Избранное (3) -> Убрать из истории (4) -> OK!
-        repeat(4) { sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 120L) }
         sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
         assertEquals(1, vm.storage.history.value.size)
         assertEquals("tv:300", vm.storage.history.value.first().mediaKey)
@@ -1785,5 +1787,110 @@ class PlayerDpadControlsTest {
         assertEquals("HlsWinkPlayer", channels[0].streamHeaders[channels[0].streamUrls[0]]?.get("User-Agent"))
         assertEquals("ExoPlayer2/2.37", channels[2].streamHeaders[channels[2].streamUrls[0]]?.get("User-Agent"))
         assertEquals("https://ref.example/", channels[2].streamHeaders[channels[2].streamUrls[0]]?.get("Referer"))
+    }
+
+    @Test
+    fun playerKinopoiskBottomEpisodePickerSwitchesSeasonAndEpisodeViaDpad() {
+        composeRule.mainClock.autoAdvance = false
+
+        var switchedSeason = -1
+        var switchedEpisode = -1
+
+        val s1Eps = listOf(
+            EpisodeItem(1, 1, "Пилот", "", "", "2026-01-01", 45, 8.2, true),
+            EpisodeItem(1, 2, "Второй шаг", "", "", "2026-01-08", 46, 8.5, true),
+            EpisodeItem(1, 3, "Поворот", "", "", "2026-01-15", 47, 8.7, true)
+        )
+        val s2Eps = listOf(
+            EpisodeItem(2, 1, "Новый сезон", "", "", "2026-06-01", 48, 8.8, true),
+            EpisodeItem(2, 2, "Развязка", "", "", "2026-06-08", 50, 9.0, true)
+        )
+        val seasons = listOf(
+            SeasonSummary(1, "Сезон 1", 3, "2026-01-01", ""),
+            SeasonSummary(2, "Сезон 2", 2, "2026-06-01", "")
+        )
+
+        val req = PlaybackRequest(
+            mediaKey = "tv:777",
+            mediaId = 777,
+            mediaType = "tv",
+            title = "Мотай",
+            subtitle = "Сезон 1 · Серия 1 — Пилот",
+            originalTitle = "Motay",
+            posterUrl = "",
+            backdropUrl = "",
+            year = "2026",
+            rating = 8.4,
+            imdbId = "",
+            seasonNumber = 1,
+            episodeNumber = 1,
+            episodeTitle = "Пилот",
+            seasons = seasons,
+            seasonEpisodes = s1Eps,
+            streamUrl = "",
+            selectedStudio = "Оригинал"
+        )
+
+        composeRule.setContent {
+            LimioPlayerScreen(
+                request = req,
+                motionMode = MotionMode.MEMC_AUTO,
+                onCycleMotionMode = {},
+                onSaveProgress = { _, _, _, _ -> },
+                onSwitchEpisode = { ep, _ ->
+                    switchedSeason = ep.seasonNumber
+                    switchedEpisode = ep.episodeNumber
+                },
+                onLoadSeasonEpisodes = { sNum -> if (sNum == 2) s2Eps else s1Eps },
+                onClose = {}
+            )
+        }
+        composeRule.mainClock.advanceTimeBy(300L)
+
+        // Open player bottom OSD -> Kinopoisk bottom tab "Сезоны и серии · С1 Е1 из 3" is visible right away!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_UP, advanceMs = 200L)
+        composeRule.onNodeWithText("Сезоны и серии · С1 Е1 из 3").assertIsDisplayed()
+
+        // Press DPAD_DOWN from Play/Pause to focus bottom tab, then OK to open the Kinopoisk episode carousel!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_DOWN, advanceMs = 180L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
+
+        // Season pills and episode cards are now rendered right at the bottom of the player!
+        composeRule.onNodeWithText("Сезон 1").assertIsDisplayed()
+        composeRule.onNodeWithText("Сезон 2").assertIsDisplayed()
+        composeRule.onNodeWithText("Пилот").assertIsDisplayed()
+        composeRule.onNodeWithText("Второй шаг").assertIsDisplayed()
+
+        // Move right to Episode 2 ("Второй шаг") and press OK -> switches immediately!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 150L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 250L)
+        assertEquals(1, switchedSeason)
+        assertEquals(2, switchedEpisode)
+    }
+
+    @Test
+    fun searchPaneHasNoCustomOnScreenKeyboardButton() {
+        composeRule.mainClock.autoAdvance = false
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = LimioViewModel(app, androidx.lifecycle.SavedStateHandle())
+        vm.selectSection(com.k1romusic.limio.model.NavSection.SEARCH)
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalGlassPalette provides DarkLiquidGlass) {
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                    LimioBrowseRoot(vm = vm, onExitApp = {})
+                }
+            }
+        }
+        composeRule.mainClock.advanceTimeBy(400L)
+
+        // System search input & voice button exist; custom in-app ЙЦУКЕН toggle button is completely removed!
+        composeRule.onNodeWithContentDescription("Голосовой поиск").assertIsDisplayed()
+        assertTrue(
+            composeRule.onAllNodesWithText("Пробел").fetchSemanticsNodes().isEmpty()
+        )
+        assertTrue(
+            composeRule.onAllNodesWithText("Найти").fetchSemanticsNodes().isEmpty()
+        )
     }
 }

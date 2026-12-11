@@ -24,6 +24,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,15 +34,22 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MotionPhotosAuto
 import androidx.compose.material.icons.rounded.Movie
@@ -83,6 +91,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -122,9 +131,12 @@ import com.k1romusic.limio.model.EpisodeSkipSegments
 import com.k1romusic.limio.model.MotionMode
 import com.k1romusic.limio.model.OnlineStreamOption
 import com.k1romusic.limio.model.PlaybackRequest
+import com.k1romusic.limio.model.SeasonSummary
+import com.k1romusic.limio.model.TorrentVideoFile
 import com.k1romusic.limio.network.LimioNetwork
 import com.k1romusic.limio.ui.LimioAppleProgressPill
 import com.k1romusic.limio.ui.LimioBrandEmblem
+import com.k1romusic.limio.ui.LimioRemoteImage
 import com.k1romusic.limio.ui.rememberFluidFocusScale
 import com.k1romusic.limio.ui.tvClickable
 import com.k1romusic.limio.util.LimioLogger
@@ -233,6 +245,7 @@ fun LimioPlayerScreen(
     onOpenMediaDetails: (() -> Unit)? = null,
     onSaveProgress: (positionMs: Long, durationMs: Long, chosenStudio: String, chosenAudioFormat: String) -> Unit,
     onSwitchEpisode: (EpisodeItem, String) -> Unit,
+    onLoadSeasonEpisodes: (suspend (Int) -> List<EpisodeItem>)? = null,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -286,6 +299,10 @@ fun LimioPlayerScreen(
     var lastInteractionTick by remember { mutableIntStateOf(0) }
     var activeSheet by remember(episodeSessionKey) { mutableStateOf(PlayerSheet.NONE) }
     var sheetOpenedFrom by remember(episodeSessionKey) { mutableStateOf(PlayerSheet.NONE) }
+    var bottomEpisodesExpanded by remember(episodeSessionKey) { mutableStateOf(false) }
+    var pickerSeasonNumber by remember(episodeSessionKey) { mutableIntStateOf(request.seasonNumber.coerceAtLeast(1)) }
+    var pickerEpisodes by remember(episodeSessionKey, request.seasonEpisodes) { mutableStateOf(request.seasonEpisodes) }
+    var isLoadingPickerSeason by remember(episodeSessionKey) { mutableStateOf(false) }
 
     // HUD-less Quick Seek (+15s / -15s additive taps & 2x -> 4x -> 8x -> 16x hold acceleration)
     var quickSeekVisible by remember { mutableStateOf(false) }
@@ -364,7 +381,33 @@ fun LimioPlayerScreen(
     val memcBtnFocus = remember { FocusRequester() }
     val aspectBtnFocus = remember { FocusRequester() }
     val moreBtnFocus = remember { FocusRequester() }
+    val episodesTabFocus = remember { FocusRequester() }
     val skipPromptFocus = remember { FocusRequester() }
+
+    LaunchedEffect(bottomEpisodesExpanded, pickerSeasonNumber, request.seasonNumber, request.seasonEpisodes) {
+        if (!bottomEpisodesExpanded) return@LaunchedEffect
+        val isSeriesContent = request.mediaType == "tv" || request.seasonNumber > 0 || request.seasons.isNotEmpty()
+        if (!isSeriesContent) {
+            isLoadingPickerSeason = false
+            return@LaunchedEffect
+        }
+        if (pickerSeasonNumber == request.seasonNumber && request.seasonEpisodes.isNotEmpty()) {
+            pickerEpisodes = request.seasonEpisodes
+            isLoadingPickerSeason = false
+        } else if (onLoadSeasonEpisodes != null) {
+            isLoadingPickerSeason = true
+            pickerEpisodes = emptyList()
+            val loaded = runCatching { onLoadSeasonEpisodes(pickerSeasonNumber) }.getOrDefault(emptyList())
+            pickerEpisodes = loaded
+            isLoadingPickerSeason = false
+        }
+    }
+
+    LaunchedEffect(controlsVisible) {
+        if (!controlsVisible) {
+            bottomEpisodesExpanded = false
+        }
+    }
 
     LaunchedEffect(wantsToPlay, sleepTriggeredBanner) {
         if (wantsToPlay && !sleepTriggeredBanner) {
@@ -604,7 +647,7 @@ fun LimioPlayerScreen(
     }
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, exoPlayer) {
+    DisposableEffect(lifecycleOwner, exoPlayer, episodeSessionKey) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
                 if (exoPlayer.isPlaying || exoPlayer.playWhenReady) {
@@ -658,7 +701,7 @@ fun LimioPlayerScreen(
         val resumeAt = if (isInitialEpisodeLoad) {
             request.startPositionMs
         } else {
-            currentPosMs.coerceAtLeast(request.startPositionMs)
+            currentPosMs
         }
         if (isInitialEpisodeLoad && !sleepTriggeredBanner) {
             userPausedManually = false
@@ -1278,16 +1321,16 @@ fun LimioPlayerScreen(
         }
     }
 
-    LaunchedEffect(controlsVisible, userExplicitlyOpenedOsd, lastInteractionTick, wantsToPlay, isActuallyPlaying, isBuffering, activeSheet) {
-        if (controlsVisible && wantsToPlay && isActuallyPlaying && !isBuffering && activeSheet == PlayerSheet.NONE && playerError.isBlank()) {
+    LaunchedEffect(controlsVisible, userExplicitlyOpenedOsd, lastInteractionTick, wantsToPlay, isActuallyPlaying, isBuffering, activeSheet, bottomEpisodesExpanded) {
+        if (controlsVisible && wantsToPlay && isActuallyPlaying && !isBuffering && activeSheet == PlayerSheet.NONE && !bottomEpisodesExpanded && playerError.isBlank()) {
             delay(if (userExplicitlyOpenedOsd) 4_500L else 2_800L)
             controlsVisible = false
         }
     }
 
     // Focus management when opening/closing OSD or sheets (NEVER triggered by skip-intro arrival while OSD is open!)
-    LaunchedEffect(controlsVisible, activeSheet) {
-        if (activeSheet != PlayerSheet.NONE) return@LaunchedEffect
+    LaunchedEffect(controlsVisible, activeSheet, bottomEpisodesExpanded) {
+        if (activeSheet != PlayerSheet.NONE || bottomEpisodesExpanded) return@LaunchedEffect
         withFrameNanos { }
         if (controlsVisible) {
             val restoreTarget = when (sheetOpenedFrom) {
@@ -1333,6 +1376,10 @@ fun LimioPlayerScreen(
                 activeSheet == PlayerSheet.VIDEO_INFO -> activeSheet = PlayerSheet.MORE_MENU
             activeSheet != PlayerSheet.NONE -> {
                 activeSheet = PlayerSheet.NONE
+                lastInteractionTick++
+            }
+            bottomEpisodesExpanded -> {
+                bottomEpisodesExpanded = false
                 lastInteractionTick++
             }
             controlsVisible && wantsToPlay && playerError.isBlank() -> controlsVisible = false
@@ -1724,12 +1771,12 @@ fun LimioPlayerScreen(
         }
 
         AnimatedVisibility(
-            visible = activeSkipPrompt != null && activeSheet == PlayerSheet.NONE && playerError.isBlank(),
+            visible = activeSkipPrompt != null && activeSheet == PlayerSheet.NONE && !bottomEpisodesExpanded && playerError.isBlank(),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 44.dp, bottom = if (controlsVisible) 132.dp else 36.dp)
+                .padding(end = 44.dp, bottom = if (controlsVisible) 176.dp else 36.dp)
         ) {
             val prompt = activeSkipPrompt
             if (prompt != null) {
@@ -1821,180 +1868,249 @@ fun LimioPlayerScreen(
                     }
                 }
 
-                // BOTTOM BAR: Minimal Timeline + Single Row of Pure Circular Vector Icons
+                // BOTTOM BAR: Minimal Timeline + Single Row of Pure Circular Vector Icons + Kinopoisk-style Bottom Episodes Strip
+                val torFilesForStrip = torrentStatus?.files.orEmpty()
+                val hasBottomEpisodeStrip = !request.isLiveTv && !request.isTrailer &&
+                    (request.seasonEpisodes.isNotEmpty() || request.seasons.isNotEmpty() || (request.magnetUri.isNotBlank() && torFilesForStrip.size > 1))
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
                 ) {
-                    if (!request.isLiveTv) {
-                        MinimalSeekTimeline(
-                            currentPosMs = currentPosMs,
-                            bufferedPosMs = bufferedPosMs,
-                            durationMs = durationMs,
-                            onSeekDelta = { deltaMs ->
+                    if (bottomEpisodesExpanded && hasBottomEpisodeStrip) {
+                        KinopoiskPlayerEpisodeStrip(
+                            seasons = request.seasons,
+                            selectedSeason = pickerSeasonNumber,
+                            activeSeason = request.seasonNumber,
+                            activeEpisode = request.episodeNumber,
+                            episodes = pickerEpisodes,
+                            isLoadingSeason = isLoadingPickerSeason,
+                            torrentFiles = if (pickerEpisodes.isEmpty() && request.magnetUri.isNotBlank()) torFilesForStrip else emptyList(),
+                            activeStreamUrl = activeStreamUrl,
+                            onSelectSeason = { newSeason ->
                                 lastInteractionTick++
-                                val upper = if (durationMs > 0L) durationMs else Long.MAX_VALUE
-                                val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, upper)
-                                exoPlayer.seekTo(target)
-                                currentPosMs = target
+                                if (newSeason != pickerSeasonNumber) {
+                                    isLoadingPickerSeason = (newSeason != request.seasonNumber || request.seasonEpisodes.isEmpty())
+                                    if (isLoadingPickerSeason) pickerEpisodes = emptyList()
+                                    pickerSeasonNumber = newSeason
+                                }
+                            },
+                            onSelectEpisode = { ep ->
+                                lastInteractionTick++
+                                bottomEpisodesExpanded = false
+                                if (ep.seasonNumber != request.seasonNumber || ep.episodeNumber != request.episodeNumber) {
+                                    onSaveProgress(currentPosMs, durationMs, chosenStudio, chosenAudioFormat)
+                                    onSwitchEpisode(ep, chosenStudio)
+                                } else {
+                                    controlsVisible = false
+                                }
+                            },
+                            onSelectTorrentFile = { tf ->
+                                lastInteractionTick++
+                                bottomEpisodesExpanded = false
+                                currentPosMs = 0L
+                                LimioTorrentStreamer.switchEmbeddedFilePriority(tf.fileIndex)
+                                activeStreamUrl = tf.streamUrl
+                                controlsVisible = false
+                            },
+                            onCollapse = {
+                                lastInteractionTick++
+                                bottomEpisodesExpanded = false
                             }
                         )
-                        Spacer(Modifier.height(10.dp))
-                    }
+                    } else {
+                        if (!request.isLiveTv) {
+                            MinimalSeekTimeline(
+                                currentPosMs = currentPosMs,
+                                bufferedPosMs = bufferedPosMs,
+                                durationMs = durationMs,
+                                onSeekDelta = { deltaMs ->
+                                    lastInteractionTick++
+                                    val upper = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+                                    val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, upper)
+                                    exoPlayer.seekTo(target)
+                                    currentPosMs = target
+                                }
+                            )
+                            Spacer(Modifier.height(10.dp))
+                        }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // LEFT / TRANSPORT ICONS: [ ⏮ ] [ ⏪ ] [ ▶/⏸ ] [ ⏩ ] [ ⏭ ]
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (request.seasonEpisodes.size > 1) {
-                                CircleIconButton(
-                                    icon = Icons.Rounded.SkipPrevious,
-                                    enabled = prevReleasedEpisode != null,
-                                    onClick = {
-                                        prevReleasedEpisode?.let { prev ->
-                                            onSaveProgress(currentPosMs, durationMs, chosenStudio, chosenAudioFormat)
-                                            onSwitchEpisode(prev, chosenStudio)
+                            // LEFT / TRANSPORT ICONS: [ ⏮ ] [ ⏪ ] [ ▶/⏸ ] [ ⏩ ] [ ⏭ ]
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (request.seasonEpisodes.size > 1) {
+                                    CircleIconButton(
+                                        icon = Icons.Rounded.SkipPrevious,
+                                        enabled = prevReleasedEpisode != null,
+                                        onClick = {
+                                            prevReleasedEpisode?.let { prev ->
+                                                onSaveProgress(currentPosMs, durationMs, chosenStudio, chosenAudioFormat)
+                                                onSwitchEpisode(prev, chosenStudio)
+                                            }
                                         }
-                                    }
+                                    )
+                                }
+
+                                if (!request.isLiveTv) {
+                                    CircleIconButton(
+                                        icon = Icons.Rounded.FastRewind,
+                                        onClick = {
+                                            lastInteractionTick++
+                                            val nextPos = (exoPlayer.currentPosition - 15_000L).coerceAtLeast(0L)
+                                            exoPlayer.seekTo(nextPos)
+                                            currentPosMs = nextPos
+                                        }
+                                    )
+                                }
+
+                                CircleIconButton(
+                                    icon = if (wantsToPlay) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (wantsToPlay) "Пауза" else "Воспроизвести",
+                                    size = 54.dp,
+                                    iconSize = 28.dp,
+                                    prominent = true,
+                                    modifier = Modifier.focusRequester(playPauseFocus),
+                                    onClick = togglePlayPause
                                 )
+
+                                if (!request.isLiveTv) {
+                                    CircleIconButton(
+                                        icon = Icons.Rounded.FastForward,
+                                        onClick = {
+                                            lastInteractionTick++
+                                            val upper = if (durationMs > 2_000L) durationMs - 2_000L else Long.MAX_VALUE
+                                            val nextPos = (exoPlayer.currentPosition + 15_000L).coerceAtMost(upper)
+                                            exoPlayer.seekTo(nextPos)
+                                            currentPosMs = nextPos
+                                        }
+                                    )
+                                }
+
+                                if (request.seasonEpisodes.size > 1) {
+                                    CircleIconButton(
+                                        icon = Icons.Rounded.SkipNext,
+                                        enabled = nextReleasedEpisode != null,
+                                        onClick = { switchToNextEpisodeOnce() }
+                                    )
+                                }
                             }
 
-                            if (!request.isLiveTv) {
+                            // RIGHT / FUNCTION ICONS: [ 🎵 Audio ] [ 💬 Subtitles ] [ HD Quality ] [ ⛶ Screen ] [ ⋮ Menu ]
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (request.isTrailer && onOpenMediaDetails != null) {
+                                    CircleIconButton(
+                                        icon = Icons.Rounded.Movie,
+                                        activeDot = true,
+                                        onClick = onOpenMediaDetails
+                                    )
+                                }
+
+                                if (!request.isTrailer) {
+                                    CircleIconButton(
+                                        icon = Icons.Rounded.MusicNote,
+                                        modifier = Modifier.focusRequester(audioBtnFocus),
+                                        onClick = {
+                                            lastInteractionTick++
+                                            sheetOpenedFrom = PlayerSheet.AUDIO
+                                            activeSheet = PlayerSheet.AUDIO
+                                            LimioLogger.info("PLAYER_UI", "Opened sheet=AUDIO (muxed=${audioChoices.size}, alt=${request.alternativeStreams.size})")
+                                        }
+                                    )
+                                }
+
                                 CircleIconButton(
-                                    icon = Icons.Rounded.FastRewind,
+                                    icon = Icons.Rounded.Subtitles,
+                                    activeDot = subtitleChoices.any { it.groupIndex >= 0 && it.isSelected },
+                                    modifier = Modifier.focusRequester(subtitlesBtnFocus),
                                     onClick = {
                                         lastInteractionTick++
-                                        val nextPos = (exoPlayer.currentPosition - 15_000L).coerceAtLeast(0L)
-                                        exoPlayer.seekTo(nextPos)
-                                        currentPosMs = nextPos
+                                        sheetOpenedFrom = PlayerSheet.SUBTITLES
+                                        activeSheet = PlayerSheet.SUBTITLES
+                                        LimioLogger.info("PLAYER_UI", "Opened sheet=SUBTITLES (count=${subtitleChoices.size})")
                                     }
                                 )
-                            }
 
-                            CircleIconButton(
-                                icon = if (wantsToPlay) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (wantsToPlay) "Пауза" else "Воспроизвести",
-                                size = 54.dp,
-                                iconSize = 28.dp,
-                                prominent = true,
-                                modifier = Modifier.focusRequester(playPauseFocus),
-                                onClick = togglePlayPause
-                            )
-
-                            if (!request.isLiveTv) {
                                 CircleIconButton(
-                                    icon = Icons.Rounded.FastForward,
+                                    icon = Icons.Rounded.HighQuality,
+                                    activeDot = manualQualityOverride,
+                                    modifier = Modifier.focusRequester(qualityBtnFocus),
                                     onClick = {
                                         lastInteractionTick++
-                                        val upper = if (durationMs > 2_000L) durationMs - 2_000L else Long.MAX_VALUE
-                                        val nextPos = (exoPlayer.currentPosition + 15_000L).coerceAtMost(upper)
-                                        exoPlayer.seekTo(nextPos)
-                                        currentPosMs = nextPos
+                                        sheetOpenedFrom = PlayerSheet.QUALITY
+                                        activeSheet = PlayerSheet.QUALITY
+                                        LimioLogger.info("PLAYER_UI", "Opened sheet=QUALITY (count=${videoChoices.size})")
                                     }
                                 )
-                            }
 
-                            if (request.seasonEpisodes.size > 1) {
+                                if (tvCaps.hasHardwareMemcChip) {
+                                    CircleIconButton(
+                                        icon = Icons.Rounded.MotionPhotosAuto,
+                                        activeDot = motionMode != MotionMode.CINEMA_24P,
+                                        modifier = Modifier.focusRequester(memcBtnFocus),
+                                        onClick = {
+                                            lastInteractionTick++
+                                            sheetOpenedFrom = PlayerSheet.MEMC
+                                            activeSheet = PlayerSheet.MEMC
+                                            LimioLogger.info("PLAYER_UI", "Opened sheet=MEMC (current=${motionMode.id})")
+                                        }
+                                    )
+                                }
+
                                 CircleIconButton(
-                                    icon = Icons.Rounded.SkipNext,
-                                    enabled = nextReleasedEpisode != null,
-                                    onClick = { switchToNextEpisodeOnce() }
+                                    icon = Icons.Rounded.AspectRatio,
+                                    activeDot = scaleMode != ScreenScaleMode.FIT,
+                                    modifier = Modifier.focusRequester(aspectBtnFocus),
+                                    onClick = {
+                                        lastInteractionTick++
+                                        sheetOpenedFrom = PlayerSheet.ASPECT
+                                        activeSheet = PlayerSheet.ASPECT
+                                        LimioLogger.info("PLAYER_UI", "Opened sheet=ASPECT")
+                                    }
+                                )
+
+                                CircleIconButton(
+                                    icon = Icons.Rounded.MoreVert,
+                                    activeDot = playbackSpeed != 1.0f || sleepChoice != SleepTimerChoice.OFF,
+                                    modifier = Modifier.focusRequester(moreBtnFocus),
+                                    onClick = {
+                                        lastInteractionTick++
+                                        sheetOpenedFrom = PlayerSheet.MORE_MENU
+                                        activeSheet = PlayerSheet.MORE_MENU
+                                        LimioLogger.info("PLAYER_UI", "Opened sheet=MORE_MENU")
+                                    }
                                 )
                             }
                         }
 
-                        // RIGHT / FUNCTION ICONS: [ 🎵 Audio ] [ 💬 Subtitles ] [ HD Quality ] [ ⛶ Screen ] [ ⋮ Menu ]
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (request.isTrailer && onOpenMediaDetails != null) {
-                                CircleIconButton(
-                                    icon = Icons.Rounded.Movie,
-                                    activeDot = true,
-                                    onClick = onOpenMediaDetails
-                                )
-                            }
-
-                            if (!request.isTrailer) {
-                                CircleIconButton(
-                                    icon = Icons.Rounded.MusicNote,
-                                    modifier = Modifier.focusRequester(audioBtnFocus),
-                                    onClick = {
-                                        lastInteractionTick++
-                                        sheetOpenedFrom = PlayerSheet.AUDIO
-                                        activeSheet = PlayerSheet.AUDIO
-                                        LimioLogger.info("PLAYER_UI", "Opened sheet=AUDIO (muxed=${audioChoices.size}, alt=${request.alternativeStreams.size})")
-                                    }
-                                )
-                            }
-
-                            CircleIconButton(
-                                icon = Icons.Rounded.Subtitles,
-                                activeDot = subtitleChoices.any { it.groupIndex >= 0 && it.isSelected },
-                                modifier = Modifier.focusRequester(subtitlesBtnFocus),
-                                onClick = {
-                                    lastInteractionTick++
-                                    sheetOpenedFrom = PlayerSheet.SUBTITLES
-                                    activeSheet = PlayerSheet.SUBTITLES
-                                    LimioLogger.info("PLAYER_UI", "Opened sheet=SUBTITLES (count=${subtitleChoices.size})")
+                        // Kinopoisk-style direct bottom tab for immediate Season & Episode switching (D-Pad DOWN or OK!)
+                        if (hasBottomEpisodeStrip) {
+                            Spacer(Modifier.height(10.dp))
+                            val epSummary = when {
+                                request.seasonEpisodes.isNotEmpty() -> {
+                                    val sPart = if (request.seasons.size > 1) "Сезоны и серии" else "Выбор серии"
+                                    "$sPart · С${request.seasonNumber} Е${request.episodeNumber} из ${request.seasonEpisodes.size}"
                                 }
-                            )
-
-                            CircleIconButton(
-                                icon = Icons.Rounded.HighQuality,
-                                activeDot = manualQualityOverride,
-                                modifier = Modifier.focusRequester(qualityBtnFocus),
-                                onClick = {
-                                    lastInteractionTick++
-                                    sheetOpenedFrom = PlayerSheet.QUALITY
-                                    activeSheet = PlayerSheet.QUALITY
-                                    LimioLogger.info("PLAYER_UI", "Opened sheet=QUALITY (count=${videoChoices.size})")
-                                }
-                            )
-
-                            if (tvCaps.hasHardwareMemcChip) {
-                                CircleIconButton(
-                                    icon = Icons.Rounded.MotionPhotosAuto,
-                                    activeDot = motionMode != MotionMode.CINEMA_24P,
-                                    modifier = Modifier.focusRequester(memcBtnFocus),
-                                    onClick = {
-                                        lastInteractionTick++
-                                        sheetOpenedFrom = PlayerSheet.MEMC
-                                        activeSheet = PlayerSheet.MEMC
-                                        LimioLogger.info("PLAYER_UI", "Opened sheet=MEMC (current=${motionMode.id})")
-                                    }
-                                )
+                                torFilesForStrip.size > 1 -> "Выбор серии / файла · ${torFilesForStrip.size} файлов"
+                                else -> "Сезоны и серии · Сезон ${request.seasonNumber}"
                             }
-
-                            CircleIconButton(
-                                icon = Icons.Rounded.AspectRatio,
-                                activeDot = scaleMode != ScreenScaleMode.FIT,
-                                modifier = Modifier.focusRequester(aspectBtnFocus),
-                                onClick = {
+                            PlayerBottomEpisodesTabBar(
+                                label = epSummary,
+                                modifier = Modifier.focusRequester(episodesTabFocus),
+                                onExpand = {
                                     lastInteractionTick++
-                                    sheetOpenedFrom = PlayerSheet.ASPECT
-                                    activeSheet = PlayerSheet.ASPECT
-                                    LimioLogger.info("PLAYER_UI", "Opened sheet=ASPECT")
-                                }
-                            )
-
-                            CircleIconButton(
-                                icon = Icons.Rounded.MoreVert,
-                                activeDot = playbackSpeed != 1.0f || sleepChoice != SleepTimerChoice.OFF,
-                                modifier = Modifier.focusRequester(moreBtnFocus),
-                                onClick = {
-                                    lastInteractionTick++
-                                    sheetOpenedFrom = PlayerSheet.MORE_MENU
-                                    activeSheet = PlayerSheet.MORE_MENU
-                                    LimioLogger.info("PLAYER_UI", "Opened sheet=MORE_MENU")
+                                    pickerSeasonNumber = request.seasonNumber.coerceAtLeast(1)
+                                    bottomEpisodesExpanded = true
                                 }
                             )
                         }
@@ -2268,8 +2384,8 @@ fun LimioPlayerScreen(
                                                         userPausedManually = false
                                                         wantsToPlay = true
                                                     }
-                                                    if (alt.subtitles.isNotEmpty()) activeExternalSubs = alt.subtitles
-                                                    if (alt.headers.isNotEmpty()) activeHeaders = alt.headers
+                                                    activeExternalSubs = alt.subtitles
+                                                    activeHeaders = alt.headers
                                                     if (alt.streamUrl == activeStreamUrl && exoPlayer.currentTracks.groups.isNotEmpty()) {
                                                         val parsed = extractAudioChoices(exoPlayer.currentTracks, alt.allVoicesInStream)
                                                         val match = parsed.getOrNull(alt.preferredAudioIndex)
@@ -2332,6 +2448,12 @@ fun LimioPlayerScreen(
                                         )
                                     )
                                 }
+                                val altQualityStreams = if (videoChoices.size <= 2 && request.magnetUri.isBlank() && !request.isLiveTv && !request.isTrailer) {
+                                    request.alternativeStreams
+                                        .filter { it.streamUrl.isNotBlank() && it.streamUrl != activeStreamUrl }
+                                        .distinctBy { "${it.qualityLabel}|${it.providerName}|${it.studioName}" }
+                                        .take(6)
+                                } else emptyList()
                                 val selIdx = list.indexOfFirst { it.isSelected }.coerceAtLeast(0)
                                 Column(
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -2360,6 +2482,48 @@ fun LimioPlayerScreen(
                                                 activeSheet = PlayerSheet.NONE
                                             }
                                         )
+                                    }
+
+                                    if (altQualityStreams.isNotEmpty()) {
+                                        Spacer(Modifier.height(6.dp))
+                                        HorizontalDivider(color = Color(0x1FFFFFFF))
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = "Другие источники и качество",
+                                            color = Color.White.copy(alpha = 0.58f),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                        )
+                                        altQualityStreams.forEach { alt ->
+                                            SheetOptionRow(
+                                                primary = "${alt.qualityLabel} · ${alt.studioName}",
+                                                secondary = "${alt.providerName} · ${alt.audioFormatLabel}",
+                                                selected = false,
+                                                onClick = {
+                                                    currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                                    chosenStudio = alt.studioName
+                                                    chosenAudioFormat = alt.audioFormatLabel
+                                                    preferredAudioIdx = alt.preferredAudioIndex
+                                                    activeKnownVoices = alt.allVoicesInStream
+                                                    appliedInitialAudioPref = false
+                                                    triedFallbackUrl = false
+                                                    manualQualityOverride = false
+                                                    activeDashUrl = alt.dashUrl
+                                                    activeFallbackUrl = alt.fallbackUrl
+                                                    activeExternalSubs = alt.subtitles
+                                                    activeHeaders = alt.headers
+                                                    if (!sleepTriggeredBanner) {
+                                                        userPausedManually = false
+                                                        wantsToPlay = true
+                                                    }
+                                                    activeStreamUrl = alt.streamUrl
+                                                    onSaveProgress(currentPosMs, durationMs, chosenStudio, chosenAudioFormat)
+                                                    LimioLogger.info("PLAYER_UI", "Switched alternative quality stream -> ${alt.qualityLabel} (${alt.studioName})")
+                                                    activeSheet = PlayerSheet.NONE
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2581,6 +2745,445 @@ fun LimioPlayerScreen(
                             PlayerSheet.NONE -> Unit
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Kinopoisk-style bottom tab pill right beneath the player controls row.
+ * Pressing OK (or D-Pad DOWN while focused on it) immediately opens the bottom episode & season strip!
+ */
+@Composable
+private fun PlayerBottomEpisodesTabBar(
+    label: String,
+    modifier: Modifier = Modifier,
+    onExpand: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.03f)
+    val shape = RoundedCornerShape(14.dp)
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Start
+    ) {
+        Box(
+            modifier = modifier
+                .graphicsLayer {
+                    val s = scaleState.value
+                    scaleX = s
+                    scaleY = s
+                }
+                .clip(shape)
+                .background(if (focused) Color.White else Color(0x28FFFFFF), shape)
+                .border(
+                    width = if (focused) 2.dp else 1.dp,
+                    color = if (focused) Color.White else Color(0x3DFFFFFF),
+                    shape = shape
+                )
+                .onFocusChanged { focused = it.isFocused }
+                .onKeyEvent { ev ->
+                    if (ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
+                        ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN &&
+                        ev.nativeKeyEvent.repeatCount == 0
+                    ) {
+                        onExpand()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .tvClickable(onExpand)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ViewList,
+                    contentDescription = null,
+                    tint = if (focused) Color(0xFF0B0F17) else Color(0xFF7DD3FC),
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = label,
+                    color = if (focused) Color(0xFF0B0F17) else Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = if (focused) Color(0xFF0B0F17) else Color.White.copy(alpha = 0.78f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Kinopoisk-style bottom Season & Episode drawer inside the player:
+ * Keeps the video visible above while presenting season tabs and a horizontal 16:9 episode strip at the bottom.
+ */
+@Composable
+private fun KinopoiskPlayerEpisodeStrip(
+    seasons: List<SeasonSummary>,
+    selectedSeason: Int,
+    activeSeason: Int,
+    activeEpisode: Int,
+    episodes: List<EpisodeItem>,
+    isLoadingSeason: Boolean,
+    torrentFiles: List<TorrentVideoFile>,
+    activeStreamUrl: String,
+    onSelectSeason: (Int) -> Unit,
+    onSelectEpisode: (EpisodeItem) -> Unit,
+    onSelectTorrentFile: (TorrentVideoFile) -> Unit,
+    onCollapse: () -> Unit
+) {
+    val epRowState = rememberLazyListState()
+    val activeCardFocus = remember { FocusRequester() }
+    val collapseBtnFocus = remember { FocusRequester() }
+
+    val targetEpIdx = remember(episodes, selectedSeason, activeSeason, activeEpisode) {
+        if (selectedSeason == activeSeason) {
+            episodes.indexOfFirst { it.episodeNumber == activeEpisode }.coerceAtLeast(0)
+        } else 0
+    }
+    val targetFileIdx = remember(torrentFiles, activeStreamUrl) {
+        torrentFiles.indexOfFirst { it.streamUrl == activeStreamUrl }.coerceAtLeast(0)
+    }
+
+    LaunchedEffect(selectedSeason, episodes.size, torrentFiles.size, isLoadingSeason) {
+        if (isLoadingSeason) return@LaunchedEffect
+        val scrollTarget = if (episodes.isNotEmpty()) targetEpIdx else targetFileIdx
+        runCatching { epRowState.scrollToItem((scrollTarget - 1).coerceAtLeast(0)) }
+        withFrameNanos { }
+        val focusedOk = if (episodes.isNotEmpty() || torrentFiles.isNotEmpty()) {
+            runCatching { activeCardFocus.requestFocus() }.isSuccess
+        } else false
+        if (!focusedOk) {
+            runCatching { collapseBtnFocus.requestFocus() }
+        }
+    }
+
+    val panelShape = RoundedCornerShape(20.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(panelShape)
+            .background(Color(0xEB0B101B), panelShape)
+            .border(1.dp, Color(0x33FFFFFF), panelShape)
+            .padding(horizontal = 18.dp, vertical = 14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (seasons.size > 1) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(end = 12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    items(seasons, key = { "pl_s_${it.seasonNumber}" }) { s ->
+                        PlayerSeasonPill(
+                            text = "Сезон ${s.seasonNumber}",
+                            selected = s.seasonNumber == selectedSeason,
+                            onClick = { onSelectSeason(s.seasonNumber) }
+                        )
+                    }
+                }
+            } else {
+                val heading = if (episodes.isNotEmpty()) {
+                    "Сезон $selectedSeason · Выбор серии (${episodes.size})"
+                } else {
+                    "Файлы раздачи (${torrentFiles.size})"
+                }
+                Text(
+                    text = heading,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            PlayerSeasonPill(
+                text = "К плееру",
+                selected = false,
+                trailingIcon = Icons.Rounded.KeyboardArrowUp,
+                modifier = Modifier.focusRequester(collapseBtnFocus),
+                onClick = onCollapse
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        when {
+            isLoadingSeason -> {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(144.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = Color(0xFF7DD3FC),
+                            strokeWidth = 2.4.dp,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Text(
+                            text = "Загружаем серии сезона $selectedSeason…",
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+            episodes.isNotEmpty() -> {
+                LazyRow(
+                    state = epRowState,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    itemsIndexed(
+                        items = episodes,
+                        key = { _, ep -> "pl_ep_${ep.seasonNumber}_${ep.episodeNumber}" }
+                    ) { idx, ep ->
+                        val isCurrent = ep.seasonNumber == activeSeason && ep.episodeNumber == activeEpisode
+                        PlayerBottomEpisodeCard(
+                            badgeText = if (ep.isReleased) "${ep.episodeNumber} серия" else "АНОНС · ${ep.episodeNumber} сер.",
+                            title = ep.name,
+                            subtitle = listOfNotNull(
+                                ep.runtimeMinutes.takeIf { it > 0 }?.let { "$it мин" },
+                                ep.airDate.takeIf { it.isNotBlank() }
+                            ).joinToString(" · "),
+                            stillUrl = ep.stillUrl,
+                            isCurrent = isCurrent,
+                            modifier = if (idx == targetEpIdx) Modifier.focusRequester(activeCardFocus) else Modifier,
+                            onClick = { onSelectEpisode(ep) }
+                        )
+                    }
+                }
+            }
+            torrentFiles.isNotEmpty() -> {
+                LazyRow(
+                    state = epRowState,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    itemsIndexed(
+                        items = torrentFiles,
+                        key = { _, tf -> "pl_tf_${tf.fileIndex}" }
+                    ) { idx, tf ->
+                        val isCurrent = tf.streamUrl == activeStreamUrl
+                        PlayerBottomEpisodeCard(
+                            badgeText = "Файл ${idx + 1}",
+                            title = tf.displayTitle,
+                            subtitle = tf.sizeLabel,
+                            stillUrl = "",
+                            isCurrent = isCurrent,
+                            modifier = if (idx == targetFileIdx) Modifier.focusRequester(activeCardFocus) else Modifier,
+                            onClick = { onSelectTorrentFile(tf) }
+                        )
+                    }
+                }
+            }
+            else -> {
+                Text(
+                    text = "Список серий для сезона $selectedSeason пока недоступен.",
+                    color = Color.White.copy(alpha = 0.7f),
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(vertical = 22.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerSeasonPill(
+    text: String,
+    selected: Boolean,
+    trailingIcon: ImageVector? = null,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(12.dp)
+    val bg = when {
+        focused -> Color.White
+        selected -> Color(0x3838BDF8)
+        else -> Color(0x1FFFFFFF)
+    }
+    val fg = when {
+        focused -> Color(0xFF0B0F17)
+        selected -> Color(0xFF7DD3FC)
+        else -> Color.White
+    }
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(bg, shape)
+            .border(
+                width = if (focused) 2.dp else 1.dp,
+                color = when {
+                    focused -> Color.White
+                    selected -> Color(0x8838BDF8)
+                    else -> Color(0x2BFFFFFF)
+                },
+                shape = shape
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(
+                text = text,
+                color = fg,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+            if (trailingIcon != null) {
+                Icon(
+                    imageVector = trailingIcon,
+                    contentDescription = null,
+                    tint = fg,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerBottomEpisodeCard(
+    badgeText: String,
+    title: String,
+    subtitle: String,
+    stillUrl: String,
+    isCurrent: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scaleState = rememberFluidFocusScale(focused, focusedScale = 1.04f)
+    val shape = RoundedCornerShape(14.dp)
+
+    Surface(
+        color = if (focused) Color.White else Color(0xFF151E2E),
+        shape = shape,
+        border = BorderStroke(
+            width = if (focused) 2.2.dp else if (isCurrent) 1.5.dp else 1.dp,
+            color = when {
+                focused -> Color.White
+                isCurrent -> Color(0xFF38BDF8)
+                else -> Color(0x2BFFFFFF)
+            }
+        ),
+        modifier = modifier
+            .width(204.dp)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .onFocusChanged { focused = it.isFocused }
+            .tvClickable(onClick)
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(104.dp)
+                    .background(Color(0xFF1B2538))
+            ) {
+                if (stillUrl.isNotBlank()) {
+                    LimioRemoteImage(
+                        url = stillUrl,
+                        contentDescription = title,
+                        contentScale = ContentScale.Crop,
+                        maxPixelDim = 360,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0x22000000), Color(0x99090D16))
+                            )
+                        )
+                )
+                Surface(
+                    color = Color(0xCC090D16),
+                    shape = RoundedCornerShape(7.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                if (isCurrent) {
+                    Surface(
+                        color = Color(0xE60284C7),
+                        shape = RoundedCornerShape(7.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                    ) {
+                        Text(
+                            text = "СЕЙЧАС",
+                            color = Color.White,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(
+                    text = title,
+                    color = if (focused) Color(0xFF0B0F17) else Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        color = if (focused) Color(0xFF475569) else Color.White.copy(alpha = 0.6f),
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

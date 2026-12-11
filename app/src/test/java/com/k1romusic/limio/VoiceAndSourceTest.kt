@@ -244,4 +244,76 @@ class VoiceAndSourceTest {
         assertFalse(tablet.anyHdrSupported)
         assertTrue(tablet.shouldFallbackDolbyVisionToHevc)
     }
+
+    @Test
+    fun parsesLampacSeriesJsonAndRanksOnlineQualitiesCorrectly() {
+        val agg = SourceAggregator()
+
+        // 1. Lampac `type: "episode"` response with multiple episodes & quality map: must pick EXACT targetEpisode only!
+        val lampacEpisodesJson = """
+            {
+              "type": "episode",
+              "voice": [
+                {"name": "Red Head Sound", "active": true},
+                {"name": "LostFilm", "active": false}
+              ],
+              "data": [
+                {"method": "play", "s": 1, "e": 1, "title": "1 серия", "quality": {"720p": "https://cdn.example/s01e01_720.m3u8", "1080p": "https://cdn.example/s01e01_1080.m3u8"}},
+                {"method": "play", "s": 1, "e": 4, "title": "4 серия", "quality": {"720p": "https://cdn.example/s01e04_720.m3u8", "1080p": "https://cdn.example/s01e04_1080.m3u8"}}
+              ]
+            }
+        """.trimIndent()
+        val ep4 = agg.parseBwaBalancerResponse(lampacEpisodesJson, "Rezka", isUhd = false, isSeries = true, targetEpisode = 4, targetSeason = 1)
+        assertEquals(1, ep4.size)
+        assertEquals("Full HD 1080p", ep4.first().qualityLabel)
+        assertTrue(ep4.first().streamUrl.contains("s01e04_1080"))
+        assertTrue(ep4.first().studioName.contains("Red Head Sound"))
+
+        // Missing episode 9 must NEVER fall back to episode 1 via regex!
+        val ep9 = agg.parseBwaBalancerResponse(lampacEpisodesJson, "Rezka", isUhd = false, isSeries = true, targetEpisode = 9, targetSeason = 1)
+        assertTrue(ep9.isEmpty())
+
+        // Cloned Lampac placeholder where Ep 5 points to Ep 1's stream URL must be rejected!
+        val clonedLampacJson = """
+            {
+              "type": "episode",
+              "data": [
+                {"method": "play", "s": 1, "e": 1, "url": "https://cdn.example/s/aaaaaaaaaaaaaaaaaaaa/video_16x9.m3u8?token=111"},
+                {"method": "play", "s": 1, "e": 5, "url": "https://cdn.example/s/bbbbbbbbbbbbbbbbbbbb/video_16x9.m3u8?token=222"}
+              ]
+            }
+        """.trimIndent()
+        assertTrue(agg.parseBwaBalancerResponse(clonedLampacJson, "Rezka", isUhd = false, isSeries = true, targetEpisode = 5, targetSeason = 1).isEmpty())
+        assertFalse(SourceAggregator.urlContradictsTargetEpisode("https://cdn.example/video_16x9_1080p.m3u8", targetEpisode = 2, targetSeason = 1))
+        assertTrue(SourceAggregator.urlContradictsTargetEpisode("https://cdn.example/show_s01e02.mp4", targetEpisode = 2, targetSeason = 2))
+
+        // 2. Lampac 2-step `type: "season"` and `method: "call"` follow-up extraction
+        val lampacSeasonJson = """
+            {
+              "type": "season",
+              "data": [
+                {"method": "link", "s": 1, "name": "1 сезон", "url": "/lite/rezka?s=1&id=123"},
+                {"method": "link", "s": 2, "name": "2 сезон", "url": "/lite/rezka?s=2&id=123"}
+              ]
+            }
+        """.trimIndent()
+        val followS2 = agg.extractLampacFollowUrl(lampacSeasonJson, "https://api.bwa.ad", targetSeason = 2, targetEpisode = 3)
+        assertEquals("https://api.bwa.ad/lite/rezka?s=2&id=123&rjson=true", followS2)
+        assertTrue(agg.parseBwaBalancerResponse(lampacSeasonJson, "Rezka", isUhd = false, isSeries = true, targetEpisode = 3, targetSeason = 2).isEmpty())
+
+        // 3. Online stream sorting: clean 4K > 1080p > 720p, and remembered studio always wins
+        val unsorted = listOf(
+            com.k1romusic.limio.model.OnlineStreamOption("a", "B1", "Дубляж", "HD 720p", "Стерео", "https://ex/720.m3u8"),
+            com.k1romusic.limio.model.OnlineStreamOption("b", "B2", "LostFilm", "Ультра 4K", "5.1", "https://ex/4k.m3u8"),
+            com.k1romusic.limio.model.OnlineStreamOption("c", "B3", "Дубляж", "Full HD 1080p", "5.1", "https://ex/1080.mpd", dashUrl = "https://ex/1080.mpd")
+        )
+        val autoSorted = agg.sortOnlineStreams(unsorted, preferredStudio = "")
+        assertEquals("Ультра 4K", autoSorted[0].qualityLabel)
+        assertEquals("Full HD 1080p", autoSorted[1].qualityLabel)
+        assertEquals("HD 720p", autoSorted[2].qualityLabel)
+
+        val prefSorted = agg.sortOnlineStreams(unsorted, preferredStudio = "Дубляж")
+        assertEquals("Full HD 1080p", prefSorted[0].qualityLabel)
+        assertEquals("Дубляж", prefSorted[0].studioName)
+    }
 }

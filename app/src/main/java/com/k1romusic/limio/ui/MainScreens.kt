@@ -2,6 +2,7 @@ package com.k1romusic.limio.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -9,6 +10,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.KeyEvent as AndroidKeyEvent
+import android.view.inputmethod.InputMethodManager
 import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,6 +33,8 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -73,7 +77,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Mic
@@ -134,6 +137,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -2288,6 +2292,7 @@ private fun SearchPane(
 ) {
     val palette = LocalGlassPalette.current
     val context = LocalContext.current
+    val view = LocalView.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val query by vm.searchQuery.collectAsStateWithLifecycle()
     val searchMediaType by vm.searchMediaType.collectAsStateWithLifecycle()
@@ -2302,13 +2307,30 @@ private fun SearchPane(
     var voiceStatusHint by remember { mutableStateOf("") }
     var isVoiceListening by remember { mutableStateOf(false) }
     var liveVoicePartial by remember { mutableStateOf("") }
-    var showFullOnScreenKeyboard by remember { mutableStateOf(false) }
     var speechRecognizerRef by remember { mutableStateOf<SpeechRecognizer?>(null) }
+    val searchInteractionSource = remember { MutableInteractionSource() }
 
     val gridCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.85f, behindFraction = 0.5f) }
     val gridState = rememberLazyGridState(cacheWindow = gridCacheWindow)
     val searchFieldFocus = remember { FocusRequester() }
     val firstSearchResultFocus = remember { FocusRequester() }
+
+    fun showSystemKeyboard() {
+        runCatching { searchFieldFocus.requestFocus() }
+        keyboardController?.show()
+        runCatching {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    LaunchedEffect(searchInteractionSource) {
+        searchInteractionSource.interactions.collect { interaction ->
+            if (interaction is PressInteraction.Release) {
+                showSystemKeyboard()
+            }
+        }
+    }
     var rememberedKey by remember {
         mutableStateOf(vm.getRememberedBrowseFocusKey(NavSection.SEARCH))
     }
@@ -2343,12 +2365,8 @@ private fun SearchPane(
         }
     }
 
-    BackHandler(enabled = isVoiceListening || showFullOnScreenKeyboard) {
-        if (isVoiceListening) {
-            stopInlineVoice()
-        } else {
-            showFullOnScreenKeyboard = false
-        }
+    BackHandler(enabled = isVoiceListening) {
+        stopInlineVoice()
     }
 
     val voiceFallbackLauncher = rememberLauncherForActivityResult(
@@ -2387,7 +2405,6 @@ private fun SearchPane(
         }
         voiceStatusHint = ""
         keyboardController?.hide()
-        showFullOnScreenKeyboard = false
 
         val canUseInline = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
         if (!canUseInline) {
@@ -2477,22 +2494,13 @@ private fun SearchPane(
         }
     }
 
-    // Full Russian ЙЦУКЕН 4-row TV keyboard (fits 100% of screen width with ZERO scrolling; toggled by ⌨ button)
-    val fullTvKeyboardRows = remember {
-        listOf(
-            listOf("Й", "Ц", "У", "К", "Е", "Н", "Г", "Ш", "Щ", "З", "Х", "Ъ"),
-            listOf("Ф", "Ы", "В", "А", "П", "Р", "О", "Л", "Д", "Ж", "Э", "⌫"),
-            listOf("Я", "Ч", "С", "М", "И", "Т", "Ь", "Б", "Ю", "Ё", "Пробел", "Найти")
-        )
-    }
-
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(start = 40.dp, end = 40.dp, top = 20.dp, bottom = 20.dp)
         ) {
-            // Zona-style clean top Search Bar: [ 🎤 ]  [ 🔍 Поиск... ✕ ]  [ ⌨ ]
+            // Zona-style clean top Search Bar: [ 🎤 ]  [ 🔍 Поиск... ✕ ] (always opens Android system keyboard on click/OK!)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2537,10 +2545,12 @@ private fun SearchPane(
                     }
                 }
 
-                // Rounded Pill Search Input — opens full system keyboard on click/OK just like Zona
+                // Rounded Pill Search Input — always opens native Android system keyboard on click/OK/Enter!
+                var searchFieldSelfFocused by remember { mutableStateOf(false) }
                 OutlinedTextField(
                     value = query,
                     onValueChange = { vm.updateSearchQuery(it) },
+                    interactionSource = searchInteractionSource,
                     placeholder = {
                         Text(
                             text = "Поиск фильма, сериала или актёра…",
@@ -2597,126 +2607,35 @@ private fun SearchPane(
                     shape = RoundedCornerShape(26.dp),
                     modifier = Modifier
                         .weight(1f)
+                        .then(if (rememberedKey == "search_input") Modifier.focusRequester(resumeStageFocus) else Modifier)
                         .focusRequester(searchFieldFocus)
                         .onFocusChanged {
+                            searchFieldSelfFocused = it.isFocused
                             if (it.isFocused) recordFocus("search_input")
                         }
                         .onPreviewKeyEvent { ev ->
-                            if (ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
-                                (ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
-                                    ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_ENTER)
-                            ) {
-                                keyboardController?.show()
+                            val code = ev.nativeKeyEvent.keyCode
+                            val isConfirmKey = code == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
+                                code == AndroidKeyEvent.KEYCODE_ENTER ||
+                                code == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER ||
+                                code == AndroidKeyEvent.KEYCODE_BUTTON_A
+                            if (searchFieldSelfFocused && isConfirmKey && ev.nativeKeyEvent.repeatCount == 0) {
+                                if (ev.nativeKeyEvent.action == AndroidKeyEvent.ACTION_UP) {
+                                    showSystemKeyboard()
+                                }
+                                // Consume ENTER/NUMPAD_ENTER/BUTTON_A so Compose doesn't prematurely submit search instead of opening IME;
+                                // let DPAD_CENTER fall through after triggering showSystemKeyboard so native IME connection opens immediately.
+                                code != AndroidKeyEvent.KEYCODE_DPAD_CENTER
+                            } else {
                                 false
-                            } else false
+                            }
                         }
                 )
-
-                // Toggle full 3-row on-screen Russian ЙЦУКЕН TV keyboard (fits 100% of screen width)
-                var kbFocused by remember { mutableStateOf(false) }
-                val kbScale = rememberFluidFocusScale(kbFocused, focusedScale = 1.06f)
-                Surface(
-                    color = when {
-                        kbFocused -> palette.focusFill
-                        showFullOnScreenKeyboard -> palette.accentFill
-                        else -> if (palette.isDark) Color(0x1EFFFFFF) else Color(0xCCFFFFFF)
-                    },
-                    shape = CircleShape,
-                    border = BorderStroke(
-                        width = if (kbFocused) 2.dp else 1.dp,
-                        color = when {
-                            kbFocused -> palette.focusBorder
-                            showFullOnScreenKeyboard -> palette.accentSky
-                            else -> palette.glassSubtleBorder
-                        }
-                    ),
-                    modifier = Modifier
-                        .size(50.dp)
-                        .graphicsLayer {
-                            val s = kbScale.value
-                            scaleX = s
-                            scaleY = s
-                        }
-                        .then(if (rememberedKey == "search_kb") Modifier.focusRequester(resumeStageFocus) else Modifier)
-                        .onFocusChanged {
-                            kbFocused = it.isFocused
-                            if (it.isFocused) recordFocus("search_kb")
-                        }
-                        .tvClickable(onClick = {
-                            showFullOnScreenKeyboard = !showFullOnScreenKeyboard
-                            if (showFullOnScreenKeyboard) {
-                                keyboardController?.hide()
-                            } else {
-                                runCatching { searchFieldFocus.requestFocus() }
-                                keyboardController?.show()
-                            }
-                        })
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                        Icon(
-                            imageVector = Icons.Rounded.Keyboard,
-                            contentDescription = "Экранная клавиатура",
-                            tint = when {
-                                kbFocused -> palette.focusText
-                                showFullOnScreenKeyboard -> palette.accentSky
-                                else -> palette.textPrimary
-                            },
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
             }
 
             if (voiceStatusHint.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
                 Text(text = voiceStatusHint, color = palette.accentSky, fontSize = 12.sp)
-            }
-
-            // Full 3-row ЙЦУКЕН TV keyboard fitting 100% of the screen width (only visible when toggled via ⌨)
-            if (showFullOnScreenKeyboard) {
-                Spacer(Modifier.height(10.dp))
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(palette.glassModalFill.copy(alpha = 0.86f))
-                        .border(1.dp, palette.glassSubtleBorder, RoundedCornerShape(18.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                ) {
-                    fullTvKeyboardRows.forEach { rowKeys ->
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            rowKeys.forEach { key ->
-                                val weight = when (key) {
-                                    "Пробел" -> 1.8f
-                                    "Найти" -> 1.5f
-                                    else -> 1f
-                                }
-                                CatalogFilterChip(
-                                    text = key,
-                                    selected = key == "Найти",
-                                    modifier = Modifier.weight(weight),
-                                    onClick = {
-                                        when (key) {
-                                            "Пробел" -> vm.updateSearchQuery("$query ")
-                                            "⌫" -> if (query.isNotEmpty()) vm.updateSearchQuery(query.dropLast(1))
-                                            "Найти" -> {
-                                                showFullOnScreenKeyboard = false
-                                                if (results.isNotEmpty()) {
-                                                    runCatching { firstSearchResultFocus.requestFocus() }
-                                                }
-                                            }
-                                            else -> vm.updateSearchQuery(query + key.lowercase(Locale.ROOT))
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
             }
 
             // Zona / Kinopoisk-style Search Filters: Type + Year + Genre (works both standalone and with query!)

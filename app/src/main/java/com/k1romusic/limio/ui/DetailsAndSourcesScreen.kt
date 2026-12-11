@@ -90,6 +90,7 @@ fun DetailsScreen(vm: LimioViewModel) {
     val isLoadingTrailers by vm.isLoadingTrailers.collectAsStateWithLifecycle()
     val isQuickStarting by vm.isQuickStarting.collectAsStateWithLifecycle()
     val quickStartNotice by vm.quickStartNotice.collectAsStateWithLifecycle()
+    val quickStartTarget by vm.quickStartTarget.collectAsStateWithLifecycle()
     val trailers by vm.trailers.collectAsStateWithLifecycle()
     val isLaunchingTrailer by vm.isLaunchingTrailer.collectAsStateWithLifecycle()
     val history by vm.storage.history.collectAsStateWithLifecycle()
@@ -99,8 +100,9 @@ fun DetailsScreen(vm: LimioViewModel) {
     val detailsCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.85f, behindFraction = 0.45f) }
     val listState = rememberLazyListState(cacheWindow = detailsCacheWindow)
     val primaryBtnFocus = remember { FocusRequester() }
+    val onlineBtnFocus = remember { FocusRequester() }
     val torrentBtnFocus = remember { FocusRequester() }
-    var openedPickerViaTorrents by remember { mutableStateOf(false) }
+    var openedPickerSource by remember { mutableIntStateOf(0) } // 0 = none, 1 = torrents, 2 = online
     var heroHasFocus by remember { mutableStateOf(true) }
     var heroChildFocusTick by remember { mutableIntStateOf(0) }
 
@@ -284,118 +286,141 @@ fun DetailsScreen(vm: LimioViewModel) {
 
                         Spacer(Modifier.height(12.dp))
 
-                        // Clean 4-button action bar: Смотреть/Продолжить · Торренты · Трейлер · В Избранное
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        // Clean 5-button action bar: Смотреть/Продолжить · Озвучка · Торренты · Трейлер · В Избранное
+                        LazyRow(
+                            contentPadding = PaddingValues(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (savedEntry != null) {
-                                val resumeLabel = if (isQuickStarting) {
-                                    "⏳ Запускаем..."
-                                } else {
-                                    buildString {
-                                        append("▶ Продолжить")
-                                        if (det.isSeries && savedEntry.seasonNumber > 0) {
-                                            append(" · С${savedEntry.seasonNumber} Е${savedEntry.episodeNumber}")
-                                        }
-                                        val mins = savedEntry.positionMs / 60_000L
-                                        if (mins > 0) append(" (${mins} мин)")
-                                    }
-                                }
-                                LimioActionButton(
-                                    text = resumeLabel,
-                                    primary = true,
-                                    modifier = Modifier.focusRequester(primaryBtnFocus),
-                                    onClick = {
-                                        val s = if (det.isSeries) savedEntry.seasonNumber.coerceAtLeast(1) else 0
-                                        val e = if (det.isSeries) savedEntry.episodeNumber.coerceAtLeast(1) else 0
-                                        vm.playQuickBest(det, s, e, savedEntry.positionMs)
-                                    }
-                                )
-                            } else {
-                                val watchText = when {
-                                    isQuickStarting -> "⏳ Запускаем..."
-                                    det.isSeries -> "▶ Смотреть · С$selectedSeason Е1"
-                                    else -> "▶ Смотреть"
-                                }
-                                LimioActionButton(
-                                    text = watchText,
-                                    primary = true,
-                                    modifier = Modifier.focusRequester(primaryBtnFocus),
-                                    onClick = {
-                                        if (det.isSeries) {
-                                            val firstReleased = episodes.firstOrNull { it.isReleased }?.episodeNumber ?: 1
-                                            vm.playQuickBest(det, selectedSeason, firstReleased, 0L)
-                                        } else {
-                                            vm.playQuickBest(det, 0, 0, 0L)
-                                        }
-                                    }
-                                )
-                            }
-
-                            LimioActionButton(
-                                text = "⚡ Торренты",
-                                modifier = Modifier
-                                    .focusRequester(torrentBtnFocus)
-                                    .onFocusChanged { if (it.isFocused) heroChildFocusTick++ },
-                                onClick = {
-                                    openedPickerViaTorrents = true
-                                    if (det.isSeries) {
-                                        val s = savedEntry?.seasonNumber?.takeIf { it == selectedSeason } ?: selectedSeason
-                                        val e = savedEntry?.episodeNumber?.takeIf { savedEntry.seasonNumber == s }
-                                            ?: episodes.firstOrNull { it.isReleased }?.episodeNumber
-                                            ?: 1
-                                        vm.openTorrentPicker(s, e)
+                            item(key = "hero_watch") {
+                                if (savedEntry != null) {
+                                    val resumeLabel = if (isQuickStarting) {
+                                        "⏳ Запускаем..."
                                     } else {
-                                        vm.openTorrentPicker(0, 0)
+                                        buildString {
+                                            append("▶ Продолжить")
+                                            if (det.isSeries && savedEntry.seasonNumber > 0) {
+                                                append(" · С${savedEntry.seasonNumber} Е${savedEntry.episodeNumber}")
+                                            }
+                                            val mins = savedEntry.positionMs / 60_000L
+                                            if (mins > 0) append(" (${mins} мин)")
+                                        }
                                     }
-                                }
-                            )
-
-                            LimioActionButton(
-                                text = if (isLaunchingTrailer) "⏳ Трейлер..." else "🎬 Трейлер",
-                                onClick = { vm.playBestTrailerForDetails(det) }
-                            )
-
-                            LimioActionButton(
-                                text = if (isFav) "★ В Избранном" else "☆ В Избранное",
-                                selected = isFav,
-                                onClick = {
-                                    vm.storage.toggleFavorite(
-                                        MediaCard(
-                                            id = det.id,
-                                            mediaType = det.mediaType,
-                                            title = det.title,
-                                            originalTitle = det.originalTitle,
-                                            posterUrl = det.posterUrl,
-                                            backdropUrl = det.backdropUrl,
-                                            year = det.year,
-                                            rating = det.rating,
-                                            releaseDate = det.releaseDate,
-                                            overview = det.overview
-                                        )
+                                    LimioActionButton(
+                                        text = resumeLabel,
+                                        primary = true,
+                                        modifier = Modifier.focusRequester(primaryBtnFocus),
+                                        onClick = {
+                                            val s = if (det.isSeries) savedEntry.seasonNumber.coerceAtLeast(1) else 0
+                                            val e = if (det.isSeries) savedEntry.episodeNumber.coerceAtLeast(1) else 0
+                                            vm.playQuickBest(det, s, e, savedEntry.positionMs)
+                                        }
+                                    )
+                                } else {
+                                    val watchText = when {
+                                        isQuickStarting -> "⏳ Запускаем..."
+                                        det.isSeries -> "▶ Смотреть · С$selectedSeason Е1"
+                                        else -> "▶ Смотреть"
+                                    }
+                                    LimioActionButton(
+                                        text = watchText,
+                                        primary = true,
+                                        modifier = Modifier.focusRequester(primaryBtnFocus),
+                                        onClick = {
+                                            if (det.isSeries) {
+                                                val firstReleased = episodes.firstOrNull { it.isReleased }?.episodeNumber ?: 1
+                                                vm.playQuickBest(det, selectedSeason, firstReleased, 0L)
+                                            } else {
+                                                vm.playQuickBest(det, 0, 0, 0L)
+                                            }
+                                        }
                                     )
                                 }
-                            )
+                            }
 
-                            if (savedEntry != null) {
+                            item(key = "hero_voices") {
                                 LimioActionButton(
-                                    text = "✕ Убрать из истории",
+                                    text = "🎙 Озвучка",
+                                    modifier = Modifier
+                                        .focusRequester(onlineBtnFocus)
+                                        .onFocusChanged { if (it.isFocused) heroChildFocusTick++ },
                                     onClick = {
-                                        vm.storage.removeHistoryEntry(det.mediaKey)
-                                        runCatching { primaryBtnFocus.requestFocus() }
+                                        openedPickerSource = 2
+                                        if (det.isSeries) {
+                                            val s = savedEntry?.seasonNumber?.takeIf { it == selectedSeason } ?: selectedSeason
+                                            val e = savedEntry?.episodeNumber?.takeIf { savedEntry.seasonNumber == s }
+                                                ?: episodes.firstOrNull { it.isReleased }?.episodeNumber
+                                                ?: 1
+                                            vm.openOnlinePicker(s, e)
+                                        } else {
+                                            vm.openOnlinePicker(0, 0)
+                                        }
                                     }
                                 )
                             }
-                        }
 
-                        if (quickStartNotice.isNotBlank()) {
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = quickStartNotice,
-                                color = palette.accentSky,
-                                fontSize = 12.sp
-                            )
+                            item(key = "hero_torrents") {
+                                LimioActionButton(
+                                    text = "⚡ Торренты",
+                                    modifier = Modifier
+                                        .focusRequester(torrentBtnFocus)
+                                        .onFocusChanged { if (it.isFocused) heroChildFocusTick++ },
+                                    onClick = {
+                                        openedPickerSource = 1
+                                        if (det.isSeries) {
+                                            val s = savedEntry?.seasonNumber?.takeIf { it == selectedSeason } ?: selectedSeason
+                                            val e = savedEntry?.episodeNumber?.takeIf { savedEntry.seasonNumber == s }
+                                                ?: episodes.firstOrNull { it.isReleased }?.episodeNumber
+                                                ?: 1
+                                            vm.openTorrentPicker(s, e)
+                                        } else {
+                                            vm.openTorrentPicker(0, 0)
+                                        }
+                                    }
+                                )
+                            }
+
+                            item(key = "hero_trailer") {
+                                LimioActionButton(
+                                    text = if (isLaunchingTrailer) "⏳ Трейлер..." else "🎬 Трейлер",
+                                    onClick = { vm.playBestTrailerForDetails(det) }
+                                )
+                            }
+
+                            item(key = "hero_fav") {
+                                LimioActionButton(
+                                    text = if (isFav) "★ В Избранном" else "☆ В Избранное",
+                                    selected = isFav,
+                                    onClick = {
+                                        vm.storage.toggleFavorite(
+                                            MediaCard(
+                                                id = det.id,
+                                                mediaType = det.mediaType,
+                                                title = det.title,
+                                                originalTitle = det.originalTitle,
+                                                posterUrl = det.posterUrl,
+                                                backdropUrl = det.backdropUrl,
+                                                year = det.year,
+                                                rating = det.rating,
+                                                releaseDate = det.releaseDate,
+                                                overview = det.overview
+                                            )
+                                        )
+                                    }
+                                )
+                            }
+
+                            if (savedEntry != null) {
+                                item(key = "hero_remove_history") {
+                                    LimioActionButton(
+                                        text = "✕ Убрать из истории",
+                                        onClick = {
+                                            vm.storage.removeHistoryEntry(det.mediaKey)
+                                            runCatching { primaryBtnFocus.requestFocus() }
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -448,13 +473,14 @@ fun DetailsScreen(vm: LimioViewModel) {
                                         isLastWatched = savedEntry?.seasonNumber == ep.seasonNumber &&
                                             savedEntry.episodeNumber == ep.episodeNumber,
                                         onClick = {
-                                            if (ep.isReleased) {
-                                                val epResume = if (savedEntry != null &&
-                                                    savedEntry.seasonNumber == ep.seasonNumber &&
-                                                    savedEntry.episodeNumber == ep.episodeNumber
-                                                ) savedEntry.positionMs else 0L
-                                                vm.playQuickBest(det, ep.seasonNumber, ep.episodeNumber, epResume)
-                                            }
+                                            // Always attempt playback when the user explicitly clicks an episode card
+                                            // (Russian Premier/TNT series frequently drop online before TMDB's TV air_date!).
+                                            // Strict episode guards in SourceAggregator guarantee zero Ep-1 fallback if truly unreleased.
+                                            val epResume = if (savedEntry != null &&
+                                                savedEntry.seasonNumber == ep.seasonNumber &&
+                                                savedEntry.episodeNumber == ep.episodeNumber
+                                            ) savedEntry.positionMs else 0L
+                                            vm.playQuickBest(det, ep.seasonNumber, ep.episodeNumber, epResume)
                                         }
                                     )
                                 }
@@ -558,22 +584,78 @@ fun DetailsScreen(vm: LimioViewModel) {
                 }
             }
         }
-        // Instant Apple Liquid Glass Launch Modal when user presses Смотреть / Продолжить / Трейлер!
+        // Instant Apple Liquid Glass Launch Modal when user presses Смотреть / Продолжить / Episode / Трейлер!
         if ((isQuickStarting || isLaunchingTrailer) && sourceTarget == null) {
             val statusCaption = when {
                 isLaunchingTrailer -> "Запускаем трейлер Full HD…"
                 quickStartNotice.isNotBlank() -> quickStartNotice
-                else -> "Подбираем лучший поток без рекламы…"
+                else -> "Подбираем лучший поток и озвучку…"
             }
             val subInfo = buildList {
                 if (det.year.isNotBlank()) add(det.year)
-                if (det.isSeries) add("Сезон $selectedSeason")
+                if (det.isSeries) {
+                    val targetPair = quickStartTarget
+                    if (targetPair != null && targetPair.first > 0 && targetPair.second > 0) {
+                        add("Сезон ${targetPair.first} · Серия ${targetPair.second}")
+                    } else {
+                        add("Сезон $selectedSeason")
+                    }
+                }
             }.joinToString(" · ")
             LimioGlassLaunchOverlay(
                 title = det.title,
                 statusText = statusCaption,
                 subDetail = subInfo
             )
+        }
+
+        // Always-visible floating bottom notice when an episode/movie has no online stream yet (visible even when scrolled to Episodes!)
+        if (quickStartNotice.isNotBlank() && !isQuickStarting && !isLaunchingTrailer && sourceTarget == null) {
+            var bannerFocused by remember { mutableStateOf(false) }
+            LaunchedEffect(quickStartNotice, bannerFocused) {
+                if (!bannerFocused) {
+                    delay(9_000L)
+                    vm.clearQuickStartNotice()
+                }
+            }
+            val bannerShape = RoundedCornerShape(18.dp)
+            Surface(
+                color = palette.glassModalFill.copy(alpha = 0.96f),
+                shape = bannerShape,
+                border = BorderStroke(1.dp, palette.accentSky.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 42.dp, vertical = 22.dp)
+                    .onFocusChanged { bannerFocused = it.hasFocus }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+                ) {
+                    Text(
+                        text = quickStartNotice,
+                        color = palette.textPrimary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (quickStartTarget != null) {
+                        LimioActionButton(
+                            text = "⚡ Торренты",
+                            primary = true,
+                            onClick = {
+                                val targetPair = quickStartTarget
+                                val s = if (det.isSeries) (targetPair?.first?.takeIf { it > 0 } ?: selectedSeason) else 0
+                                val e = if (det.isSeries) (targetPair?.second?.takeIf { it > 0 } ?: 1) else 0
+                                openedPickerSource = 1
+                                vm.clearQuickStartNotice()
+                                vm.openTorrentPicker(s, e)
+                            }
+                        )
+                    }
+                }
+            }
         }
 
         // INLINE FOCUS-LOCKED TORRENT & VOICE PICKER OVERLAY (zero OS Dialog flicker, 100% deterministic TV D-Pad!)
@@ -590,12 +672,14 @@ fun DetailsScreen(vm: LimioViewModel) {
 
             BackHandler(onBack = closeOverlay)
 
+            val pickerEpisodes = episodes.filter { it.isReleased }.ifEmpty { episodes }
+
             SourceAndVoicePickerOverlay(
                 details = det,
                 initialTab = sourceInitialTab,
                 seasonNumber = targetS,
                 episodeNumber = targetE,
-                episodes = episodes.filter { it.isReleased },
+                episodes = pickerEpisodes,
                 onChangeEpisode = { epNum -> vm.updateSourcePickerEpisode(epNum) },
                 preferredStudio = vm.storage.getPreferredStudio(det.mediaKey),
                 tvCaps = tvCaps,
@@ -626,10 +710,13 @@ fun DetailsScreen(vm: LimioViewModel) {
         }
 
         LaunchedEffect(sourceTarget) {
-            if (sourceTarget == null && openedPickerViaTorrents) {
-                openedPickerViaTorrents = false
+            if (sourceTarget == null && openedPickerSource != 0) {
+                val restoreId = openedPickerSource
+                openedPickerSource = 0
                 withFrameNanos { }
-                runCatching { torrentBtnFocus.requestFocus() }
+                runCatching {
+                    if (restoreId == 2) onlineBtnFocus.requestFocus() else torrentBtnFocus.requestFocus()
+                }
             }
         }
     }
@@ -813,9 +900,23 @@ private fun SourceAndVoicePickerOverlay(
         set.take(14).toList()
     }
 
-    val filteredOnline = remember(onlineList, selectedStudioFilter) {
-        if (selectedStudioFilter == "Все озвучки") onlineList
+    val filteredOnline = remember(onlineList, selectedStudioFilter, qualityCapFilter) {
+        val byStudio = if (selectedStudioFilter == "Все озвучки") onlineList
         else onlineList.filter { VoiceNormalizer.studioMatchesPreference(it.studioName, selectedStudioFilter) }
+        if (qualityCapFilter == 0) {
+            byStudio
+        } else {
+            val byQ = byStudio.filter { opt ->
+                val qLow = opt.qualityLabel.lowercase(Locale.ROOT)
+                when (qualityCapFilter) {
+                    2160 -> qLow.contains("4k") || qLow.contains("2160") || qLow.contains("uhd")
+                    1080 -> qLow.contains("1080") || qLow.contains("full hd")
+                    720 -> qLow.contains("720") || (qLow.contains("hd") && !qLow.contains("full hd") && !qLow.contains("1080") && !qLow.contains("4k"))
+                    else -> true
+                }
+            }
+            byQ
+        }
     }
 
     val filteredTorrents = remember(torrentList, selectedStudioFilter, qualityCapFilter, dynamicRangeFilter, unlimitedNetworkMode, tvCaps) {
@@ -1010,7 +1111,7 @@ private fun SourceAndVoicePickerOverlay(
                         }
                     }
 
-                    if (activeTab == 1) {
+                    if (activeTab == 0 || activeTab == 1) {
                         item {
                             val qLabel = when (qualityCapFilter) {
                                 2160 -> "Качество: 4K UHD"
@@ -1031,6 +1132,9 @@ private fun SourceAndVoicePickerOverlay(
                                 }
                             )
                         }
+                    }
+
+                    if (activeTab == 1) {
                         item {
                             val drLabel = when (dynamicRangeFilter) {
                                 "AUTO_TV" -> when {
@@ -1065,8 +1169,8 @@ private fun SourceAndVoicePickerOverlay(
                     }
                 }
 
-                // Episode quick-selector row for TV Series inside Torrent picker!
-                if (activeTab == 1 && details.isSeries && episodes.size > 1) {
+                // Episode quick-selector row for TV Series inside BOTH Online Voiceover & Torrent pickers!
+                if ((activeTab == 0 || activeTab == 1) && details.isSeries && episodes.size > 1) {
                     Spacer(Modifier.height(8.dp))
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),

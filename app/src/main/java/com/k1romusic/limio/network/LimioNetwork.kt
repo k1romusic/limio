@@ -1,6 +1,9 @@
 package com.k1romusic.limio.network
 
 import com.k1romusic.limio.util.LimioLogger
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.Dns
@@ -8,9 +11,12 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 /**
  * Shared low-footprint OkHttp engine with forced JSON DNS-over-HTTPS for TMDB/image domains
@@ -191,6 +197,53 @@ object LimioNetwork {
         }.onFailure { err ->
             LimioLogger.warn("NET", "Request failed for ${url.take(120)}: ${err.message}")
         }.getOrNull()
+    }
+
+    /**
+     * Coroutine-cancellable HTTP GET: immediately cancels the underlying OkHttp socket on timeout or
+     * coroutine cancellation so slow/dead balancers never stall or leak worker threads.
+     */
+    suspend fun getStringCancellable(
+        url: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): String? = suspendCancellableCoroutine { cont ->
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.6")
+        for ((k, v) in extraHeaders) {
+            reqBuilder.header(k, v)
+        }
+        val call = runCatching { httpClient.newCall(reqBuilder.build()) }.getOrNull()
+        if (call == null) {
+            if (cont.isActive) cont.resume(null)
+            return@suspendCancellableCoroutine
+        }
+        cont.invokeOnCancellation {
+            runCatching { call.cancel() }
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!call.isCanceled()) {
+                    LimioLogger.warn("NET", "Async request failed for ${url.take(120)}: ${e.message}")
+                }
+                if (cont.isActive) cont.resume(null)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val bodyStr = runCatching {
+                    response.use { resp ->
+                        if (!resp.isSuccessful) {
+                            LimioLogger.warn("NET", "HTTP ${resp.code} for ${url.take(120)}")
+                            null
+                        } else {
+                            resp.body?.string()
+                        }
+                    }
+                }.getOrNull()
+                if (cont.isActive) cont.resume(bodyStr)
+            }
+        })
     }
 
     fun postJsonString(

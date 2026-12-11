@@ -195,6 +195,9 @@ class LimioViewModel(
     private val _quickStartNotice = MutableStateFlow("")
     val quickStartNotice: StateFlow<String> = _quickStartNotice.asStateFlow()
 
+    private val _quickStartTarget = MutableStateFlow<Pair<Int, Int>?>(null)
+    val quickStartTarget: StateFlow<Pair<Int, Int>?> = _quickStartTarget.asStateFlow()
+
     private val _trailers = MutableStateFlow<List<TrailerItem>>(emptyList())
     val trailers: StateFlow<List<TrailerItem>> = _trailers.asStateFlow()
 
@@ -712,6 +715,7 @@ class LimioViewModel(
         _sources.value = null
         _trailers.value = emptyList()
         _quickStartNotice.value = ""
+        _quickStartTarget.value = null
 
         val cachedFull = catalogRepo.getCachedDetails(mediaType, mediaId)
         if (cachedFull != null) {
@@ -824,7 +828,26 @@ class LimioViewModel(
         }
     }
 
+    fun clearQuickStartNotice() {
+        _quickStartNotice.value = ""
+        _quickStartTarget.value = null
+    }
+
+    suspend fun loadSeasonEpisodesForPlayer(tvId: Int, seasonNum: Int): List<EpisodeItem> {
+        if (tvId <= 0 || seasonNum <= 0) return emptyList()
+        val cached = catalogRepo.getCachedSeasonEpisodes(tvId, seasonNum)
+        if (!cached.isNullOrEmpty()) return cached
+        return catalogRepo.getSeasonEpisodes(tvId, seasonNum)
+    }
+
+    fun openOnlinePicker(seasonNumber: Int, episodeNumber: Int) {
+        _quickStartNotice.value = ""
+        _sourcePickerInitialTab.value = 0
+        openSourcePicker(seasonNumber, episodeNumber, defaultTab = 0)
+    }
+
     fun openTorrentPicker(seasonNumber: Int, episodeNumber: Int) {
+        _quickStartNotice.value = ""
         _sourcePickerInitialTab.value = 1
         openSourcePicker(seasonNumber, episodeNumber, defaultTab = 1)
     }
@@ -850,34 +873,44 @@ class LimioViewModel(
 
         if (needTorrents) {
             sourceTorrentsJob = viewModelScope.launch {
+                val thisJob = coroutineContext[Job]
                 try {
                     if (detailsLoadJob?.isActive == true) {
                         withTimeoutOrNull(2_600L) { detailsLoadJob?.join() }
                     }
                     val det = _activeDetails.value ?: initialDet
                     val torr = sourceAggregator.loadTorrentsOnly(det, seasonNumber, prefStudio)
-                    val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
-                    _sources.value = cur.copy(torrents = torr)
+                    if (sourceTorrentsJob === thisJob) {
+                        val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
+                        _sources.value = cur.copy(torrents = torr)
+                    }
                 } finally {
-                    _isLoadingTorrents.value = false
-                    _isLoadingSources.value = _isLoadingOnlineSources.value
+                    if (sourceTorrentsJob === thisJob) {
+                        _isLoadingTorrents.value = false
+                        _isLoadingSources.value = _isLoadingOnlineSources.value
+                    }
                 }
             }
         }
 
         if (needOnline) {
             sourceOnlineJob = viewModelScope.launch {
+                val thisJob = coroutineContext[Job]
                 try {
                     if (detailsLoadJob?.isActive == true) {
                         withTimeoutOrNull(2_600L) { detailsLoadJob?.join() }
                     }
                     val det = _activeDetails.value ?: initialDet
                     val online = sourceAggregator.loadOnlineOnly(det, seasonNumber, episodeNumber, prefStudio)
-                    val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
-                    _sources.value = cur.copy(onlineStreams = online)
+                    if (sourceOnlineJob === thisJob) {
+                        val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
+                        _sources.value = cur.copy(onlineStreams = online)
+                    }
                 } finally {
-                    _isLoadingOnlineSources.value = false
-                    _isLoadingSources.value = _isLoadingTorrents.value
+                    if (sourceOnlineJob === thisJob) {
+                        _isLoadingOnlineSources.value = false
+                        _isLoadingSources.value = _isLoadingTorrents.value
+                    }
                 }
             }
         }
@@ -891,6 +924,8 @@ class LimioViewModel(
         val prefStudio = storage.getPreferredStudio(det.mediaKey)
         val cachedOnline = sourceAggregator.getCachedOnlineStreams(det, seasonNum, episodeNumber, prefStudio)
         if (!cachedOnline.isNullOrEmpty()) {
+            sourceOnlineJob?.cancel()
+            sourceOnlineJob = null
             val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
             _sources.value = cur.copy(onlineStreams = cachedOnline)
             _isLoadingOnlineSources.value = false
@@ -898,16 +933,24 @@ class LimioViewModel(
             return
         }
         sourceOnlineJob?.cancel()
+        // Clear previous episode's online streams immediately so Ep 1 can NEVER be shown/launched under Ep N!
+        val curBefore = _sources.value ?: AggregatedSources(emptyList(), emptyList())
+        _sources.value = curBefore.copy(onlineStreams = emptyList())
         _isLoadingOnlineSources.value = true
         _isLoadingSources.value = true
         sourceOnlineJob = viewModelScope.launch {
+            val thisJob = coroutineContext[Job]
             try {
                 val online = sourceAggregator.loadOnlineOnly(det, seasonNum, episodeNumber, prefStudio)
-                val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
-                _sources.value = cur.copy(onlineStreams = online)
+                if (sourceOnlineJob === thisJob) {
+                    val cur = _sources.value ?: AggregatedSources(emptyList(), emptyList())
+                    _sources.value = cur.copy(onlineStreams = online)
+                }
             } finally {
-                _isLoadingOnlineSources.value = false
-                _isLoadingSources.value = _isLoadingTorrents.value
+                if (sourceOnlineJob === thisJob) {
+                    _isLoadingOnlineSources.value = false
+                    _isLoadingSources.value = _isLoadingTorrents.value
+                }
             }
         }
     }
@@ -1085,6 +1128,7 @@ class LimioViewModel(
         viewModelScope.launch {
             _isQuickStarting.value = true
             _quickStartNotice.value = ""
+            _quickStartTarget.value = seasonNumber to episodeNumber
             try {
                 if (details.imdbId.isBlank() && detailsLoadJob?.isActive == true) {
                     withTimeoutOrNull(2_400L) { detailsLoadJob?.join() }
@@ -1098,9 +1142,9 @@ class LimioViewModel(
                 }
                 LimioLogger.warn("QUICK_PLAY", "No online streams yet for ${resolvedDetails.mediaKey} S${seasonNumber}E${episodeNumber}")
                 _quickStartNotice.value = if (resolvedDetails.isSeries && episodeNumber > 0) {
-                    "Серия $episodeNumber ещё не загружена в онлайн-озвучках — проверьте полные раздачи во вкладке «⚡ Торренты»."
+                    "Серия $episodeNumber (Сезон $seasonNumber) пока не найдена в онлайн-озвучках — откройте «⚡ Торренты» или «🎙 Озвучка»."
                 } else {
-                    "Онлайн-озвучка для этого релиза ещё не вышла."
+                    "Онлайн-поток для этого релиза пока не найден — проверьте «⚡ Торренты»."
                 }
             } finally {
                 _isQuickStarting.value = false
@@ -1145,7 +1189,11 @@ class LimioViewModel(
         resumeMs: Long = 0L,
         allOnline: List<OnlineStreamOption> = emptyList()
     ) {
-        val epObj = _seasonEpisodes.value.firstOrNull { it.episodeNumber == episodeNumber }
+        val seasonEps = if (details.isSeries) {
+            _seasonEpisodes.value.takeIf { it.isNotEmpty() && it.first().seasonNumber == seasonNumber }
+                ?: catalogRepo.getCachedSeasonEpisodes(details.id, seasonNumber).orEmpty()
+        } else emptyList()
+        val epObj = seasonEps.firstOrNull { it.episodeNumber == episodeNumber }
         val subtitle = if (details.isSeries && seasonNumber > 0) {
             "Сезон $seasonNumber · Серия $episodeNumber" +
                 (epObj?.name?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: "")
@@ -1155,6 +1203,7 @@ class LimioViewModel(
         storage.savePreferredStudio(details.mediaKey, option.studioName)
         val availableAlternatives = allOnline.ifEmpty { _sources.value?.onlineStreams.orEmpty() }
         _sourceSheetTarget.value = null
+        _quickStartNotice.value = ""
 
         val req = PlaybackRequest(
             mediaKey = details.mediaKey,
@@ -1171,7 +1220,8 @@ class LimioViewModel(
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
             episodeTitle = epObj?.name.orEmpty(),
-            seasonEpisodes = if (details.isSeries) _seasonEpisodes.value else emptyList(),
+            seasons = if (details.isSeries) details.seasons.filter { it.seasonNumber > 0 } else emptyList(),
+            seasonEpisodes = seasonEps,
             streamUrl = option.streamUrl,
             dashUrl = option.dashUrl,
             fallbackUrl = option.fallbackUrl,
@@ -1185,7 +1235,7 @@ class LimioViewModel(
             alternativeStreams = availableAlternatives,
             headers = option.headers,
             lastKnownSeason = details.seasons.maxOfOrNull { it.seasonNumber } ?: seasonNumber,
-            lastKnownEpisode = _seasonEpisodes.value.count { it.isReleased }
+            lastKnownEpisode = seasonEps.count { it.isReleased }
         )
         pushRoute(ScreenRoute.Player(req))
         ensurePlayerEpisodesAndPrefetchNext(details, seasonNumber, episodeNumber, option.studioName, isOnline = true)
@@ -1198,7 +1248,11 @@ class LimioViewModel(
         episodeNumber: Int,
         resumeMs: Long = 0L
     ) {
-        val epObj = _seasonEpisodes.value.firstOrNull { it.episodeNumber == episodeNumber }
+        val seasonEps = if (details.isSeries) {
+            _seasonEpisodes.value.takeIf { it.isNotEmpty() && it.first().seasonNumber == seasonNumber }
+                ?: catalogRepo.getCachedSeasonEpisodes(details.id, seasonNumber).orEmpty()
+        } else emptyList()
+        val epObj = seasonEps.firstOrNull { it.episodeNumber == episodeNumber }
         val subtitle = if (details.isSeries && seasonNumber > 0) {
             "Сезон $seasonNumber · Серия $episodeNumber · ${torrent.videoBadge}"
         } else {
@@ -1208,7 +1262,7 @@ class LimioViewModel(
         if (primaryStudio.isNotBlank()) {
             storage.savePreferredStudio(details.mediaKey, primaryStudio)
         }
-        val releasedCount = _seasonEpisodes.value.count { it.isReleased }
+        val releasedCount = seasonEps.count { it.isReleased }
         val backupTorrents = _sources.value?.torrents.orEmpty()
             .filter { cand ->
                 cand.id != torrent.id &&
@@ -1232,6 +1286,7 @@ class LimioViewModel(
             )
             .take(4)
         _sourceSheetTarget.value = null
+        _quickStartNotice.value = ""
 
         val req = PlaybackRequest(
             mediaKey = details.mediaKey,
@@ -1248,7 +1303,8 @@ class LimioViewModel(
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
             episodeTitle = epObj?.name.orEmpty(),
-            seasonEpisodes = if (details.isSeries) _seasonEpisodes.value else emptyList(),
+            seasons = if (details.isSeries) details.seasons.filter { it.seasonNumber > 0 } else emptyList(),
+            seasonEpisodes = seasonEps,
             magnetUri = torrent.magnet,
             alternativeTorrents = backupTorrents,
             startPositionMs = resumeMs,
@@ -1256,7 +1312,7 @@ class LimioViewModel(
             selectedAudioFormat = torrent.audioFormatBadge,
             knownStreamVoices = torrent.studios,
             lastKnownSeason = details.seasons.maxOfOrNull { it.seasonNumber } ?: seasonNumber,
-            lastKnownEpisode = _seasonEpisodes.value.count { it.isReleased }
+            lastKnownEpisode = seasonEps.count { it.isReleased }
         )
         pushRoute(ScreenRoute.Player(req))
         ensurePlayerEpisodesAndPrefetchNext(details, seasonNumber, episodeNumber, primaryStudio, isOnline = false)
@@ -1278,26 +1334,29 @@ class LimioViewModel(
 
             if (eps.isEmpty() && details.id > 0) {
                 eps = catalogRepo.getSeasonEpisodes(details.id, seasonNumber)
-                if (eps.isNotEmpty()) {
-                    if (_selectedSeason.value == seasonNumber && _activeDetails.value?.id == details.id) {
-                        _seasonEpisodes.value = eps
-                    }
-                    val curPlayer = (_currentRoute.value as? ScreenRoute.Player)?.request
-                    if (curPlayer != null &&
-                        curPlayer.mediaKey == details.mediaKey &&
-                        curPlayer.seasonNumber == seasonNumber &&
-                        curPlayer.seasonEpisodes.isEmpty()
-                    ) {
-                        val epObj = eps.firstOrNull { it.episodeNumber == curPlayer.episodeNumber }
-                        _currentRoute.value = ScreenRoute.Player(
-                            curPlayer.copy(
-                                episodeTitle = curPlayer.episodeTitle.ifBlank { epObj?.name.orEmpty() },
-                                seasonEpisodes = eps,
-                                lastKnownEpisode = eps.count { it.isReleased }
-                            )
-                        )
-                    }
+                if (eps.isNotEmpty() && _selectedSeason.value == seasonNumber && _activeDetails.value?.id == details.id) {
+                    _seasonEpisodes.value = eps
                 }
+            }
+
+            val curPlayer = (_currentRoute.value as? ScreenRoute.Player)?.request
+            val fullDetailsForSeasons = catalogRepo.getCachedDetails(details.mediaType, details.id) ?: details
+            val resolvedSeasons = fullDetailsForSeasons.seasons.filter { it.seasonNumber > 0 }
+            if (curPlayer != null &&
+                curPlayer.mediaKey == details.mediaKey &&
+                curPlayer.seasonNumber == seasonNumber &&
+                ((curPlayer.seasonEpisodes.isEmpty() && eps.isNotEmpty()) ||
+                    (curPlayer.seasons.isEmpty() && resolvedSeasons.isNotEmpty()))
+            ) {
+                val epObj = eps.firstOrNull { it.episodeNumber == curPlayer.episodeNumber }
+                _currentRoute.value = ScreenRoute.Player(
+                    curPlayer.copy(
+                        episodeTitle = curPlayer.episodeTitle.ifBlank { epObj?.name.orEmpty() },
+                        seasons = curPlayer.seasons.ifEmpty { resolvedSeasons },
+                        seasonEpisodes = curPlayer.seasonEpisodes.ifEmpty { eps },
+                        lastKnownEpisode = eps.count { it.isReleased }.coerceAtLeast(curPlayer.lastKnownEpisode)
+                    )
+                )
             }
 
             if (isOnline) {
@@ -1400,16 +1459,24 @@ class LimioViewModel(
         val nextSubtitle = "Сезон ${nextEpisode.seasonNumber} · Серия ${nextEpisode.episodeNumber}" +
             (nextEpisode.name.takeIf { it.isNotBlank() }?.let { " — $it" } ?: "")
 
-        // If watching a multi-episode season torrent pack, reuse the same magnet for the next episode!
-        if (currentReq.magnetUri.isNotBlank()) {
+        val nextSeasonEpisodes = if (nextEpisode.seasonNumber == currentReq.seasonNumber && currentReq.seasonEpisodes.isNotEmpty()) {
+            currentReq.seasonEpisodes
+        } else {
+            catalogRepo.getCachedSeasonEpisodes(currentReq.mediaId, nextEpisode.seasonNumber).orEmpty()
+        }
+
+        // If watching a multi-episode season torrent pack and staying in the same season, reuse the same magnet!
+        if (currentReq.magnetUri.isNotBlank() && nextEpisode.seasonNumber == currentReq.seasonNumber) {
             val nextReq = currentReq.copy(
                 seasonNumber = nextEpisode.seasonNumber,
                 episodeNumber = nextEpisode.episodeNumber,
                 episodeTitle = nextEpisode.name,
                 subtitle = nextSubtitle,
+                seasonEpisodes = nextSeasonEpisodes.ifEmpty { currentReq.seasonEpisodes },
                 streamUrl = "",
                 startPositionMs = 0L,
-                selectedStudio = studioPref
+                selectedStudio = studioPref,
+                initialError = ""
             )
             _currentRoute.value = ScreenRoute.Player(nextReq)
             return
@@ -1432,6 +1499,8 @@ class LimioViewModel(
                 episodeNumber = nextEpisode.episodeNumber,
                 episodeTitle = nextEpisode.name,
                 subtitle = nextSubtitle,
+                seasonEpisodes = nextSeasonEpisodes,
+                magnetUri = "",
                 streamUrl = prewarmedBest.streamUrl,
                 dashUrl = prewarmedBest.dashUrl,
                 fallbackUrl = prewarmedBest.fallbackUrl,
@@ -1443,7 +1512,8 @@ class LimioViewModel(
                 externalSubtitles = prewarmedBest.subtitles,
                 embeddedSkips = prewarmedBest.embeddedSkips,
                 alternativeStreams = prewarmedStreams,
-                headers = prewarmedBest.headers
+                headers = prewarmedBest.headers,
+                initialError = ""
             )
             _currentRoute.value = ScreenRoute.Player(fastNextReq)
             ensurePlayerEpisodesAndPrefetchNext(cachedDet, nextEpisode.seasonNumber, nextEpisode.episodeNumber, prewarmedBest.studioName, isOnline = true)
@@ -1456,13 +1526,17 @@ class LimioViewModel(
             episodeNumber = nextEpisode.episodeNumber,
             episodeTitle = nextEpisode.name,
             subtitle = nextSubtitle,
+            seasonEpisodes = nextSeasonEpisodes,
+            magnetUri = "",
             streamUrl = "",
             dashUrl = "",
             fallbackUrl = "",
             startPositionMs = 0L,
             selectedStudio = studioPref,
             externalSubtitles = emptyList(),
-            embeddedSkips = emptyList()
+            embeddedSkips = emptyList(),
+            alternativeStreams = emptyList(),
+            initialError = ""
         )
         _currentRoute.value = ScreenRoute.Player(loadingNextReq)
 

@@ -8,15 +8,18 @@ import com.k1romusic.limio.model.TorrentReleaseOption
 import com.k1romusic.limio.network.LimioNetwork
 import com.k1romusic.limio.update.LimioRemoteConfig
 import com.k1romusic.limio.util.LimioLogger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.Collections
 import java.util.Locale
 
 data class AggregatedSources(
@@ -46,13 +49,14 @@ class SourceAggregator {
 
         private val EPHEMERAL_QUERY_KEYS = setOf(
             "token", "sig", "signature", "hash", "md5", "expires", "exp",
-            "ts", "t", "key", "secret", "ip", "uid", " rnd", "_"
+            "ts", "t", "key", "secret", "ip", "uid", "rnd", "_"
         )
         private val SESSION_TOKEN_SEGMENT_REGEX = Regex("""/(s|sec|dl)/[A-Za-z0-9._-]{18,}/""")
         private val EXPLICIT_URL_EPISODE_REGEX = Regex(
-            """(?:^|[/._-])s0?\d{1,2}[._-]*e0*(\d{1,3})(?=[/._-]|$)|(?:^|[/._-])\d{1,2}x0*(\d{1,3})(?=[/._-]|$)""",
+            """(?:^|[/._-])s0*(\d{1,2})[._-]*e0*(\d{1,3})(?=[/._-]|$)|(?:^|[/._-])0*(\d{1,2})x0*(\d{1,3})(?=[/._-]|$)""",
             RegexOption.IGNORE_CASE
         )
+        private val ASPECT_RATIO_PAIRS = setOf(16 to 9, 4 to 3, 21 to 9, 16 to 10)
 
         /**
          * Produces a canonical media-file identity key that strips ephemeral CDN signatures and per-request
@@ -83,12 +87,23 @@ class SourceAggregator {
          * Returns true if the stream URL path explicitly encodes a different episode number (e.g. `s02e01.mp4`)
          * than [targetEpisode] (e.g. `9`), catching sub-balancers that ignore `&episode=9` and return Episode 1!
          */
-        internal fun urlContradictsTargetEpisode(rawUrl: String, targetEpisode: Int): Boolean {
+        internal fun urlContradictsTargetEpisode(rawUrl: String, targetEpisode: Int, targetSeason: Int = 0): Boolean {
             if (targetEpisode <= 0 || rawUrl.isBlank()) return false
             val cleanPath = rawUrl.substringBefore('?').substringBefore('#')
-            val match = EXPLICIT_URL_EPISODE_REGEX.find(cleanPath) ?: return false
-            val urlEp = match.groupValues[1].toIntOrNull() ?: match.groupValues[2].toIntOrNull() ?: return false
-            return urlEp > 0 && urlEp != targetEpisode
+            for (match in EXPLICIT_URL_EPISODE_REGEX.findAll(cleanPath)) {
+                val sFromSe = match.groupValues[1].toIntOrNull()
+                val eFromSe = match.groupValues[2].toIntOrNull()
+                val sFromX = match.groupValues[3].toIntOrNull()
+                val eFromX = match.groupValues[4].toIntOrNull()
+                if (sFromX != null && eFromX != null && (sFromX to eFromX) in ASPECT_RATIO_PAIRS) {
+                    continue
+                }
+                val urlSeason = sFromSe ?: sFromX ?: 0
+                val urlEp = eFromSe ?: eFromX ?: continue
+                if (urlEp > 0 && urlEp != targetEpisode) return true
+                if (targetSeason > 0 && urlSeason > 0 && urlSeason != targetSeason) return true
+            }
+            return false
         }
     }
 
@@ -171,19 +186,39 @@ class SourceAggregator {
             ?.takeIf { it.isNotEmpty() }
             ?.let { return@coroutineScope it }
 
-        val jobs = buildList {
-            if (details.imdbId.isNotBlank()) {
-                add(async { withTimeoutOrNull(4_500L) { fetchMultiAudioEmbedStreams(details, seasonNumber, episodeNumber) }.orEmpty() })
+        // Collect streams incrementally into a synchronized list so a slow/dead mirror NEVER
+        // causes withTimeoutOrNull to discard streams already returned by fast balancers!
+        val collected = Collections.synchronizedList(mutableListOf<OnlineStreamOption>())
+        withTimeoutOrNull(6_000L) {
+            val jobs = buildList {
+                if (details.imdbId.isNotBlank()) {
+                    add(launch {
+                        val res = withTimeoutOrNull(4_800L) {
+                            fetchMultiAudioEmbedStreams(details, seasonNumber, episodeNumber)
+                        }.orEmpty()
+                        if (res.isNotEmpty()) collected.addAll(res)
+                    })
+                }
+                add(launch {
+                    val res = fetchBwaLiteStreams(details, seasonNumber, episodeNumber)
+                    if (res.isNotEmpty()) collected.addAll(res)
+                })
+                if (details.genres.any { it.contains("Мульт", ignoreCase = true) || it.contains("Аниме", ignoreCase = true) }) {
+                    add(launch {
+                        val res = withTimeoutOrNull(4_000L) {
+                            fetchAniLibertyStreams(details, episodeNumber)
+                        }.orEmpty()
+                        if (res.isNotEmpty()) collected.addAll(res)
+                    })
+                }
             }
-            add(async { withTimeoutOrNull(3_800L) { fetchBwaLiteStreams(details, seasonNumber, episodeNumber) }.orEmpty() })
-            if (details.genres.any { it.contains("Мульт", ignoreCase = true) || it.contains("Аниме", ignoreCase = true) }) {
-                add(async { withTimeoutOrNull(3_800L) { fetchAniLibertyStreams(details, episodeNumber) }.orEmpty() })
-            }
+            jobs.forEach { it.join() }
         }
 
-        val combined = jobs.awaitAll().flatten()
+        val combined = synchronized(collected) { collected.toList() }
+            .sortedByDescending { onlineQualityScore(it.qualityLabel) }
 
-        // Deduplicate identical studio names from same provider while prioritizing clean Russian dubs
+        // Deduplicate identical studio names from same provider while keeping highest quality per (provider, studio)
         val seenStudioProvider = HashSet<String>()
         val deduped = combined.filter { opt ->
             val key = "${opt.providerName}_${opt.studioName}"
@@ -203,7 +238,19 @@ class SourceAggregator {
         sortOnlineStreams(deduped, preferredStudio)
     }
 
-    private fun sortOnlineStreams(
+    internal fun onlineQualityScore(qualityLabel: String): Int {
+        val lower = qualityLabel.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("4k") || lower.contains("2160") || lower.contains("uhd") -> 2160
+            lower.contains("1080") || lower.contains("full hd") -> 1080
+            lower.contains("720") || lower.contains("hd") -> 720
+            lower.contains("480") -> 480
+            lower.contains("360") -> 360
+            else -> 600
+        }
+    }
+
+    internal fun sortOnlineStreams(
         streams: List<OnlineStreamOption>,
         preferredStudio: String
     ): List<OnlineStreamOption> = streams.sortedWith(
@@ -213,7 +260,10 @@ class SourceAggregator {
         }.thenByDescending {
             VoiceNormalizer.studioMatchesPreference(it.studioName, preferredStudio)
         }.thenByDescending {
-            it.qualityLabel.contains("4K") || it.qualityLabel.contains("1080p")
+            onlineQualityScore(it.qualityLabel)
+        }.thenByDescending {
+            // Prefer multi-audio DASH/HLS studio streams so switching voiceovers inside the player is instant (0 ms)
+            if (it.allVoicesInStream.size > 1 || it.dashUrl.isNotBlank()) 1 else 0
         }.thenBy {
             studioPriorityRank(it.studioName)
         }
@@ -236,37 +286,51 @@ class SourceAggregator {
 
     /**
      * Primary ad-free multi-audio Full HD DASH/HLS resolver.
-     * Signs dynamic CDN token and prioritizes 1920p VP9 + 48kHz Opus DASH stream with HLS fallback.
+     * Queries embed mirrors concurrently with cancellable OkHttp calls so one stalled mirror never blocks the backup!
      */
-    private fun fetchMultiAudioEmbedStreams(
+    private suspend fun fetchMultiAudioEmbedStreams(
         details: MediaDetails,
         seasonNumber: Int,
         episodeNumber: Int
-    ): List<OnlineStreamOption> {
+    ): List<OnlineStreamOption> = coroutineScope {
         val imdb = details.imdbId.trim()
-        if (imdb.isEmpty()) return emptyList()
+        if (imdb.isEmpty()) return@coroutineScope emptyList()
 
         val embedMirrors = (LimioRemoteConfig.embedMirrors + EMBED_MIRRORS).distinct()
-        for (mirror in embedMirrors) {
-            val url = "$mirror/embed/imdb/$imdb"
-            val html = LimioNetwork.getString(
-                url,
-                mapOf("Referer" to "$mirror/")
-            ) ?: continue
-
-            val parsed = parseMakePlayerHtml(
-                html = html,
-                origin = mirror,
-                isSeries = details.isSeries,
-                targetSeason = seasonNumber.coerceAtLeast(1),
-                targetEpisode = episodeNumber.coerceAtLeast(1)
-            )
-            if (parsed.isNotEmpty()) {
-                LimioLogger.info("SOURCES", "Resolved ${parsed.size} clean studio voices via $mirror for $imdb")
-                return parsed
+        val winner = CompletableDeferred<List<OnlineStreamOption>>()
+        val remaining = java.util.concurrent.atomic.AtomicInteger(embedMirrors.size)
+        val mirrorJobs = embedMirrors.map { mirror ->
+            launch {
+                val parsed = try {
+                    val url = "$mirror/embed/imdb/$imdb"
+                    val html = LimioNetwork.getStringCancellable(
+                        url,
+                        mapOf("Referer" to "$mirror/")
+                    )
+                    if (!html.isNullOrBlank()) {
+                        parseMakePlayerHtml(
+                            html = html,
+                            origin = mirror,
+                            isSeries = details.isSeries,
+                            targetSeason = seasonNumber.coerceAtLeast(1),
+                            targetEpisode = episodeNumber.coerceAtLeast(1)
+                        )
+                    } else emptyList()
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                if (parsed.isNotEmpty()) {
+                    LimioLogger.info("SOURCES", "Resolved ${parsed.size} clean studio voices via $mirror for $imdb")
+                    winner.complete(parsed)
+                } else if (remaining.decrementAndGet() == 0) {
+                    winner.complete(emptyList())
+                }
             }
         }
-        return emptyList()
+        val result = withTimeoutOrNull(4_400L) { winner.await() }.orEmpty()
+        // Immediately cancel any slower backup mirror sockets once the winning mirror returned!
+        mirrorJobs.forEach { it.cancel() }
+        result
     }
 
     internal fun extractDynamicSignatureToken(html: String): String {
@@ -309,9 +373,9 @@ class SourceAggregator {
         val sigToken = extractDynamicSignatureToken(html)
 
         if (isSeries) {
-            val seasonsIdx = html.indexOf("seasons:")
-            if (seasonsIdx != -1) {
-                val bracketStart = html.indexOf('[', seasonsIdx)
+            val seasonsMatch = Regex("""["']?seasons["']?\s*:\s*\[""").find(html)
+            if (seasonsMatch != null) {
+                val bracketStart = seasonsMatch.range.last
                 val seasonsJsonStr = extractBalancedJson(html, bracketStart, '[', ']')
                 if (!seasonsJsonStr.isNullOrBlank()) {
                     val seasonsArr = runCatching { JSONArray(seasonsJsonStr) }.getOrNull()
@@ -320,11 +384,16 @@ class SourceAggregator {
                         val earlierEpisodeKeys = HashSet<String>()
                         for (i in 0 until seasonsArr.length()) {
                             val sObj = seasonsArr.optJSONObject(i) ?: continue
-                            if (sObj.optInt("season", -1) == targetSeason) {
+                            val sNum = sObj.optString("season").let { s ->
+                                s.toIntOrNull() ?: Regex("""(\d+)""").find(s)?.groupValues?.get(1)?.toIntOrNull()
+                            } ?: sObj.optInt("season", -1)
+                            if (sNum == targetSeason) {
                                 val eps = sObj.optJSONArray("episodes") ?: continue
                                 for (j in 0 until eps.length()) {
                                     val ep = eps.optJSONObject(j) ?: continue
-                                    val epNum = ep.optString("episode").toIntOrNull() ?: ep.optInt("episode", -1)
+                                    val epNum = ep.optString("episode").let { e ->
+                                        e.toIntOrNull() ?: Regex("""(\d+)""").find(e)?.groupValues?.get(1)?.toIntOrNull()
+                                    } ?: ep.optInt("episode", -1)
                                     if (epNum == targetEpisode) {
                                         chosenEpObj = ep
                                     } else if (epNum in 1 until targetEpisode) {
@@ -546,8 +615,9 @@ class SourceAggregator {
     }
 
     /**
-     * Secondary UHD/1080p online stream contour (supports Russian TNT/Premier/START series via BWA protocol).
-     * Uses exact `&serial=1&season=S&episode=E` parameters and filters out stuck default-episode responses.
+     * Secondary UHD/1080p online stream contour (supports Russian TNT/Premier/START & foreign series via BWA/Lampac protocol).
+     * Uses cancellable HTTP calls and incremental result collection so slow balancers never discard fast ones,
+     * and handles both direct `streams` JSON and 2-step Lampac `type: season/episode` + `method: play/call/link` responses.
      */
     private suspend fun fetchBwaLiteStreams(
         details: MediaDetails,
@@ -558,12 +628,16 @@ class SourceAggregator {
         val origEnc = URLEncoder.encode(details.originalTitle.ifBlank { details.title }, "UTF-8")
         val serialFlag = if (details.isSeries) 1 else 0
         val bwaHost = LimioRemoteConfig.bwaBaseUrl.ifBlank { "https://api.bwa.ad" }
+        val tmdbPart = if (details.id > 0) "&id=${details.id}&tmdb_id=${details.id}" else ""
         val eventsUrl =
-            "$bwaHost/lite/events?imdb_id=${details.imdbId}&title=$titleEnc&original_title=$origEnc&year=${details.year}&serial=$serialFlag"
-        val rawEvents = LimioNetwork.getString(eventsUrl) ?: return@coroutineScope emptyList()
+            "$bwaHost/lite/events?imdb_id=${details.imdbId}$tmdbPart&title=$titleEnc&original_title=$origEnc&year=${details.year}&serial=$serialFlag"
+        val rawEvents = withTimeoutOrNull(2_600L) {
+            LimioNetwork.getStringCancellable(eventsUrl)
+        } ?: return@coroutineScope emptyList()
         val arr = runCatching { JSONArray(rawEvents) }.getOrNull() ?: return@coroutineScope emptyList()
 
         val excludedBalancers = setOf("uakino", "anilibria", "animevost", "animedia")
+        val targetSeason = seasonNumber.coerceAtLeast(1)
         val targetEp = episodeNumber.coerceAtLeast(1)
         val candidateBalancers = mutableListOf<Triple<String, String, Boolean>>()
         for (i in 0 until arr.length()) {
@@ -577,27 +651,137 @@ class SourceAggregator {
             // Kinogo single-step endpoint ignores season/episode on multi-season series and repeats Ep 1
             if (details.isSeries && lowPath.contains("kinogo")) continue
             candidateBalancers.add(Triple(balPath, balName, isUhd))
-            if (candidateBalancers.size >= 7) break
+            if (candidateBalancers.size >= 8) break
         }
 
-        val perBalancerLists = candidateBalancers.map { (balPath, balName, isUhd) ->
-            async {
-                withTimeoutOrNull(3_400L) {
-                    val fullBase = if (balPath.startsWith("http")) balPath else "$bwaHost$balPath"
-                    val sep = if (fullBase.contains("?")) "&" else "?"
-                    val queryUrl = buildString {
-                        append("${fullBase}${sep}imdb_id=${details.imdbId}&title=$titleEnc&original_title=$origEnc&year=${details.year}&serial=$serialFlag&rjson=true")
-                        if (details.isSeries && seasonNumber > 0) {
-                            append("&season=$seasonNumber&episode=$targetEp&s=$seasonNumber&e=$targetEp")
+        val collected = Collections.synchronizedList(mutableListOf<OnlineStreamOption>())
+        withTimeoutOrNull(4_800L) {
+            val balJobs = candidateBalancers.map { (balPath, balName, isUhd) ->
+                launch {
+                    withTimeoutOrNull(3_800L) {
+                        val fullBase = if (balPath.startsWith("http")) balPath else "$bwaHost$balPath"
+                        val sep = if (fullBase.contains("?")) "&" else "?"
+                        val queryUrl = buildString {
+                            append("${fullBase}${sep}imdb_id=${details.imdbId}$tmdbPart&title=$titleEnc&original_title=$origEnc&year=${details.year}&serial=$serialFlag&rjson=true")
+                            if (details.isSeries) {
+                                append("&season=$targetSeason&episode=$targetEp&s=$targetSeason&e=$targetEp")
+                            }
+                        }
+                        val body = LimioNetwork.getStringCancellable(queryUrl) ?: return@withTimeoutOrNull
+                        var parsed = parseBwaBalancerResponse(body, balName, isUhd, details.isSeries, targetEp, targetSeason)
+                        // Support 2-step Lampac JSON responses (type: "season" -> season link, or type: "episode" -> method: "call"/"link")
+                        if (parsed.isEmpty() && details.isSeries) {
+                            val followStep1 = extractLampacFollowUrl(body, bwaHost, targetSeason, targetEp)
+                            if (followStep1 != null) {
+                                val body2 = LimioNetwork.getStringCancellable(followStep1)
+                                if (!body2.isNullOrBlank()) {
+                                    parsed = parseBwaBalancerResponse(body2, balName, isUhd, true, targetEp, targetSeason)
+                                    if (parsed.isEmpty()) {
+                                        val followStep2 = extractLampacFollowUrl(body2, bwaHost, targetSeason, targetEp)
+                                        if (followStep2 != null && followStep2 != followStep1) {
+                                            val body3 = LimioNetwork.getStringCancellable(followStep2)
+                                            if (!body3.isNullOrBlank()) {
+                                                parsed = parseBwaBalancerResponse(body3, balName, isUhd, true, targetEp, targetSeason)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (parsed.isNotEmpty()) {
+                            collected.addAll(parsed)
                         }
                     }
-                    val body = LimioNetwork.getString(queryUrl) ?: return@withTimeoutOrNull emptyList()
-                    parseBwaBalancerResponse(body, balName, isUhd, details.isSeries, targetEp)
-                }.orEmpty()
+                }
             }
-        }.awaitAll()
+            balJobs.forEach { it.join() }
+        }
 
-        perBalancerLists.flatten().distinctBy { it.streamUrl }
+        synchronized(collected) { collected.toList() }.distinctBy { it.streamUrl }
+    }
+
+    private fun normalizeLampacUrl(rawUrl: String, bwaHost: String): String {
+        val clean = rawUrl.replace("\\/", "/").trim()
+        if (clean.isBlank()) return ""
+        val abs = if (clean.startsWith("http")) clean else "$bwaHost${if (clean.startsWith("/")) "" else "/"}$clean"
+        return if (abs.contains("rjson=")) abs else "$abs${if (abs.contains("?")) "&" else "?"}rjson=true"
+    }
+
+    private fun extractNumericField(obj: JSONObject, vararg keys: String): Int {
+        for (k in keys) {
+            if (!obj.has(k)) continue
+            val raw = obj.optString(k, "").trim()
+            val parsed = raw.toIntOrNull()
+                ?: Regex("""(\d{1,3})""").find(raw)?.groupValues?.get(1)?.toIntOrNull()
+                ?: obj.optInt(k, -1)
+            if (parsed > 0) return parsed
+        }
+        return -1
+    }
+
+    private fun extractEpisodeFromItem(item: JSONObject): Int {
+        val direct = extractNumericField(item, "e", "episode", "ep")
+        if (direct > 0) return direct
+        val title = item.optString("title", item.optString("name", ""))
+        val epMatch = Regex("""(?:серия|episode|эпизод|ep\.?)\s*0?(\d{1,3})|\b0?(\d{1,3})\s*(?:серия|эпизод)|\bs0?\d{1,2}e0?(\d{1,3})\b""", RegexOption.IGNORE_CASE).find(title)
+        return epMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toIntOrNull() ?: -1
+    }
+
+    private fun extractSeasonFromItem(item: JSONObject): Int {
+        val direct = extractNumericField(item, "s", "season")
+        if (direct > 0) return direct
+        val title = item.optString("title", item.optString("name", ""))
+        val sMatch = Regex("""(?:сезон|season)\s*0?(\d{1,2})|\b0?(\d{1,2})\s*сезон""", RegexOption.IGNORE_CASE).find(title)
+        return sMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toIntOrNull() ?: -1
+    }
+
+    /**
+     * Extracts a follow-up Lampac API URL when a series balancer returns a 2-step `type: "season"`
+     * or `type: "episode"` (with `method: "call"` / `"link"`) response instead of direct stream URLs.
+     */
+    internal fun extractLampacFollowUrl(
+        body: String,
+        bwaHost: String,
+        targetSeason: Int,
+        targetEpisode: Int
+    ): String? {
+        val trimmed = body.trim()
+        if (!trimmed.startsWith("{")) return null
+        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+        val type = obj.optString("type", "").lowercase(Locale.ROOT)
+        val dataArr = obj.optJSONArray("data") ?: return null
+        if (dataArr.length() == 0) return null
+
+        if (type == "season") {
+            for (i in 0 until dataArr.length()) {
+                val item = dataArr.optJSONObject(i) ?: continue
+                val sNum = extractSeasonFromItem(item)
+                val url = item.optString("url", "").replace("\\/", "/").trim()
+                if (sNum == targetSeason && url.isNotBlank()) {
+                    return normalizeLampacUrl(url, bwaHost)
+                }
+            }
+            return null
+        }
+
+        if (type == "episode" || type == "serial") {
+            for (i in 0 until dataArr.length()) {
+                val item = dataArr.optJSONObject(i) ?: continue
+                val epNum = extractEpisodeFromItem(item)
+                val sNum = extractSeasonFromItem(item)
+                if (epNum != targetEpisode) continue
+                if (sNum > 0 && targetSeason > 0 && sNum != targetSeason) continue
+                val method = item.optString("method", "").lowercase(Locale.ROOT)
+                val url = item.optString("url", "").replace("\\/", "/").trim()
+                val looksDirectMedia = url.contains(".m3u8", ignoreCase = true) ||
+                    url.contains(".mp4", ignoreCase = true) ||
+                    url.contains(".mpd", ignoreCase = true)
+                if ((method == "call" || method == "link" || (!looksDirectMedia && url.isNotBlank())) && url.isNotBlank()) {
+                    return normalizeLampacUrl(url, bwaHost)
+                }
+            }
+        }
+        return null
     }
 
     internal fun parseBwaBalancerResponse(
@@ -605,7 +789,8 @@ class SourceAggregator {
         balName: String,
         isUhd: Boolean,
         isSeries: Boolean,
-        targetEpisode: Int
+        targetEpisode: Int,
+        targetSeason: Int = 1
     ): List<OnlineStreamOption> {
         val trimmed = body.trim()
         val out = mutableListOf<OnlineStreamOption>()
@@ -677,11 +862,91 @@ class SourceAggregator {
                     }
                     return bestByVoice.values.map { it.second }
                 }
+
+                // Lampac single-item `call` result: {"method": "play", "url": "...", "quality": {"1080p": "...", ...}}
+                if (obj.optString("method").equals("play", ignoreCase = true) &&
+                    (obj.has("url") || obj.has("quality"))
+                ) {
+                    if (isSeries) {
+                        val epNum = extractEpisodeFromItem(obj)
+                        val sNum = extractSeasonFromItem(obj)
+                        if (epNum > 0 && epNum != targetEpisode) return emptyList()
+                        if (sNum > 0 && targetSeason > 0 && sNum != targetSeason) return emptyList()
+                    }
+                    val activeVoice = obj.optString("translate", obj.optString("voice", "")).takeIf { it != "null" }.orEmpty()
+                    val parsedSingle = extractLampacPlayItem(obj, balName, isUhd, isSeries, targetEpisode, targetSeason, activeVoice)
+                    if (parsedSingle != null) return listOf(parsedSingle)
+                    return emptyList()
+                }
+
+                // Lampac `rjson=true` structured container: {"type": "episode"|"movie"|"season", "voice": [...], "data": [...]}
+                val lampacType = obj.optString("type", "").lowercase(Locale.ROOT)
+                val dataArr = obj.optJSONArray("data")
+                if (dataArr != null) {
+                    if (lampacType == "season") return emptyList()
+                    var activeVoice = ""
+                    val voiceArr = obj.optJSONArray("voice")
+                    if (voiceArr != null) {
+                        for (vIdx in 0 until voiceArr.length()) {
+                            val vObj = voiceArr.optJSONObject(vIdx) ?: continue
+                            if (vObj.optBoolean("active", false)) {
+                                activeVoice = vObj.optString("name", vObj.optString("title", "")).trim()
+                                break
+                            }
+                        }
+                    }
+                    // Collect canonical keys of earlier episodes (1..targetEpisode-1) to reject cloned placeholders!
+                    val earlierEpisodeKeys = HashSet<String>()
+                    val isEpisodeList = isSeries || lampacType == "episode" || lampacType == "serial"
+                    if (isEpisodeList && targetEpisode > 1) {
+                        for (i in 0 until dataArr.length()) {
+                            val item = dataArr.optJSONObject(i) ?: continue
+                            val epNum = extractEpisodeFromItem(item)
+                            val sNum = extractSeasonFromItem(item)
+                            if (epNum in 1 until targetEpisode && (sNum <= 0 || targetSeason <= 0 || sNum == targetSeason)) {
+                                val u = item.optString("url", "").replace("\\/", "/").trim()
+                                streamIdentityKey(u).takeIf { it.isNotBlank() }?.let(earlierEpisodeKeys::add)
+                                val qObj = item.optJSONObject("quality")
+                                if (qObj != null) {
+                                    val qKeys = qObj.keys()
+                                    while (qKeys.hasNext()) {
+                                        val qUrl = qObj.optString(qKeys.next(), "").replace("\\/", "/").trim()
+                                        streamIdentityKey(qUrl).takeIf { it.isNotBlank() }?.let(earlierEpisodeKeys::add)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    val bestByVoice = LinkedHashMap<String, Pair<Int, OnlineStreamOption>>()
+                    for (i in 0 until dataArr.length()) {
+                        val item = dataArr.optJSONObject(i) ?: continue
+                        if (isEpisodeList) {
+                            val epNum = extractEpisodeFromItem(item)
+                            val sNum = extractSeasonFromItem(item)
+                            if (epNum <= 0 || epNum != targetEpisode) continue
+                            if (sNum > 0 && targetSeason > 0 && sNum != targetSeason) continue
+                        }
+                        val opt = extractLampacPlayItem(item, balName, isUhd, isSeries, targetEpisode, targetSeason, activeVoice) ?: continue
+                        val candKey = streamIdentityKey(opt.streamUrl)
+                        if (isEpisodeList && candKey.isNotBlank() && candKey in earlierEpisodeKeys) {
+                            LimioLogger.warn("AGGREGATOR", "Rejected cloned Lampac placeholder for S${targetSeason}E${targetEpisode} ($balName)")
+                            continue
+                        }
+                        val qNum = onlineQualityScore(opt.qualityLabel)
+                        val prev = bestByVoice[opt.studioName]
+                        if (prev == null || qNum > prev.first) {
+                            bestByVoice[opt.studioName] = qNum to opt
+                        }
+                    }
+                    // NEVER fall through to blind regex on structured Lampac JSON (would mistakenly grab Ep 1!)
+                    return bestByVoice.values.map { it.second }
+                }
             }
         }
 
         val hlsMatches = Regex("""https?://[^\s"'<>\\]+(?:\.m3u8|\.mp4)[^\s"'<>\\]*""").findAll(body)
             .map { it.value.replace("\\/", "/") }
+            .filterNot { isSeries && urlContradictsTargetEpisode(it, targetEpisode, targetSeason) }
             .distinct()
             .take(2)
             .toList()
@@ -708,22 +973,109 @@ class SourceAggregator {
         return out
     }
 
+    private fun extractLampacPlayItem(
+        item: JSONObject,
+        balName: String,
+        isUhd: Boolean,
+        isSeries: Boolean,
+        targetEpisode: Int,
+        targetSeason: Int,
+        fallbackVoice: String
+    ): OnlineStreamOption? {
+        val method = item.optString("method", "").lowercase(Locale.ROOT)
+        if (method == "call" || method == "link") return null
+
+        var bestUrl = ""
+        var bestQNum = 0
+        val qObj = item.optJSONObject("quality")
+        if (qObj != null) {
+            val keys = qObj.keys()
+            while (keys.hasNext()) {
+                val qKey = keys.next()
+                val candUrl = qObj.optString(qKey, "").replace("\\/", "/").trim()
+                if (!candUrl.startsWith("http")) continue
+                if (isSeries && urlContradictsTargetEpisode(candUrl, targetEpisode, targetSeason)) continue
+                val qNum = Regex("""(\d{3,4})""").find(qKey)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: when {
+                        candUrl.contains("2160") || isUhd -> 2160
+                        candUrl.contains("1080") -> 1080
+                        candUrl.contains("720") -> 720
+                        else -> 720
+                    }
+                if (qNum > bestQNum || bestUrl.isBlank()) {
+                    bestQNum = qNum
+                    bestUrl = candUrl
+                }
+            }
+        }
+        if (bestUrl.isBlank()) {
+            val directUrl = item.optString("url", "").replace("\\/", "/").trim()
+            val looksMedia = directUrl.startsWith("http") && (
+                method == "play" ||
+                    directUrl.contains(".m3u8", ignoreCase = true) ||
+                    directUrl.contains(".mp4", ignoreCase = true) ||
+                    directUrl.contains(".mpd", ignoreCase = true)
+                )
+            if (looksMedia && !(isSeries && urlContradictsTargetEpisode(directUrl, targetEpisode, targetSeason))) {
+                bestUrl = directUrl
+                val maxQ = item.optString("maxquality", "")
+                bestQNum = Regex("""(\d{3,4})""").find(maxQ)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: when {
+                        bestUrl.contains("2160") || isUhd -> 2160
+                        bestUrl.contains("1080") -> 1080
+                        bestUrl.contains("720") -> 720
+                        else -> 720
+                    }
+            }
+        }
+        if (bestUrl.isBlank()) return null
+
+        val rawVoice = item.optString("translate", item.optString("voice", fallbackVoice))
+            .takeIf { it != "null" }
+            .orEmpty()
+            .ifBlank { fallbackVoice }
+        val cleanVoice = when {
+            rawVoice.isBlank() || rawVoice.equals("оригинальный", ignoreCase = true) || rawVoice.equals("оригинал", ignoreCase = true) ->
+                "Оригинал / Русская дорожка ($balName)"
+            VoiceNormalizer.isJunkVoiceTrack(rawVoice) -> return null
+            else -> "${VoiceNormalizer.normalizeStudioName(rawVoice)} ($balName)"
+        }
+        val qLabel = when {
+            bestQNum >= 2000 -> "Ультра 4K"
+            bestQNum >= 1000 -> "Full HD 1080p"
+            bestQNum >= 700 -> "HD 720p"
+            bestQNum > 0 -> "SD ${bestQNum}p"
+            else -> "Высокое HD"
+        }
+        val warn = VoiceNormalizer.detectContentWarning("$balName $rawVoice $bestUrl")
+        return OnlineStreamOption(
+            id = "bwa_${balName}_${cleanVoice.hashCode()}_$bestQNum",
+            providerName = balName,
+            studioName = cleanVoice,
+            qualityLabel = qLabel,
+            audioFormatLabel = if (bestQNum >= 1080) "Чистый звук · Full HD" else "Чистый стереозвук",
+            streamUrl = bestUrl,
+            hasAdsWarning = warn.isNotEmpty(),
+            warningLabel = warn
+        )
+    }
+
     /**
      * Direct AniLiberty 1080p ad-free HLS streams + exact opening/ending timestamps for Anime!
      */
-    private fun fetchAniLibertyStreams(
+    private suspend fun fetchAniLibertyStreams(
         details: MediaDetails,
         episodeNumber: Int
     ): List<OnlineStreamOption> {
         val q = URLEncoder.encode(details.title, "UTF-8")
-        val raw = LimioNetwork.getString("https://aniliberty.top/api/v1/app/search/releases?query=$q")
+        val raw = LimioNetwork.getStringCancellable("https://aniliberty.top/api/v1/app/search/releases?query=$q")
             ?: return emptyList()
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
         if (arr.length() == 0) return emptyList()
         val releaseId = arr.optJSONObject(0)?.optInt("id", 0) ?: 0
         if (releaseId <= 0) return emptyList()
 
-        val relRaw = LimioNetwork.getString("https://aniliberty.top/api/v1/anime/releases/$releaseId")
+        val relRaw = LimioNetwork.getStringCancellable("https://aniliberty.top/api/v1/anime/releases/$releaseId")
             ?: return emptyList()
         val relObj = runCatching { JSONObject(relRaw) }.getOrNull() ?: return emptyList()
         val eps = relObj.optJSONArray("episodes") ?: return emptyList()

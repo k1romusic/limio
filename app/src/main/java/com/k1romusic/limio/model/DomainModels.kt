@@ -562,6 +562,7 @@ data class PlaybackRequest(
     val seasonNumber: Int = 0,
     val episodeNumber: Int = 0,
     val episodeTitle: String = "",
+    val seasons: List<SeasonSummary> = emptyList(),
     val seasonEpisodes: List<EpisodeItem> = emptyList(),
     val streamUrl: String = "",
     val dashUrl: String = "",
