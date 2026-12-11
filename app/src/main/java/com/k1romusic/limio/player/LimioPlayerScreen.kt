@@ -3121,7 +3121,7 @@ private fun PlayerBottomEpisodeCard(
                         url = stillUrl,
                         contentDescription = title,
                         contentScale = ContentScale.Crop,
-                        maxPixelDim = 360,
+                        maxPixelDim = 500,
                         modifier = Modifier.fillMaxSize()
                     )
                 }

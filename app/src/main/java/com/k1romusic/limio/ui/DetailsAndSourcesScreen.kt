@@ -219,7 +219,7 @@ fun DetailsScreen(vm: LimioViewModel) {
                                 url = det.posterUrl,
                                 contentDescription = det.title,
                                 contentScale = ContentScale.Crop,
-                                maxPixelDim = 520,
+                                maxPixelDim = 760,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -1851,7 +1851,7 @@ fun PersonFilmographyScreen(
                                 url = person.photoUrl,
                                 contentDescription = person.name,
                                 contentScale = ContentScale.Crop,
-                                maxPixelDim = 360,
+                                maxPixelDim = 520,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }

@@ -1425,7 +1425,7 @@ private fun CatalogShelvesPane(
             LimioImageCache.prefetchUrls(
                 context = context,
                 urls = urlsToPrewarm,
-                requestedMaxDim = if (isTrailerTab) 640 else 420,
+                requestedMaxDim = if (isTrailerTab) 1280 else 760,
                 shouldPause = { anyShelfScrolling || curtainOpen }
             )
         }
@@ -2062,7 +2062,7 @@ private fun GenrePreviewCard(
                 url = backdropUrl,
                 contentDescription = tile.label,
                 contentScale = ContentScale.Crop,
-                maxPixelDim = 420,
+                maxPixelDim = 640,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = if (focused) 0.62f else 0.48f }

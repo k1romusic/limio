@@ -519,6 +519,10 @@ class DeviceMatrixStabilityTest {
             assertTrue(LimioImageCache.effectiveMaxPixelDim(app, 960) <= 540)
         } else {
             assertTrue(manifests.all { it.endsWith("/version.json") })
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            // Standard edition must NEVER silently downscale posters or backdrops on 1080p-UI 4K TVs!
+            assertEquals(760, LimioImageCache.effectiveMaxPixelDim(app, 760))
+            assertEquals(1280, LimioImageCache.effectiveMaxPixelDim(app, 1280))
         }
     }
 }

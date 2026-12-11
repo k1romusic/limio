@@ -918,7 +918,7 @@ fun PosterMediaCard(
                     url = card.posterUrl,
                     contentDescription = card.title,
                     contentScale = ContentScale.Crop,
-                    maxPixelDim = 420,
+                    maxPixelDim = 760,
                     drawPlaceholder = true,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -1047,7 +1047,7 @@ fun ContinueWatchingCard(
                     url = img,
                     contentDescription = entry.title,
                     contentScale = ContentScale.Crop,
-                    maxPixelDim = 640,
+                    maxPixelDim = 1280,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -1260,7 +1260,7 @@ fun TrailerThumbCard(
                         url = trailer.thumbnailUrl,
                         contentDescription = trailer.title,
                         contentScale = ContentScale.Crop,
-                        maxPixelDim = 560,
+                        maxPixelDim = 1280,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -1355,7 +1355,7 @@ fun WidescreenTrailerMediaCard(
                     url = img,
                     contentDescription = card.title,
                     contentScale = ContentScale.Crop,
-                    maxPixelDim = 640,
+                    maxPixelDim = 1280,
                     modifier = Modifier.fillMaxSize()
                 )
             }

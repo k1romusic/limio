@@ -57,7 +57,16 @@ object LimioImageCache {
 
     private const val MIRROR_PENALTY_MS = 3 * 60_000L
 
-    private data class CachedImg(val image: ImageBitmap, val sizeKb: Int)
+    private data class CachedImg(
+        val image: ImageBitmap,
+        val sizeKb: Int,
+        val wasDownsampled: Boolean,
+        val maxDim: Int
+    )
+
+    // True on Standard >=2 GB Smart TVs (full 32-bit ARGB_8888 crispness); false on Lite or <=1.5 GB sticks (RGB_565)
+    @Volatile
+    private var useHighColor32Bit: Boolean = !BuildConfig.IS_LITE_EDITION
 
     // Global user-interaction cooldown stamp: updated directly from D-Pad key/scroll events with
     // ZERO Compose state invalidations so background image decoding & ambient effects yield immediately!
@@ -99,15 +108,18 @@ object LimioImageCache {
         runCatching { am.getMemoryInfo(mi) }
         val totalRamMb = if (mi.totalMem > 0L) (mi.totalMem / (1024L * 1024L)).toInt() else 2048
 
-        val targetKb = if (BuildConfig.IS_LITE_EDITION || am.isLowRamDevice || memClassMb <= 128 || totalRamMb <= 1550) {
+        val lowRamProfile = BuildConfig.IS_LITE_EDITION || am.isLowRamDevice || memClassMb <= 128 || totalRamMb <= 1550
+        useHighColor32Bit = !lowRamProfile
+
+        val targetKb = if (lowRamProfile) {
             // 1 GB – 2 GB Lite TV boxes (including spoofed-4GB kernels): keep poster RAM cache lean (12 MB)
             12 * 1024
         } else {
-            // Modern 2GB..4GB+ TVs & 4K Smart TVs: 32..68 MB holds ~300 RGB_565 posters in RAM so vertical
-            // shelf scrolling NEVER evicts upper shelves or flashes dark placeholders on scroll-back!
+            // Modern 2GB..4GB+ TVs & 4K Smart TVs: 40..96 MB holds ~55–65 full-res 32-bit w500 posters in RAM
+            // so vertical shelf scrolling stays razor-sharp at 60/120 FPS without dark placeholder flashes!
             val heapBudgetKb = (memClassMb * 1024) * 28 / 100
-            val floorKb = if (totalRamMb >= 3200) 44 * 1024 else 28 * 1024
-            heapBudgetKb.coerceIn(floorKb, 68 * 1024)
+            val floorKb = if (totalRamMb >= 3200) 56 * 1024 else 36 * 1024
+            heapBudgetKb.coerceIn(floorKb, 96 * 1024)
         }
         synchronized(memoryCache) {
             memoryCache.resize(targetKb)
@@ -124,9 +136,11 @@ object LimioImageCache {
         }
     }
 
-    fun getFromMemory(url: String): ImageBitmap? {
+    fun getFromMemory(url: String, minMaxDim: Int = 0): ImageBitmap? {
         if (url.isBlank()) return null
-        return synchronized(memoryCache) { memoryCache.get(url) }?.image
+        val hit = synchronized(memoryCache) { memoryCache.get(url) } ?: return null
+        if (minMaxDim > 0 && hit.wasDownsampled && hit.maxDim < minMaxDim) return null
+        return hit.image
     }
 
     fun effectiveMaxPixelDim(context: Context, requestedMaxDim: Int): Int {
@@ -138,12 +152,8 @@ object LimioImageCache {
                 else -> 540
             }
         }
-        val screenW = context.resources.displayMetrics.widthPixels
-        return if (screenW in 1..2000 && requestedMaxDim in 420..800) {
-            (requestedMaxDim * 0.75f).toInt().coerceAtLeast(360)
-        } else {
-            requestedMaxDim
-        }
+        // Standard edition: preserve full native resolution (zero 0.75x downscale on 1080p-UI 4K TVs!)
+        return requestedMaxDim
     }
 
     data class LoadedImageResult(val bitmap: ImageBitmap, val fromNetwork: Boolean)
@@ -158,13 +168,13 @@ object LimioImageCache {
     suspend fun prefetchUrls(
         context: Context,
         urls: List<String>,
-        requestedMaxDim: Int = 520,
+        requestedMaxDim: Int = 760,
         shouldPause: () -> Boolean = { false }
     ) = withContext(Dispatchers.IO) {
         val cacheDir = context.cacheDir
         val targetDim = effectiveMaxPixelDim(context, requestedMaxDim)
         for (u in urls) {
-            if (u.isBlank() || getFromMemory(u) != null) continue
+            if (u.isBlank() || getFromMemory(u, targetDim) != null) continue
             while (shouldPause() || isRecentlyScrolling(650L)) {
                 kotlinx.coroutines.delay(160L)
             }
@@ -175,8 +185,8 @@ object LimioImageCache {
     suspend fun loadBitmapDetailed(cacheRoot: File, rawUrl: String, maxPixelDim: Int = 960): LoadedImageResult? =
         withContext(Dispatchers.IO) {
             if (rawUrl.isBlank()) return@withContext null
-            synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let {
-                return@withContext LoadedImageResult(it.image, fromNetwork = false)
+            getFromMemory(rawUrl, maxPixelDim)?.let {
+                return@withContext LoadedImageResult(it, fromNetwork = false)
             }
 
             val coalescedKey = "$rawUrl|$maxPixelDim"
@@ -204,8 +214,8 @@ object LimioImageCache {
         rawUrl: String,
         maxPixelDim: Int
     ): LoadedImageResult? {
-        synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let {
-            return LoadedImageResult(it.image, fromNetwork = false)
+        getFromMemory(rawUrl, maxPixelDim)?.let {
+            return LoadedImageResult(it, fromNetwork = false)
         }
 
         val diskDir = ensureDiskCacheDir(cacheRoot)
@@ -243,22 +253,27 @@ object LimioImageCache {
 
         if (bytes == null || bytes.isEmpty()) return null
 
-        val decoded = decodeSemaphore.withPermit {
-            synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let { return@withPermit null }
-            decodeDownsampled(bytes, maxPixelDim)?.also { bmp ->
+        val decodedPair = decodeSemaphore.withPermit {
+            getFromMemory(rawUrl, maxPixelDim)?.let { return@withPermit null }
+            decodeDownsampled(bytes, maxPixelDim)?.also { (bmp, _) ->
                 // Pre-upload pixel buffer to hwui GPU texture cache on IO thread so RenderThread NEVER stalls mid-scroll!
                 runCatching { bmp.prepareToDraw() }
             }
         }
-        if (decoded == null) {
-            return synchronized(memoryCache) { memoryCache.get(rawUrl) }?.let {
-                LoadedImageResult(it.image, fromNetwork = false)
+        if (decodedPair == null) {
+            return getFromMemory(rawUrl, maxPixelDim)?.let {
+                LoadedImageResult(it, fromNetwork = false)
             }
         }
+        val (decoded, wasDownsampled) = decodedPair
         val imgBitmap = decoded.asImageBitmap()
         val kb = (decoded.allocationByteCount / 1024).coerceAtLeast(1)
         synchronized(memoryCache) {
-            memoryCache.put(rawUrl, CachedImg(imgBitmap, kb))
+            val prev = memoryCache.get(rawUrl)
+            // Never overwrite a sharper cached bitmap with a smaller downsampled decode of the same URL!
+            if (prev == null || (!wasDownsampled && prev.wasDownsampled) || maxPixelDim >= prev.maxDim) {
+                memoryCache.put(rawUrl, CachedImg(imgBitmap, kb, wasDownsampled, maxPixelDim))
+            }
         }
         return LoadedImageResult(imgBitmap, fromNetwork = downloadedFromNet)
     }
@@ -299,7 +314,7 @@ object LimioImageCache {
         return healthy + penalized
     }
 
-    private fun decodeDownsampled(bytes: ByteArray, maxDim: Int): Bitmap? = runCatching {
+    private fun decodeDownsampled(bytes: ByteArray, maxDim: Int): Pair<Bitmap, Boolean>? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -310,9 +325,10 @@ object LimioImageCache {
         }
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.RGB_565
+            inPreferredConfig = if (useHighColor32Bit) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
         }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        bmp to (sample > 1)
     }.getOrNull()
 
     private fun cachedSha1Hex(s: String): String {
@@ -362,8 +378,13 @@ fun LimioRemoteImage(
     val palette = if (drawPlaceholder) LocalGlassPalette.current else null
     val placeholderColor = palette?.cardPlaceholder
 
+    val context = LocalContext.current
+    val effectiveMaxDim = remember(context, maxPixelDim) {
+        LimioImageCache.effectiveMaxPixelDim(context, maxPixelDim)
+    }
+
     // ULTRA-FAST RAM-HIT PATH: zero Animatable, zero LaunchedEffect, zero coroutine, zero overdraw!
-    val memHit = remember(url) { LimioImageCache.getFromMemory(url) }
+    val memHit = remember(url, effectiveMaxDim) { LimioImageCache.getFromMemory(url, effectiveMaxDim) }
     if (memHit != null) {
         Canvas(modifier = modifier) {
             drawBlitImage(memHit, contentScale, 1f)
@@ -371,15 +392,10 @@ fun LimioRemoteImage(
         return
     }
 
-    val context = LocalContext.current
-    var bitmap by remember(url) { mutableStateOf<ImageBitmap?>(null) }
-    val fadeAnim = remember(url) { Animatable(0f) }
+    var bitmap by remember(url, effectiveMaxDim) { mutableStateOf<ImageBitmap?>(null) }
+    val fadeAnim = remember(url, effectiveMaxDim) { Animatable(0f) }
 
-    val effectiveMaxDim = remember(context, maxPixelDim) {
-        LimioImageCache.effectiveMaxPixelDim(context, maxPixelDim)
-    }
-
-    LaunchedEffect(url) {
+    LaunchedEffect(url, effectiveMaxDim) {
         if (bitmap == null && url.isNotBlank()) {
             // Brief yield if user is flying down a shelf so skipped cards cancel before touching disk/decoder
             if (LimioImageCache.isRecentlyScrolling(180L)) {
@@ -430,6 +446,8 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBlitImage(
     val srcH = bmp.height
     if (dstW <= 0f || dstH <= 0f || srcW <= 0 || srcH <= 0) return
 
+    val blitFilterQuality = if (BuildConfig.IS_LITE_EDITION) FilterQuality.Low else FilterQuality.Medium
+
     if (contentScale == ContentScale.Fit) {
         val scale = min(dstW / srcW.toFloat(), dstH / srcH.toFloat())
         val outW = (srcW * scale).roundToInt().coerceAtLeast(1)
@@ -441,7 +459,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBlitImage(
             dstOffset = IntOffset(dx, dy),
             dstSize = IntSize(outW, outH),
             alpha = alpha,
-            filterQuality = FilterQuality.Low
+            filterQuality = blitFilterQuality
         )
     } else {
         val scale = max(dstW / srcW.toFloat(), dstH / srcH.toFloat())
@@ -456,7 +474,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBlitImage(
             dstOffset = IntOffset.Zero,
             dstSize = IntSize(dstW.roundToInt().coerceAtLeast(1), dstH.roundToInt().coerceAtLeast(1)),
             alpha = alpha,
-            filterQuality = FilterQuality.Low
+            filterQuality = blitFilterQuality
         )
     }
 }
