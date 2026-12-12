@@ -28,12 +28,17 @@ import com.k1romusic.limio.BuildConfig
 import com.k1romusic.limio.network.LimioNetwork
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -80,8 +85,32 @@ object LimioImageCache {
     fun isRecentlyScrolling(cooldownMs: Long = 550L): Boolean =
         (System.currentTimeMillis() - lastScrollInteractionMs) < cooldownMs
 
-    // Bounded decode concurrency: 1 worker on Lite 2 GB boxes so JPEG decode never starves UI cores; 2 on standard TVs
-    private val decodeSemaphore = Semaphore(if (BuildConfig.IS_LITE_EDITION) 1 else 2)
+    // Dedicated low-priority decoder thread pool: Linux CFS always prioritizes MainThread & RenderThread
+    // over JPEG decoding and prepareToDraw() on 4-core TV SoCs (1 worker on Lite, 2 on Standard).
+    private val decodeWorkerCount = if (BuildConfig.IS_LITE_EDITION) 1 else 2
+    private val decodeDispatcher = Executors.newFixedThreadPool(decodeWorkerCount) { runnable ->
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            runnable.run()
+        }, "limio-img-decode").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY + 1
+        }
+    }.asCoroutineDispatcher()
+
+    // Bounded decode semaphore + visible-load counter so background prefetch yields strictly to on-screen cards
+    private val decodeSemaphore = Semaphore(decodeWorkerCount)
+    private val activeVisibleLoads = AtomicInteger(0)
+    private val diskPruneInFlight = AtomicBoolean(false)
+    private val diskPruneExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST) }
+            runnable.run()
+        }, "limio-img-prune").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
 
     // Sticky live mirror + penalty box so dead/blocked TMDB mirrors never stall every poster by 2.5-4s
     @Volatile
@@ -162,9 +191,18 @@ object LimioImageCache {
     suspend fun loadBitmap(cacheRoot: File, rawUrl: String, maxPixelDim: Int = 960): ImageBitmap? =
         loadBitmapDetailed(cacheRoot, rawUrl, maxPixelDim)?.bitmap
 
+    fun recommendedPrefetchCardBudget(isBackdrop: Boolean = false): Int {
+        if (BuildConfig.IS_LITE_EDITION) return if (isBackdrop) 4 else 10
+        val maxKb = synchronized(memoryCache) { memoryCache.maxSize() }
+        val estCardKb = if (isBackdrop) 1_100 else 1_500
+        // Keep background pre-warming strictly <= 42% of RAM cache so it NEVER evicts visible top shelves!
+        return ((maxKb * 0.42f) / estCardKb).toInt().coerceIn(8, 24)
+    }
+
     /**
      * Background shelf pre-warmer: decodes and GPU-prepares (`prepareToDraw`) upcoming shelf posters into
-     * RAM ahead of D-Pad scrolling, yielding whenever `shouldPause()` reports active user scrolling!
+     * RAM ahead of D-Pad scrolling, yielding whenever `shouldPause()`, recent scroll activity, or visible
+     * on-screen poster loads are in progress!
      */
     suspend fun prefetchUrls(
         context: Context,
@@ -176,37 +214,75 @@ object LimioImageCache {
         val targetDim = effectiveMaxPixelDim(context, requestedMaxDim)
         for (u in urls) {
             if (u.isBlank() || getFromMemory(u, targetDim) != null) continue
-            while (shouldPause() || isRecentlyScrolling(650L)) {
+            // Yield strictly OUTSIDE inFlightLoads so visible cards coalescing onto an in-flight prefetch can NEVER deadlock!
+            while (shouldPause() || isRecentlyScrolling(850L) || activeVisibleLoads.get() > 0) {
                 kotlinx.coroutines.delay(160L)
             }
-            loadBitmapDetailed(cacheDir, u, targetDim)
+            loadBitmapDetailed(cacheDir, u, targetDim, isPrefetch = true)
         }
     }
 
-    suspend fun loadBitmapDetailed(cacheRoot: File, rawUrl: String, maxPixelDim: Int = 960): LoadedImageResult? =
+    suspend fun loadBitmapDetailed(
+        cacheRoot: File,
+        rawUrl: String,
+        maxPixelDim: Int = 960,
+        isPrefetch: Boolean = false
+    ): LoadedImageResult? =
         withContext(Dispatchers.IO) {
             if (rawUrl.isBlank()) return@withContext null
             getFromMemory(rawUrl, maxPixelDim)?.let {
                 return@withContext LoadedImageResult(it, fromNetwork = false)
             }
 
-            val coalescedKey = "$rawUrl|$maxPixelDim"
-            val ownDeferred = CompletableDeferred<LoadedImageResult?>()
-            val existingInFlight = inFlightLoads.putIfAbsent(coalescedKey, ownDeferred)
-            if (existingInFlight != null) {
-                return@withContext runCatching { existingInFlight.await() }.getOrNull()
-            }
-
+            if (!isPrefetch) activeVisibleLoads.incrementAndGet()
             try {
-                val loaded = performLoadBitmapDetailed(cacheRoot, rawUrl, maxPixelDim)
-                ownDeferred.complete(loaded)
-                loaded
-            } catch (t: Throwable) {
-                ownDeferred.complete(null)
-                if (t is kotlinx.coroutines.CancellationException) throw t
-                null
+                val coalescedKey = "$rawUrl|$maxPixelDim"
+                var finalResult: LoadedImageResult? = null
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val mem = getFromMemory(rawUrl, maxPixelDim)
+                    if (mem != null) {
+                        finalResult = LoadedImageResult(mem, fromNetwork = false)
+                        break
+                    }
+                    val ownDeferred = CompletableDeferred<LoadedImageResult?>()
+                    val existingInFlight = inFlightLoads.putIfAbsent(coalescedKey, ownDeferred)
+                    if (existingInFlight != null) {
+                        val awaited = try {
+                            existingInFlight.await()
+                        } catch (_: kotlinx.coroutines.CancellationException) {
+                            // If OUR coroutine is still active, the coalesced owner (e.g. prefetchUrls) was cancelled:
+                            // loop cleanly to take over loading instead of leaving a permanently blank poster!
+                            coroutineContext.ensureActive()
+                            continue
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        finalResult = awaited
+                        break
+                    }
+
+                    try {
+                        val loaded = performLoadBitmapDetailed(cacheRoot, rawUrl, maxPixelDim)
+                        ownDeferred.complete(loaded)
+                        finalResult = loaded
+                        break
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        // Remove before cancelling so any active waiter immediately takes ownership on retry
+                        inFlightLoads.remove(coalescedKey, ownDeferred)
+                        ownDeferred.cancel(ce)
+                        throw ce
+                    } catch (_: Throwable) {
+                        ownDeferred.complete(null)
+                        finalResult = null
+                        break
+                    } finally {
+                        inFlightLoads.remove(coalescedKey, ownDeferred)
+                    }
+                }
+                finalResult
             } finally {
-                inFlightLoads.remove(coalescedKey, ownDeferred)
+                if (!isPrefetch) activeVisibleLoads.decrementAndGet()
             }
         }
 
@@ -256,9 +332,12 @@ object LimioImageCache {
 
         val decodedPair = decodeSemaphore.withPermit {
             getFromMemory(rawUrl, maxPixelDim)?.let { return@withPermit null }
-            decodeDownsampled(bytes, maxPixelDim)?.also { (bmp, _) ->
-                // Pre-upload pixel buffer to hwui GPU texture cache on IO thread so RenderThread NEVER stalls mid-scroll!
-                runCatching { bmp.prepareToDraw() }
+            withContext(decodeDispatcher) {
+                decodeDownsampled(bytes, maxPixelDim)?.also { (bmp, _) ->
+                    // Pre-upload pixel buffer to hwui GPU texture cache on low-priority background thread
+                    // so RenderThread & MainThread NEVER starve mid-scroll!
+                    runCatching { bmp.prepareToDraw() }
+                }
             }
         }
         if (decodedPair == null) {
@@ -350,19 +429,33 @@ object LimioImageCache {
         return hex
     }
 
-    @Volatile
-    private var writeCounter = 0
+    private val writeCounter = AtomicInteger(0)
 
     private fun pruneDiskIfNeeded(dir: File) {
-        writeCounter++
-        if (writeCounter % 50 != 0) return
-        val files = dir.listFiles() ?: return
-        val maxFiles = if (BuildConfig.IS_LITE_EDITION) 180 else 380
-        val keepFiles = if (BuildConfig.IS_LITE_EDITION) 120 else 280
-        if (files.size > maxFiles) {
-            files.sortedBy { it.lastModified() }.take(files.size - keepFiles).forEach {
-                runCatching { it.delete() }
+        if (writeCounter.incrementAndGet() % 50 != 0) return
+        if (isRecentlyScrolling(1_000L)) return
+        if (!diskPruneInFlight.compareAndSet(false, true)) return
+        runCatching {
+            diskPruneExecutor.execute {
+                try {
+                    runCatching {
+                        val files = dir.listFiles() ?: return@runCatching
+                        val maxFiles = if (BuildConfig.IS_LITE_EDITION) 180 else 380
+                        val keepFiles = if (BuildConfig.IS_LITE_EDITION) 120 else 280
+                        if (files.size > maxFiles) {
+                            // Snapshot lastModified BEFORE sorting so concurrent IO writes can NEVER violate TimSort contract!
+                            files.map { it to it.lastModified() }
+                                .sortedBy { it.second }
+                                .take(files.size - keepFiles)
+                                .forEach { (f, _) -> runCatching { f.delete() } }
+                        }
+                    }
+                } finally {
+                    diskPruneInFlight.set(false)
+                }
             }
+        }.onFailure {
+            diskPruneInFlight.set(false)
         }
     }
 }
@@ -398,13 +491,22 @@ fun LimioRemoteImage(
 
     LaunchedEffect(url, effectiveMaxDim) {
         if (bitmap == null && url.isNotBlank()) {
-            // Brief yield if user is flying down a shelf so skipped cards cancel before touching disk/decoder
+            // Yield briefly while user is gliding across shelves so skipped cards cancel before touching
+            // disk/network/decoder; capped at 240ms so held D-Pad scrolling still loads visible posters cleanly.
             if (LimioImageCache.isRecentlyScrolling(180L)) {
-                kotlinx.coroutines.delay(90L)
+                var waitedMs = 0L
+                while (LimioImageCache.isRecentlyScrolling(160L) && waitedMs < 240L) {
+                    kotlinx.coroutines.delay(60L)
+                    waitedMs += 60L
+                }
             }
             val res = LimioImageCache.loadBitmapDetailed(context.cacheDir, url, effectiveMaxDim)
             if (res != null) {
-                if (BuildConfig.IS_LITE_EDITION || !res.fromNetwork || LimioImageCache.isRecentlyScrolling(400L)) {
+                // Avoid triggering first-draw GPU mipmap upload right on a spring-launch frame
+                if (LimioImageCache.isRecentlyScrolling(110L)) {
+                    kotlinx.coroutines.delay(110L)
+                }
+                if (BuildConfig.IS_LITE_EDITION || !res.fromNetwork || LimioImageCache.isRecentlyScrolling(450L)) {
                     // Lite edition / disk hit / active scroll: snap directly to 1f (ZERO mid-scroll fade redraws!)
                     fadeAnim.snapTo(1f)
                     bitmap = res.bitmap

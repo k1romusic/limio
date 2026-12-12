@@ -202,6 +202,11 @@ class DeviceMatrixStabilityTest {
         val mgr = LimioUpdateManager(app)
         assertTrue(mgr.shouldAutoCheckOnResume(nowMs = 120_000L))
         assertTrue(LimioUpdateManager.VERSION_MANIFEST_URLS[1].contains("raw.githubusercontent.com"))
+
+        // Verify ViewModel cold-start onResume() guard skips immediate startup OTA storm (< 5s after VM creation)
+        val freshVm = com.k1romusic.limio.ui.LimioViewModel(app)
+        freshVm.checkUpdatesOnResumeIfStale(nowMs = System.currentTimeMillis())
+        assertFalse("Cold-start onResume must not trigger immediate OTA UI state mutation!", freshVm.updateManager.state.value.isChecking)
     }
 
     @Test
@@ -518,12 +523,17 @@ class DeviceMatrixStabilityTest {
             // Lite decodes w342 posters at crisp 1:1 (420 * 1.35 = 567 >= 513px) while keeping RGB_565 compactness
             assertEquals(420, LimioImageCache.effectiveMaxPixelDim(app, 760))
             assertTrue(LimioImageCache.effectiveMaxPixelDim(app, 960) <= 640)
+            assertEquals(10, LimioImageCache.recommendedPrefetchCardBudget(isBackdrop = false))
+            assertEquals(4, LimioImageCache.recommendedPrefetchCardBudget(isBackdrop = true))
         } else {
             assertTrue(manifests.all { it.endsWith("/version.json") })
             val app = ApplicationProvider.getApplicationContext<Application>()
             // Standard edition must NEVER silently downscale posters or backdrops on 1080p-UI 4K TVs!
             assertEquals(760, LimioImageCache.effectiveMaxPixelDim(app, 760))
             assertEquals(1280, LimioImageCache.effectiveMaxPixelDim(app, 1280))
+            // Background prefetch budget stays strictly bounded so it never evicts visible top shelves!
+            val posterBudget = LimioImageCache.recommendedPrefetchCardBudget(isBackdrop = false)
+            assertTrue("Standard prefetch budget must be in 8..24, was $posterBudget", posterBudget in 8..24)
         }
     }
 }

@@ -16,6 +16,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -174,7 +177,9 @@ class CatalogRepository {
 
     suspend fun loadSectionRows(
         section: NavSection,
-        maxRows: Int = Int.MAX_VALUE
+        maxRows: Int = Int.MAX_VALUE,
+        maxConcurrency: Int = Int.MAX_VALUE,
+        shouldYield: (() -> Boolean)? = null
     ): List<CatalogRow> = withContext(Dispatchers.IO) {
         val now = LocalDate.now()
         val curYear = now.year
@@ -468,41 +473,56 @@ class CatalogRepository {
         }
 
         val activeSpecs = if (maxRows in 1 until specs.size) specs.take(maxRows) else specs
+        val limiter = if (maxConcurrency in 1 until activeSpecs.size) Semaphore(maxConcurrency) else null
 
         coroutineScope {
             activeSpecs.map { spec ->
                 async {
-                    val defaultType = spec.defaultType.ifBlank {
-                        if (spec.endpoint.contains("/tv") || spec.endpoint.contains("discover/tv")) "tv" else "movie"
-                    }
-                    val json1 = fetchApiJson(spec.endpoint)
-                    val primaryItems = parseMediaCards(json1?.optJSONArray("results"), defaultType, spec.badgeHint)
-                    val items = when {
-                        spec.strictNoveltyMovie -> filterStrictNoveltyMovies(primaryItems, minNoveltyYear, curYear)
-                        spec.strictNoveltySeries -> {
-                            val secondaryItems = if (spec.secondaryEndpoint.isNotBlank()) {
+                    suspend fun loadSpec(): CatalogRow? {
+                        if (shouldYield != null) {
+                            var waited = 0
+                            while (shouldYield() && waited < 40) {
+                                delay(160L)
+                                waited++
+                            }
+                        }
+                        val defaultType = spec.defaultType.ifBlank {
+                            if (spec.endpoint.contains("/tv") || spec.endpoint.contains("discover/tv")) "tv" else "movie"
+                        }
+                        val json1 = fetchApiJson(spec.endpoint)
+                        val primaryItems = parseMediaCards(json1?.optJSONArray("results"), defaultType, spec.badgeHint)
+                        val items = when {
+                            spec.strictNoveltyMovie -> filterStrictNoveltyMovies(primaryItems, minNoveltyYear, curYear)
+                            spec.strictNoveltySeries -> {
+                                val secondaryItems = if (spec.secondaryEndpoint.isNotBlank()) {
+                                    val json2 = fetchApiJson(spec.secondaryEndpoint)
+                                    parseMediaCards(json2?.optJSONArray("results"), defaultType, "")
+                                } else emptyList()
+                                mergeStrictNoveltySeries(primaryItems, secondaryItems, minNoveltyYear, curYear)
+                            }
+                            spec.secondaryEndpoint.isNotBlank() -> {
                                 val json2 = fetchApiJson(spec.secondaryEndpoint)
-                                parseMediaCards(json2?.optJSONArray("results"), defaultType, "")
-                            } else emptyList()
-                            mergeStrictNoveltySeries(primaryItems, secondaryItems, minNoveltyYear, curYear)
+                                val secondaryItems = parseMediaCards(json2?.optJSONArray("results"), defaultType, "")
+                                (primaryItems + secondaryItems).distinctBy { it.mediaKey }
+                            }
+                            else -> primaryItems
                         }
-                        spec.secondaryEndpoint.isNotBlank() -> {
-                            val json2 = fetchApiJson(spec.secondaryEndpoint)
-                            val secondaryItems = parseMediaCards(json2?.optJSONArray("results"), defaultType, "")
-                            (primaryItems + secondaryItems).distinctBy { it.mediaKey }
-                        }
-                        else -> primaryItems
+                        return if (items.isNotEmpty()) {
+                            CatalogRow(
+                                id = spec.id,
+                                title = spec.title,
+                                items = items,
+                                openSection = spec.openSection,
+                                openPresetId = spec.openPresetId,
+                                openGenreId = spec.openGenreId
+                            )
+                        } else null
                     }
-                    if (items.isNotEmpty()) {
-                        CatalogRow(
-                            id = spec.id,
-                            title = spec.title,
-                            items = items,
-                            openSection = spec.openSection,
-                            openPresetId = spec.openPresetId,
-                            openGenreId = spec.openGenreId
-                        )
-                    } else null
+                    if (limiter != null) {
+                        limiter.withPermit { loadSpec() }
+                    } else {
+                        loadSpec()
+                    }
                 }
             }.awaitAll().filterNotNull()
         }

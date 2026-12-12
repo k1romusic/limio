@@ -12,10 +12,12 @@ import androidx.core.content.pm.PackageInfoCompat
 import com.k1romusic.limio.BuildConfig
 import com.k1romusic.limio.network.LimioNetwork
 import com.k1romusic.limio.util.LimioLogger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONObject
@@ -23,6 +25,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class RemoteReleaseInfo(
     val versionCode: Int,
@@ -125,11 +128,16 @@ class LimioUpdateManager(private val appContext: Context) {
     val state: StateFlow<UpdateUiState> = _state.asStateFlow()
 
     private var downloadedApkFile: File? = null
+    private val checkInFlight = AtomicBoolean(false)
+    private val promoteToManualFeedback = AtomicBoolean(false)
+    @Volatile
+    private var activeCheckDone: CompletableDeferred<Unit>? = null
     @Volatile
     private var lastAutoCheckAtMs: Long = 0L
 
     fun shouldAutoCheckOnResume(nowMs: Long = System.currentTimeMillis()): Boolean {
-        return !_state.value.isChecking &&
+        return !checkInFlight.get() &&
+            !_state.value.isChecking &&
             !_state.value.isDownloading &&
             !_state.value.isInstallingSession &&
             (nowMs - lastAutoCheckAtMs >= 60_000L)
@@ -168,76 +176,130 @@ class LimioUpdateManager(private val appContext: Context) {
     }
 
     suspend fun checkForUpdates(silent: Boolean = true, autoInstall: Boolean = false) = withContext(Dispatchers.IO) {
-        if (_state.value.isChecking || _state.value.isDownloading || _state.value.isInstallingSession) {
+        if (_state.value.isDownloading || _state.value.isInstallingSession) {
             return@withContext
         }
-        val currentCode = installedVersionCode(appContext)
-        val currentName = installedVersionName(appContext)
-        lastAutoCheckAtMs = System.currentTimeMillis()
-
-        _state.value = _state.value.copy(
-            isChecking = true,
-            statusNotice = if (silent) "" else "Проверяем наличие обновлений…",
-            errorText = ""
-        )
-
-        var parsedRelease: RemoteReleaseInfo? = null
-        for (url in VERSION_MANIFEST_URLS) {
-            val sep = if (url.contains("?")) "&" else "?"
-            val bustUrl = "${url}${sep}t=${System.currentTimeMillis() / 15_000L}"
-            val raw = LimioNetwork.getString(bustUrl) ?: continue
-            val candidate = parseVersionManifest(raw) ?: continue
-            if (parsedRelease == null || candidate.versionCode > parsedRelease.versionCode) {
-                parsedRelease = candidate
+        if (!checkInFlight.compareAndSet(false, true)) {
+            if (!silent) {
+                // Promote an already running silent check so manual "Проверить обновления" always shows feedback!
+                promoteToManualFeedback.set(true)
+                _state.update {
+                    it.copy(
+                        isChecking = true,
+                        statusNotice = "Проверяем наличие обновлений…",
+                        errorText = ""
+                    )
+                }
+                val pending = activeCheckDone
+                if (pending != null) {
+                    runCatching { pending.await() }
+                }
             }
-            // Only stop early once we find a manifest genuinely newer than installed currentCode!
-            if (candidate.versionCode > currentCode) break
-        }
-
-        if (parsedRelease == null) {
-            _state.value = _state.value.copy(
-                isChecking = false,
-                statusNotice = if (silent) "" else "Установлена актуальная версия LIMIO v$currentName"
-            )
             return@withContext
         }
+        val doneSignal = CompletableDeferred<Unit>()
+        activeCheckDone = doneSignal
+        if (!silent) {
+            promoteToManualFeedback.set(true)
+        }
+        val shouldEmitUiFeedback = { !silent || promoteToManualFeedback.get() }
+        try {
+            val currentCode = installedVersionCode(appContext)
+            val currentName = installedVersionName(appContext)
+            lastAutoCheckAtMs = System.currentTimeMillis()
 
-        val installedApkMatch = if (parsedRelease.sha256.isNotBlank()) {
-            runCatching {
-                val srcPath = appContext.applicationInfo?.sourceDir
-                if (!srcPath.isNullOrBlank()) {
-                    val srcFile = File(srcPath)
-                    srcFile.exists() && sha256Hex(srcFile).equals(parsedRelease.sha256, ignoreCase = true)
-                } else false
-            }.getOrDefault(false)
-        } else false
-
-        if (parsedRelease.versionCode > currentCode && !installedApkMatch) {
-            val skippedCode = appContext.getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE)
-                .getInt(KEY_SKIPPED_VERSION_CODE, 0)
-            val isSkippedByUser = silent && !parsedRelease.mandatory && skippedCode >= parsedRelease.versionCode
-
-            LimioLogger.info(
-                "OTA",
-                "New update available: v${parsedRelease.versionName} (code=${parsedRelease.versionCode}, current=$currentCode, autoInstall=$autoInstall, skipped=$isSkippedByUser)"
-            )
-            _state.value = _state.value.copy(
-                availableRelease = parsedRelease,
-                promptDismissedForSession = isSkippedByUser,
-                isChecking = false,
-                statusNotice = "Доступна новая версия v${parsedRelease.versionName}",
-                errorText = ""
-            )
-            if (autoInstall && !isSkippedByUser && canInstallPackages(appContext)) {
-                downloadAndInstallUpdate(appContext)
+            // For silent background checks, avoid mutating UI StateFlow unless an actual update is found
+            // (eliminates unnecessary top-level LimioBrowseRoot recompositions during startup scrolling).
+            if (shouldEmitUiFeedback()) {
+                _state.update {
+                    it.copy(
+                        isChecking = true,
+                        statusNotice = "Проверяем наличие обновлений…",
+                        errorText = ""
+                    )
+                }
             }
-        } else {
-            LimioLogger.info("OTA", "App is up to date (v$currentName, code=$currentCode)")
-            _state.value = _state.value.copy(
-                availableRelease = null,
-                isChecking = false,
-                statusNotice = if (silent) "" else "У вас самая свежая версия LIMIO v$currentName"
-            )
+
+            var parsedRelease: RemoteReleaseInfo? = null
+            for (url in VERSION_MANIFEST_URLS) {
+                val sep = if (url.contains("?")) "&" else "?"
+                val bustUrl = "${url}${sep}t=${System.currentTimeMillis() / 15_000L}"
+                val raw = LimioNetwork.getString(bustUrl) ?: continue
+                val candidate = parseVersionManifest(raw) ?: continue
+                if (parsedRelease == null || candidate.versionCode > parsedRelease.versionCode) {
+                    parsedRelease = candidate
+                }
+                // Only stop early once we find a manifest genuinely newer than installed currentCode!
+                if (candidate.versionCode > currentCode) break
+            }
+
+            if (parsedRelease == null) {
+                if (shouldEmitUiFeedback()) {
+                    _state.update {
+                        it.copy(
+                            isChecking = false,
+                            statusNotice = "Установлена актуальная версия LIMIO v$currentName"
+                        )
+                    }
+                }
+                return@withContext
+            }
+
+            val isNewerRelease = parsedRelease.versionCode > currentCode
+            // Hash the ~36 MB installed APK ONLY when a manifest actually claims a newer versionCode!
+            // Skipping SHA-256 on up-to-date launches eliminates a 36 MB eMMC flash read & CPU spike on startup.
+            val installedApkMatch = if (isNewerRelease && parsedRelease.sha256.isNotBlank()) {
+                runCatching {
+                    val srcPath = appContext.applicationInfo?.sourceDir
+                    if (!srcPath.isNullOrBlank()) {
+                        val srcFile = File(srcPath)
+                        srcFile.exists() && sha256Hex(srcFile).equals(parsedRelease.sha256, ignoreCase = true)
+                    } else false
+                }.getOrDefault(false)
+            } else false
+
+            if (isNewerRelease && !installedApkMatch) {
+                val skippedCode = appContext.getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getInt(KEY_SKIPPED_VERSION_CODE, 0)
+                val isSkippedByUser = !shouldEmitUiFeedback() && !parsedRelease.mandatory && skippedCode >= parsedRelease.versionCode
+
+                LimioLogger.info(
+                    "OTA",
+                    "New update available: v${parsedRelease.versionName} (code=${parsedRelease.versionCode}, current=$currentCode, autoInstall=$autoInstall, skipped=$isSkippedByUser)"
+                )
+                _state.update {
+                    it.copy(
+                        availableRelease = parsedRelease,
+                        promptDismissedForSession = isSkippedByUser,
+                        isChecking = false,
+                        statusNotice = "Доступна новая версия v${parsedRelease.versionName}",
+                        errorText = ""
+                    )
+                }
+                if (autoInstall && !isSkippedByUser && canInstallPackages(appContext)) {
+                    downloadAndInstallUpdate(appContext)
+                }
+            } else {
+                LimioLogger.info("OTA", "App is up to date (v$currentName, code=$currentCode)")
+                if (shouldEmitUiFeedback() || _state.value.availableRelease != null || _state.value.isChecking) {
+                    val showNotice = shouldEmitUiFeedback()
+                    _state.update {
+                        it.copy(
+                            availableRelease = null,
+                            isChecking = false,
+                            statusNotice = if (showNotice) "У вас самая свежая версия LIMIO v$currentName" else ""
+                        )
+                    }
+                }
+            }
+        } finally {
+            val hadManual = promoteToManualFeedback.getAndSet(false)
+            activeCheckDone = null
+            checkInFlight.set(false)
+            if ((hadManual || !silent) && _state.value.isChecking) {
+                _state.update { it.copy(isChecking = false) }
+            }
+            doneSignal.complete(Unit)
         }
     }
 

@@ -99,6 +99,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -110,6 +111,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -156,6 +158,7 @@ import com.k1romusic.limio.update.UpdateUiState
 import com.k1romusic.limio.util.LimioLogger
 import com.k1romusic.limio.util.LimioTelemetry
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -1382,42 +1385,64 @@ private fun CatalogShelvesPane(
     val verticalCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.60f, behindFraction = 0.50f) }
     val columnState = rememberLazyListState(cacheWindow = verticalCacheWindow)
     val historyRowState = rememberLazyListState()
-    val anyShelfScrolling by remember {
-        derivedStateOf {
-            columnState.isScrollInProgress || historyRowState.isScrollInProgress
-        }
+    // Track scroll & curtain flags lock-free outside Composition so starting/stopping a scroll
+    // causes ZERO full-screen CatalogShelvesPane recompositions!
+    val scrollActiveRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val curtainOpenRef = remember { java.util.concurrent.atomic.AtomicBoolean(curtainOpen) }
+    SideEffect {
+        curtainOpenRef.set(curtainOpen)
     }
     var rememberedKey by remember(section) {
         mutableStateOf(vm.getRememberedBrowseFocusKey(section))
     }
 
-    LaunchedEffect(anyShelfScrolling) {
-        if (anyShelfScrolling) {
-            LimioImageCache.notifyScrollActivity()
+    LaunchedEffect(columnState, historyRowState) {
+        snapshotFlow {
+            columnState.isScrollInProgress || historyRowState.isScrollInProgress
+        }.collectLatest { scrolling ->
+            scrollActiveRef.set(scrolling)
+            if (scrolling) {
+                // Keep scroll cooldown fresh across continuous touch/mouse-wheel flings as well as D-Pad glides
+                while (true) {
+                    LimioImageCache.notifyScrollActivity()
+                    delay(240L)
+                }
+            }
         }
     }
 
-    // Background poster pre-warmer for BOTH shelves AND filtered movie grids: decodes & GPU-prepares
-    // upcoming posters into RAM ahead of scrolling while yielding automatically during D-Pad glides!
+    // Background poster pre-warmer for BOTH shelves AND filtered movie grids: starts only after initial
+    // visible cards finish, skips already-cached RAM hits so the budget pre-warms upcoming off-screen cards,
+    // stays strictly within <=42% of RAM cache budget (ZERO top-shelf eviction!), and yields during scrolls!
     LaunchedEffect(rows, filteredCards, section) {
         if (rows.isEmpty() && filteredCards.isEmpty()) return@LaunchedEffect
-        delay(360L)
+        delay(1_200L)
         val isTrailerTab = section == NavSection.TRAILERS
         if (BuildConfig.IS_LITE_EDITION && isTrailerTab) return@LaunchedEffect
-        val maxCards = if (BuildConfig.IS_LITE_EDITION) 10 else 48
-        val maxShelves = if (BuildConfig.IS_LITE_EDITION) 2 else 10
-        val maxPerShelf = if (BuildConfig.IS_LITE_EDITION) 5 else 8
-        val urlsToPrewarm = buildList {
+        val totalBudget = LimioImageCache.recommendedPrefetchCardBudget(isBackdrop = isTrailerTab)
+        val targetDim = LimioImageCache.effectiveMaxPixelDim(context, 760)
+        val maxShelves = if (BuildConfig.IS_LITE_EDITION) 3 else 5
+        val maxPerShelf = if (BuildConfig.IS_LITE_EDITION) 5 else 6
+        val seenUrls = HashSet<String>(totalBudget * 2)
+        val urlsToPrewarm = buildList(totalBudget) {
             if (filteredCards.isNotEmpty()) {
-                for (card in filteredCards.take(maxCards)) {
-                    if (card.posterUrl.isNotBlank()) add(card.posterUrl)
+                for (card in filteredCards) {
+                    if (size >= totalBudget) break
+                    val u = card.posterUrl
+                    if (u.isNotBlank() && seenUrls.add(u) && LimioImageCache.getFromMemory(u, targetDim) == null) {
+                        add(u)
+                    }
                 }
             } else {
                 for (shelf in rows.take(maxShelves)) {
                     for (card in shelf.items.take(maxPerShelf)) {
+                        if (size >= totalBudget) break
                         val u = if (isTrailerTab) card.backdropUrl.ifBlank { card.posterUrl } else card.posterUrl
-                        if (u.isNotBlank()) add(u)
+                        if (u.isNotBlank() && seenUrls.add(u) && LimioImageCache.getFromMemory(u, targetDim) == null) {
+                            add(u)
+                        }
                     }
+                    if (size >= totalBudget) break
                 }
             }
         }
@@ -1425,8 +1450,8 @@ private fun CatalogShelvesPane(
             LimioImageCache.prefetchUrls(
                 context = context,
                 urls = urlsToPrewarm,
-                requestedMaxDim = if (isTrailerTab) 1280 else 760,
-                shouldPause = { anyShelfScrolling || curtainOpen }
+                requestedMaxDim = 760,
+                shouldPause = { scrollActiveRef.get() || curtainOpenRef.get() }
             )
         }
     }

@@ -214,6 +214,8 @@ class LimioViewModel(
     private val _isLoadingPerson = MutableStateFlow(false)
     val isLoadingPerson: StateFlow<Boolean> = _isLoadingPerson.asStateFlow()
 
+    private val createdAtMs: Long = System.currentTimeMillis()
+
     init {
         LimioTelemetry.updateTvHardwareContext(_tvCapabilities.value)
         LimioRemoteConfig.initFromCache(app.applicationContext)
@@ -235,9 +237,23 @@ class LimioViewModel(
 
         checkNewEpisodesForWatchedSeries()
         viewModelScope.launch {
-            delay(800L)
+            // Defer non-critical config & OTA checks past initial cold catalog render & wait for scroll idle
+            delay(4_500L)
+            awaitScrollIdle(cooldownMs = 900L, maxWaitMs = 10_000L)
             LimioRemoteConfig.refreshAsync(app.applicationContext)
-            updateManager.checkForUpdates(silent = true, autoInstall = false)
+            awaitScrollIdle(cooldownMs = 900L, maxWaitMs = 6_000L)
+            if (updateManager.shouldAutoCheckOnResume()) {
+                updateManager.checkForUpdates(silent = true, autoInstall = false)
+            }
+        }
+    }
+
+    private suspend fun awaitScrollIdle(cooldownMs: Long = 900L, maxWaitMs: Long = 10_000L) {
+        val start = System.currentTimeMillis()
+        while (LimioImageCache.isRecentlyScrolling(cooldownMs) &&
+            (System.currentTimeMillis() - start) < maxWaitMs
+        ) {
+            delay(200L)
         }
     }
 
@@ -248,9 +264,13 @@ class LimioViewModel(
         }
     }
 
-    fun checkUpdatesOnResumeIfStale() {
-        if (updateManager.shouldAutoCheckOnResume()) {
+    fun checkUpdatesOnResumeIfStale(nowMs: Long = System.currentTimeMillis()) {
+        // Never fire OTA network requests on the initial cold-start onResume() (~20ms after onCreate);
+        // init{} already schedules the deferred startup check once the catalog & scroll settle!
+        if (nowMs - createdAtMs < 5_000L) return
+        if (updateManager.shouldAutoCheckOnResume(nowMs)) {
             viewModelScope.launch {
+                awaitScrollIdle(cooldownMs = 900L, maxWaitMs = 6_000L)
                 updateManager.checkForUpdates(silent = true, autoInstall = false)
             }
         }
@@ -534,7 +554,12 @@ class LimioViewModel(
                 sectionRowsCache[section] = finalRows
             }
             if (_activeSection.value == section) {
-                _rows.value = finalRows
+                val unchanged = topRows.isNotEmpty() &&
+                    finalRows.size == topRows.size &&
+                    finalRows.indices.all { i -> finalRows[i].id == topRows[i].id && finalRows[i].items.size == topRows[i].items.size }
+                if (!unchanged) {
+                    _rows.value = finalRows
+                }
                 _isLoadingSection.value = false
             }
         }
@@ -544,22 +569,27 @@ class LimioViewModel(
         // In Lite 2 GB edition, load catalog tabs strictly on demand to keep heap & network usage minimal
         if (BuildConfig.IS_LITE_EDITION || prefetchJob != null) return
         prefetchJob = viewModelScope.launch {
-            // Wait 2.6s so initial HOME shelves + poster GPU textures finish decoding with ZERO CPU contention!
-            delay(2_600L)
+            // Wait 6.5s + scroll idle so initial shelves & visible posters settle with ZERO CPU/GC contention!
+            delay(6_500L)
             val orderedSections = listOf(
                 NavSection.MOVIES,
                 NavSection.SERIES,
                 NavSection.DORAMAS,
                 NavSection.ANIMATION
             )
-            // Sequential 1-at-a-time prefetch leaves 3 of 4 TV CPU cores completely free for 60/120Hz D-Pad UI!
+            // Gentle 2-at-a-time prefetch that pauses immediately whenever the user scrolls!
             for (sec in orderedSections) {
+                awaitScrollIdle(cooldownMs = 1_200L, maxWaitMs = 20_000L)
                 if (sectionRowsCache[sec].isNullOrEmpty() && _activeSection.value != sec) {
-                    val rows = catalogRepo.loadSectionRows(sec)
+                    val rows = catalogRepo.loadSectionRows(
+                        section = sec,
+                        maxConcurrency = 2,
+                        shouldYield = { LimioImageCache.isRecentlyScrolling(1_000L) }
+                    )
                     if (rows.isNotEmpty() && sectionRowsCache[sec].isNullOrEmpty()) {
                         sectionRowsCache[sec] = rows
                     }
-                    delay(360L)
+                    delay(480L)
                 }
             }
         }
@@ -1675,13 +1705,14 @@ class LimioViewModel(
 
     private fun checkNewEpisodesForWatchedSeries() {
         viewModelScope.launch {
-            // Defer non-urgent episode checks until 6s after launch so startup shelves & posters decode at peak speed
-            delay(6_000L)
+            // Defer non-urgent episode checks past the startup window & pause whenever the user is scrolling
+            delay(12_000L)
             val watchedTv = storage.history.value.filter { it.mediaType == "tv" }.take(12)
             for (item in watchedTv) {
+                awaitScrollIdle(cooldownMs = 1_000L, maxWaitMs = 15_000L)
                 val latest = catalogRepo.checkLatestAiredEpisode(item.id) ?: continue
                 storage.markNewEpisodeAvailable(item.mediaKey, latest.first, latest.second)
-                delay(180L)
+                delay(260L)
             }
         }
     }

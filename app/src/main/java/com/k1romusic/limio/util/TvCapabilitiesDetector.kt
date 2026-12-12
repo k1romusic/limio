@@ -242,16 +242,16 @@ object TvCapabilitiesDetector {
         val hasHdr10PlusDisplay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
             Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS in hdrTypesSet
 
-        // 2. Hardware Video Decoders (MediaCodecList)
+        // 2. Hardware Video Decoders (MediaCodecList — queried once and reused for audio check below)
         var hwAv1 = false
         var hwHevc10 = false
         var hwVp9Hdr = false
         var hwDvCodec = false
         var hasSmartTvVendorCodec = false
 
+        val allCodecInfos = runCatching { MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos }.getOrDefault(emptyArray())
         runCatching {
-            val codecs = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
-            for (info in codecs) {
+            for (info in allCodecInfos) {
                 if (info.isEncoder) continue
                 val nameLow = info.name.lowercase(Locale.ROOT)
                 val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -363,9 +363,8 @@ object TvCapabilitiesDetector {
                     }
                 }
             }
-            // Also check hardware OMX/Codec2 audio decoders on built-in Smart TVs
-            val codecs = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
-            for (info in codecs) {
+            // Also check hardware OMX/Codec2 audio decoders on built-in Smart TVs (reuse cached codec list)
+            for (info in allCodecInfos) {
                 if (info.isEncoder) continue
                 for (t in info.supportedTypes) {
                     when (t.lowercase(Locale.ROOT)) {
