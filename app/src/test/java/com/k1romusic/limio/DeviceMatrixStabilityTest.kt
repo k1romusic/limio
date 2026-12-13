@@ -349,7 +349,8 @@ class DeviceMatrixStabilityTest {
         assertTrue(restoredRoute is com.k1romusic.limio.ui.ScreenRoute.Details)
         assertEquals(78, (restoredRoute as com.k1romusic.limio.ui.ScreenRoute.Details).mediaId)
 
-        // 3. Live TV multi-mirror channel playback populates fallbackUrl + alternativeStreams for auto-failover
+        // 3. Live TV multi-mirror channel playback keeps per-mirror headers intact inside alternativeStreams
+        //    with empty fallbackUrl so failover switches cleanly with each mirror's own HTTP headers.
         vmRestored.playTvChannel(
             com.k1romusic.limio.model.TvChannel(
                 id = "kino_hd",
@@ -365,8 +366,10 @@ class DeviceMatrixStabilityTest {
         )
         val playerRoute = vmRestored.currentRoute.value as com.k1romusic.limio.ui.ScreenRoute.Player
         assertEquals("https://mirror1.example/live.m3u8", playerRoute.request.streamUrl)
-        assertEquals("https://mirror2.example/live_backup.m3u8", playerRoute.request.fallbackUrl)
+        assertEquals("", playerRoute.request.fallbackUrl)
         assertEquals(3, playerRoute.request.alternativeStreams.size)
+        assertEquals("https://mirror2.example/live_backup.m3u8", playerRoute.request.alternativeStreams[1].streamUrl)
+        assertEquals("https://mirror3.example/live_reserve.m3u8", playerRoute.request.alternativeStreams[2].streamUrl)
     }
 
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)

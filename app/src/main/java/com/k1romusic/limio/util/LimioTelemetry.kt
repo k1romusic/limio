@@ -112,6 +112,32 @@ object LimioTelemetry {
         }
     }
 
+    private fun scrubPathTokens(path: String): String {
+        if (path.isBlank()) return ""
+        return path
+            .replace(
+                Regex("""/(s|sec|dl|token|auth|key|hash)/[A-Za-z0-9._~-]{12,}""", RegexOption.IGNORE_CASE),
+                "/$1/[redacted]"
+            )
+            .replace(Regex("""/[A-Fa-f0-9]{24,}(?=/|$)"""), "/[redacted]")
+    }
+
+    private fun scrubFallbackUrl(rawUrl: String): String {
+        val cleanBase = rawUrl.substringBefore('?').substringBefore('#').substringBefore('|').trim()
+        if (cleanBase.isBlank()) return ""
+        val noAuth = cleanBase.replace(Regex("""^(https?://)[^/@\s]+@""", RegexOption.IGNORE_CASE), "$1")
+        val m = Regex("""^(https?://[^/\s]+)(/.*)?$""", RegexOption.IGNORE_CASE).matchEntire(noAuth)
+        return if (m != null) {
+            val origin = m.groupValues[1]
+            val path = m.groupValues[2]
+            val lastSeg = path.substringAfterLast('/')
+            val ext = lastSeg.substringAfterLast('.', "").takeIf { it.length in 2..5 && it.all(Char::isLetterOrDigit) }
+            if (ext != null) "$origin/...$ext" else "$origin${scrubPathTokens(path).take(36)}"
+        } else {
+            scrubPathTokens(noAuth).take(48)
+        }
+    }
+
     internal fun sanitizeUrlForTelemetry(rawUrl: String): String {
         val trimmed = rawUrl.trim()
         if (trimmed.isBlank()) return ""
@@ -121,17 +147,26 @@ object LimioTelemetry {
         return runCatching {
             val uri = URI(trimmed)
             val scheme = uri.scheme ?: "https"
-            val host = uri.host ?: return@runCatching trimmed.substringBefore('?').take(64)
+            val host = uri.host ?: return@runCatching scrubFallbackUrl(trimmed)
             val path = uri.path.orEmpty()
-            val ext = path.substringAfterLast('.', "").takeIf { it.length in 2..5 }
-            if (ext != null) "$scheme://$host/...$ext" else "$scheme://$host${path.take(36)}"
+            val lastSeg = path.substringAfterLast('/')
+            val ext = lastSeg.substringAfterLast('.', "").takeIf { it.length in 2..5 && it.all(Char::isLetterOrDigit) }
+            if (ext != null) {
+                "$scheme://$host/...$ext"
+            } else {
+                "$scheme://$host${scrubPathTokens(path).take(36)}"
+            }
         }.getOrElse {
-            trimmed.substringBefore('?').take(64)
+            scrubFallbackUrl(trimmed)
         }
     }
 
+    private val URL_OR_MAGNET_REGEX =
+        Regex("""(?:https?://|magnet:\?)[^\s)\]"'<>]+""", RegexOption.IGNORE_CASE)
+
     private fun sanitizeLogText(raw: String): String {
-        return Regex("""https?://\S+""").replace(raw) { m ->
+        if (raw.isBlank()) return ""
+        return URL_OR_MAGNET_REGEX.replace(raw) { m ->
             sanitizeUrlForTelemetry(m.value)
         }
     }
@@ -143,7 +178,7 @@ object LimioTelemetry {
         val availMb = queryAvailableRamMb()
         val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "arm" }
         val modelLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-        val crashText = LimioLogger.getLastCrashReport().take(20_000)
+        val crashText = sanitizeLogText(LimioLogger.getLastCrashReport().take(20_000))
         val fullLogTail = sanitizeLogText(LimioLogger.getRecentLogTail(maxLines = 450, maxBytes = 140_000))
 
         return JSONObject().apply {
@@ -173,11 +208,12 @@ object LimioTelemetry {
                 extraHeaders = mapOf(
                     "X-Limio-Key" to CLIENT_HEADER_KEY,
                     "User-Agent" to "LIMIO/$appVersionName ($anonDeviceId)"
-                )
+                ),
+                requireHttps = true
             ) ?: return ""
             val respJson = JSONObject(respText)
             if (respJson.optBoolean("ok", false)) {
-                respJson.optString("ticketCode", "OK").ifBlank { "OK" }
+                respJson.optCleanString("ticketCode", "OK").ifBlank { "OK" }
             } else {
                 ""
             }

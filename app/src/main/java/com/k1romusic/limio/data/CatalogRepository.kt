@@ -12,6 +12,7 @@ import com.k1romusic.limio.model.PersonDetails
 import com.k1romusic.limio.model.SeasonSummary
 import com.k1romusic.limio.network.LimioNetwork
 import com.k1romusic.limio.update.LimioRemoteConfig
+import com.k1romusic.limio.util.optCleanString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -73,7 +74,7 @@ class CatalogRepository {
     fun getCachedPerson(personId: Int): PersonDetails? =
         synchronized(personCache) { personCache[personId] }
 
-    private fun fetchApiJson(pathAndQuery: String): JSONObject? {
+    private suspend fun fetchApiJson(pathAndQuery: String): JSONObject? {
         val nowMs = System.currentTimeMillis()
         synchronized(endpointCache) {
             val hit = endpointCache[pathAndQuery]
@@ -91,13 +92,13 @@ class CatalogRepository {
         for (offset in mirrors.indices) {
             val idx = (startIdx + offset) % mirrors.size
             val url = "${mirrors[idx]}$suffix"
-            val raw = LimioNetwork.getString(url)
+            val raw = LimioNetwork.getStringCancellable(url)
             if (!raw.isNullOrBlank()) {
                 val parsed = runCatching { JSONObject(raw) }.getOrNull()
                 if (parsed != null && !parsed.has("status_code")) {
                     activeMirrorIndex = idx
                     synchronized(endpointCache) {
-                        if (endpointCache.size >= 80) {
+                        if (endpointCache.size >= 80 && !endpointCache.containsKey(pathAndQuery)) {
                             val oldest = endpointCache.keys.firstOrNull()
                             if (oldest != null) endpointCache.remove(oldest)
                         }
@@ -755,7 +756,7 @@ class CatalogRepository {
                     val list = mutableListOf<MediaCard>()
                     for (i in 0 until results.length()) {
                         val o = results.optJSONObject(i) ?: continue
-                        val mType = o.optString("media_type")
+                        val mType = o.optCleanString("media_type")
                         if (mType == "movie" || mType == "tv") {
                             parseSingleCard(o, mType, "")?.let { list.add(it) }
                         } else if (mType == "person") {
@@ -763,7 +764,7 @@ class CatalogRepository {
                             if (knownFor != null) {
                                 for (j in 0 until knownFor.length()) {
                                     val kf = knownFor.optJSONObject(j) ?: continue
-                                    val kfType = kf.optString("media_type", "movie")
+                                    val kfType = kf.optCleanString("media_type", "movie")
                                     parseSingleCard(kf, kfType, "")?.let { list.add(it) }
                                 }
                             }
@@ -810,12 +811,12 @@ class CatalogRepository {
             ?: return@withContext null
 
         val title = if (typePath == "tv") {
-            json.optString("name").ifBlank { json.optString("original_name") }
+            json.optCleanString("name").ifBlank { json.optCleanString("original_name") }
         } else {
-            json.optString("title").ifBlank { json.optString("original_title") }
+            json.optCleanString("title").ifBlank { json.optCleanString("original_title") }
         }
-        val origTitle = if (typePath == "tv") json.optString("original_name") else json.optString("original_title")
-        val relDate = if (typePath == "tv") json.optString("first_air_date") else json.optString("release_date")
+        val origTitle = if (typePath == "tv") json.optCleanString("original_name") else json.optCleanString("original_title")
+        val relDate = if (typePath == "tv") json.optCleanString("first_air_date") else json.optCleanString("release_date")
         val year = relDate.take(4)
 
         val runtimeText = if (typePath == "tv") {
@@ -836,7 +837,7 @@ class CatalogRepository {
             val arr = json.optJSONArray("production_countries")
             if (arr != null) {
                 for (i in 0 until arr.length()) {
-                    val c = arr.optJSONObject(i)?.optString("name").orEmpty()
+                    val c = arr.optJSONObject(i)?.optCleanString("name").orEmpty()
                     if (c.isNotBlank()) add(c)
                 }
             }
@@ -846,14 +847,14 @@ class CatalogRepository {
             val arr = json.optJSONArray("genres")
             if (arr != null) {
                 for (i in 0 until arr.length()) {
-                    val g = arr.optJSONObject(i)?.optString("name").orEmpty()
+                    val g = arr.optJSONObject(i)?.optCleanString("name").orEmpty()
                     if (g.isNotBlank()) add(g.replaceFirstChar { it.uppercase() })
                 }
             }
         }
 
         val extIds = json.optJSONObject("external_ids")
-        val imdbId = extIds?.optString("imdb_id").orEmpty().ifBlank { json.optString("imdb_id") }
+        val imdbId = extIds?.optCleanString("imdb_id").orEmpty().ifBlank { json.optCleanString("imdb_id") }
 
         // ALL seasons 1..N sorted cleanly so Season 1 & 2 are ALWAYS accessible even when Season 3 drops!
         val seasons = mutableListOf<SeasonSummary>()
@@ -861,17 +862,18 @@ class CatalogRepository {
             val sArr = json.optJSONArray("seasons")
             if (sArr != null) {
                 val specials = mutableListOf<SeasonSummary>()
+                val seenSeasons = HashSet<Int>()
                 for (i in 0 until sArr.length()) {
                     val s = sArr.optJSONObject(i) ?: continue
                     val sNum = s.optInt("season_number", -1)
                     val epCount = s.optInt("episode_count", 0)
-                    if (epCount <= 0) continue
+                    if (epCount <= 0 || sNum < 0 || !seenSeasons.add(sNum)) continue
                     val summary = SeasonSummary(
                         seasonNumber = sNum,
-                        name = if (sNum > 0) "Сезон $sNum" else s.optString("name", "Спецвыпуски"),
+                        name = if (sNum > 0) "Сезон $sNum" else "Спецвыпуски",
                         episodeCount = epCount,
-                        airDate = s.optString("air_date"),
-                        posterUrl = buildImageUrl(POSTER_BASE, s.optString("poster_path"))
+                        airDate = s.optCleanString("air_date"),
+                        posterUrl = buildImageUrl(POSTER_BASE, s.optCleanString("poster_path"))
                     )
                     if (sNum > 0) seasons.add(summary) else if (sNum == 0) specials.add(summary)
                 }
@@ -886,7 +888,7 @@ class CatalogRepository {
         val collectionObj = json.optJSONObject("belongs_to_collection")
         if (collectionObj != null) {
             val colId = collectionObj.optInt("id", 0)
-            franchiseTitle = collectionObj.optString("name")
+            franchiseTitle = collectionObj.optCleanString("name")
             if (colId > 0) {
                 val colJson = fetchApiJson("/collection/$colId")
                 val parts = parseMediaCards(colJson?.optJSONArray("parts"), "movie", "")
@@ -896,22 +898,7 @@ class CatalogRepository {
         }
 
         // Cast + Creators/Directors
-        val cast = mutableListOf<CastMember>()
-        val creditsObj = json.optJSONObject("credits")
-        val castArr = creditsObj?.optJSONArray("cast")
-        if (castArr != null) {
-            for (i in 0 until minOf(castArr.length(), 20)) {
-                val c = castArr.optJSONObject(i) ?: continue
-                cast.add(
-                    CastMember(
-                        id = c.optInt("id"),
-                        name = c.optString("name"),
-                        role = c.optString("character").ifBlank { "Актёр" },
-                        photoUrl = buildImageUrl(PROFILE_BASE, c.optString("profile_path"))
-                    )
-                )
-            }
-        }
+        val cast = parseCastMembers(json.optJSONObject("credits")?.optJSONArray("cast"))
 
         // Merge recommendations + similar (deduplicated, excluding current ID)
         val recs = parseMediaCards(json.optJSONObject("recommendations")?.optJSONArray("results"), typePath, "")
@@ -921,7 +908,7 @@ class CatalogRepository {
             .distinctBy { it.mediaKey }
             .take(20)
 
-        val statusRaw = json.optString("status")
+        val statusRaw = json.optCleanString("status")
         val statusRu = when (statusRaw) {
             "Returning Series" -> "Выходит · снимается продолжение"
             "Ended" -> "Завершён"
@@ -941,10 +928,10 @@ class CatalogRepository {
             runtimeText = runtimeText,
             countries = countries,
             genres = genres,
-            tagline = json.optString("tagline"),
-            overview = json.optString("overview"),
-            posterUrl = buildImageUrl(POSTER_BASE, json.optString("poster_path")),
-            backdropUrl = buildImageUrl(BACKDROP_BASE, json.optString("backdrop_path")),
+            tagline = json.optCleanString("tagline"),
+            overview = json.optCleanString("overview"),
+            posterUrl = buildImageUrl(POSTER_BASE, json.optCleanString("poster_path")),
+            backdropUrl = buildImageUrl(BACKDROP_BASE, json.optCleanString("backdrop_path")),
             imdbId = imdbId,
             statusText = statusRu,
             seasons = seasons,
@@ -975,15 +962,21 @@ class CatalogRepository {
             for (i in 0 until arr.length()) {
                 val e = arr.optJSONObject(i) ?: continue
                 val epNum = e.optInt("episode_number", i + 1)
-                val air = e.optString("air_date")
+                val air = e.optCleanString("air_date")
                 val released = air.isBlank() || air <= today
+                val rawEpName = e.optCleanString("name")
+                val cleanEpName = if (rawEpName.isBlank() || Regex("""^Episode\s+\d+$""", RegexOption.IGNORE_CASE).matches(rawEpName)) {
+                    "Серия $epNum"
+                } else {
+                    rawEpName
+                }
                 add(
                     EpisodeItem(
                         seasonNumber = seasonNumber,
                         episodeNumber = epNum,
-                        name = e.optString("name").ifBlank { "Серия $epNum" },
-                        overview = e.optString("overview"),
-                        stillUrl = buildImageUrl(STILL_BASE, e.optString("still_path")),
+                        name = cleanEpName,
+                        overview = e.optCleanString("overview"),
+                        stillUrl = buildImageUrl(STILL_BASE, e.optCleanString("still_path")),
                         airDate = air,
                         runtimeMinutes = e.optInt("runtime", 0),
                         rating = e.optDouble("vote_average", 0.0),
@@ -991,10 +984,10 @@ class CatalogRepository {
                     )
                 )
             }
-        }
+        }.distinctBy { it.episodeNumber }
         if (list.isNotEmpty()) {
             synchronized(episodesCache) {
-                if (episodesCache.size >= 60) {
+                if (episodesCache.size >= 60 && !episodesCache.containsKey(cacheKey)) {
                     episodesCache.keys.firstOrNull()?.let { episodesCache.remove(it) }
                 }
                 episodesCache[cacheKey] = list
@@ -1015,7 +1008,7 @@ class CatalogRepository {
         if (castArr != null) {
             for (i in 0 until castArr.length()) {
                 val c = castArr.optJSONObject(i) ?: continue
-                val mType = c.optString("media_type", "movie")
+                val mType = c.optCleanString("media_type", "movie")
                 if (mType != "movie" && mType != "tv") continue
                 val pop = c.optDouble("popularity", 0.0) + c.optInt("vote_count", 0) * 0.02
                 parseSingleCard(c, mType, "")?.let { rawCards.add(pop to it) }
@@ -1029,11 +1022,11 @@ class CatalogRepository {
 
         PersonDetails(
             id = personId,
-            name = json.optString("name"),
-            biography = json.optString("biography"),
-            photoUrl = buildImageUrl(PROFILE_BASE, json.optString("profile_path")),
-            knownFor = json.optString("known_for_department"),
-            birthYear = json.optString("birthday").take(4),
+            name = json.optCleanString("name"),
+            biography = json.optCleanString("biography"),
+            photoUrl = buildImageUrl(PROFILE_BASE, json.optCleanString("profile_path")),
+            knownFor = json.optCleanString("known_for_department"),
+            birthYear = json.optCleanString("birthday").take(4),
             credits = sortedCredits
         ).also { built ->
             synchronized(personCache) {
@@ -1053,20 +1046,42 @@ class CatalogRepository {
         if (s > 0 && e > 0) (s to e) else null
     }
 
-    private fun parseMediaCards(arr: JSONArray?, fallbackType: String, defaultBadge: String): List<MediaCard> {
+    internal fun parseCastMembers(castArr: JSONArray?): List<CastMember> {
+        if (castArr == null) return emptyList()
+        val seenIds = HashSet<Int>()
+        return buildList {
+            for (i in 0 until castArr.length()) {
+                if (size >= 20) break
+                val c = castArr.optJSONObject(i) ?: continue
+                val actorId = c.optInt("id", 0)
+                val actorName = c.optCleanString("name")
+                if (actorId <= 0 || actorName.isBlank() || !seenIds.add(actorId)) continue
+                add(
+                    CastMember(
+                        id = actorId,
+                        name = actorName,
+                        role = c.optCleanString("character").ifBlank { "Актёр" },
+                        photoUrl = buildImageUrl(PROFILE_BASE, c.optCleanString("profile_path"))
+                    )
+                )
+            }
+        }
+    }
+
+    internal fun parseMediaCards(arr: JSONArray?, fallbackType: String, defaultBadge: String): List<MediaCard> {
         if (arr == null) return emptyList()
         val today = LocalDate.now().toString()
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val mType = o.optString("media_type").ifBlank { fallbackType }
+                val mType = o.optCleanString("media_type").ifBlank { fallbackType }
                 if (mType != "movie" && mType != "tv") continue
                 parseSingleCard(o, mType, defaultBadge, today)?.let { add(it) }
             }
-        }
+        }.distinctBy { it.mediaKey }
     }
 
-    private fun parseSingleCard(
+    internal fun parseSingleCard(
         o: JSONObject,
         mediaType: String,
         defaultBadge: String,
@@ -1075,19 +1090,22 @@ class CatalogRepository {
         val id = o.optInt("id", 0)
         if (id <= 0) return null
         val title = if (mediaType == "tv") {
-            o.optString("name").ifBlank { o.optString("original_name") }
+            o.optCleanString("name").ifBlank { o.optCleanString("original_name") }
         } else {
-            o.optString("title").ifBlank { o.optString("original_title") }
+            o.optCleanString("title").ifBlank { o.optCleanString("original_title") }
         }
         if (title.isBlank()) return null
-        val posterPath = o.optString("poster_path")
-        val backdropPath = o.optString("backdrop_path")
+        val posterPath = o.optCleanString("poster_path")
+        val backdropPath = o.optCleanString("backdrop_path")
         if (posterPath.isBlank() && backdropPath.isBlank()) return null
 
-        val orig = if (mediaType == "tv") o.optString("original_name") else o.optString("original_title")
-        val relDate = if (mediaType == "tv") o.optString("first_air_date") else o.optString("release_date")
+        val orig = if (mediaType == "tv") o.optCleanString("original_name") else o.optCleanString("original_title")
+        val relDate = if (mediaType == "tv") o.optCleanString("first_air_date") else o.optCleanString("release_date")
         val computedBadge = when {
-            relDate.isNotBlank() && relDate > today -> "СКОРО · ${relDate.substring(5).replace('-', '.')}"
+            relDate.isNotBlank() && relDate > today -> {
+                val shortDate = if (relDate.length >= 10) relDate.substring(5, 10).replace('-', '.') else relDate
+                "СКОРО · $shortDate"
+            }
             defaultBadge.isNotBlank() -> defaultBadge
             else -> ""
         }
@@ -1112,7 +1130,7 @@ class CatalogRepository {
             year = relDate.take(4),
             rating = o.optDouble("vote_average", 0.0),
             releaseDate = relDate,
-            overview = o.optString("overview"),
+            overview = o.optCleanString("overview"),
             badge = computedBadge,
             genreIds = parsedGenres
         )

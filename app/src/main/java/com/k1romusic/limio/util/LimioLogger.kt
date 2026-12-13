@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.k1romusic.limio.BuildConfig
 import java.io.File
 import java.io.PrintWriter
 import java.io.RandomAccessFile
@@ -56,11 +57,12 @@ object LimioLogger {
     }
 
     fun init(context: Context) {
+        val appCtx = context.applicationContext ?: context
         var recoveredCrashSummary = ""
         synchronized(fileWriteLock) {
-            if (logFile == null) {
-                val baseDir = runCatching { context.getExternalFilesDir(null) }.getOrNull() ?: context.filesDir
-                val dir = File(baseDir, "logs").apply { mkdirs() }
+            val appFilesDir = appCtx.filesDir
+            if (logFile == null || logFile?.parentFile?.parentFile != appFilesDir) {
+                val dir = File(appFilesDir, "logs").apply { mkdirs() }
                 logFile = File(dir, "limio.log")
                 val crashFile = File(dir, "last_crash.log")
                 lastCrashFile = crashFile
@@ -69,8 +71,12 @@ object LimioLogger {
                 }
             }
         }
+        runCatching {
+            writerExecutor.execute {
+                runCatching { appCtx.getExternalFilesDir(null)?.let { ext -> File(ext, "logs").deleteRecursively() } }
+            }
+        }
 
-        val appCtx = context.applicationContext ?: context
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         if (previousHandler?.javaClass?.name?.contains("LimioLogger") != true) {
             Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
@@ -122,11 +128,13 @@ object LimioLogger {
                 val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
                 val sw = StringWriter()
                 throwable.printStackTrace(PrintWriter(sw))
+                val safeHeader = redactSensitiveText(header)
+                val safeTrace = redactSensitiveText(sw.toString())
                 val payload = buildString {
-                    append(ts).append(" | ").append(header).append('\n')
+                    append(ts).append(" | ").append(safeHeader).append('\n')
                     append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                         .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n")
-                    append(sw.toString())
+                    append(safeTrace)
                 }
                 f.writeText(payload)
             }
@@ -177,18 +185,40 @@ object LimioLogger {
         runCatching { thread.start() }
     }
 
+    private val LOGCAT_SECRET_REGEX =
+        Regex("""(?:https?://|magnet:\?)[^\s)\]"'<>]+""", RegexOption.IGNORE_CASE)
+
+    internal fun redactSensitiveText(text: String): String {
+        if (text.isEmpty()) return text
+        return LOGCAT_SECRET_REGEX.replace(text) { m ->
+            LimioTelemetry.sanitizeUrlForTelemetry(m.value)
+        }
+    }
+
+    private fun redactForSystemLogcat(message: String): String {
+        return if (BuildConfig.DEBUG) message else redactSensitiveText(message)
+    }
+
     fun info(area: String, message: String) {
-        runCatching { Log.i(TAG, "[$area] $message") }
+        if (BuildConfig.DEBUG) {
+            runCatching { Log.i(TAG, "[$area] $message") }
+        }
         appendLine("INFO", area, message, null)
     }
 
     fun warn(area: String, message: String, throwable: Throwable? = null) {
-        runCatching { Log.w(TAG, "[$area] $message", throwable) }
+        runCatching {
+            val safeMsg = redactForSystemLogcat(message)
+            if (BuildConfig.DEBUG) Log.w(TAG, "[$area] $safeMsg", throwable) else Log.w(TAG, "[$area] $safeMsg")
+        }
         appendLine("WARN", area, message, throwable)
     }
 
     fun error(area: String, message: String, throwable: Throwable? = null) {
-        runCatching { Log.e(TAG, "[$area] $message", throwable) }
+        runCatching {
+            val safeMsg = redactForSystemLogcat(message)
+            if (BuildConfig.DEBUG) Log.e(TAG, "[$area] $safeMsg", throwable) else Log.e(TAG, "[$area] $safeMsg")
+        }
         appendLine("ERROR", area, message, throwable)
     }
 
@@ -204,8 +234,12 @@ object LimioLogger {
                     val buf = ByteArray((len - start).toInt())
                     raf.seek(start)
                     raf.readFully(buf)
-                    val text = String(buf, Charsets.UTF_8)
-                    val lines = text.lines().filter { it.isNotBlank() }
+                    val rawText = String(buf, Charsets.UTF_8)
+                    // When seeking mid-file, drop the partial first line so split multi-byte UTF-8 chars never leak
+                    val cleanText = if (start > 0L && rawText.contains('\n')) {
+                        rawText.substringAfter('\n')
+                    } else rawText
+                    val lines = cleanText.lines().filter { it.isNotBlank() }
                     lines.takeLast(maxLines).joinToString("\n")
                 }
             }.getOrDefault("")
@@ -235,17 +269,18 @@ object LimioLogger {
     }
 
     private fun formatLogEntry(level: String, area: String, message: String, throwable: Throwable?): String {
+        val safeMsg = redactSensitiveText(message)
         val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-        val sb = StringBuilder(message.length + 64)
+        val sb = StringBuilder(safeMsg.length + 64)
             .append(ts)
             .append(" [").append(level).append("] ")
             .append('[').append(area).append("] ")
-            .append(message)
+            .append(safeMsg)
             .append('\n')
         if (throwable != null) {
             val sw = StringWriter()
             throwable.printStackTrace(PrintWriter(sw))
-            sb.append(sw.toString()).append('\n')
+            sb.append(redactSensitiveText(sw.toString())).append('\n')
         }
         return sb.toString()
     }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -51,7 +52,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusEventModifierNode
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.FocusState
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -69,7 +72,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyInputModifierNode
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.SuspendingPointerInputModifierNode
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
@@ -243,8 +248,11 @@ fun rememberFluidFocusScale(focused: Boolean, focusedScale: Float = 1.048f): Sta
  */
 private class PosterFocusVisualController {
     var node: TvPosterFocusVisualNode? = null
+    var isFocused: Boolean = false
+        private set
 
     fun setFocused(focused: Boolean) {
+        isFocused = focused
         node?.onFocusTargetChanged(focused)
     }
 }
@@ -280,12 +288,14 @@ private class TvPosterFocusVisualNode(
 
     override fun onAttach() {
         controller.node = this
+        syncFocusVisualImmediately()
     }
 
     override fun onDetach() {
         if (controller.node === this) controller.node = null
         scaleJob?.cancel()
         scaleJob = null
+        isFocused = false
     }
 
     fun updateParams(
@@ -294,17 +304,39 @@ private class TvPosterFocusVisualNode(
         newFluidMotion: Boolean,
         newFocusedScale: Float
     ) {
-        if (controller !== newController) {
+        val controllerChanged = controller !== newController
+        if (controllerChanged) {
             if (controller.node === this) controller.node = null
             controller = newController
             controller.node = this
         }
+        val motionOrScaleChanged = fluidMotion != newFluidMotion || focusedScale != newFocusedScale
         val borderChanged = borderColor != newBorderColor
         borderColor = newBorderColor
         fluidMotion = newFluidMotion
         focusedScale = newFocusedScale
-        if (borderChanged && isFocused) {
+        if (controllerChanged || motionOrScaleChanged) {
+            syncFocusVisualImmediately(forceRedrawBorder = borderChanged)
+        } else if (borderChanged && isFocused) {
             invalidateDraw()
+        }
+    }
+
+    private fun syncFocusVisualImmediately(forceRedrawBorder: Boolean = false) {
+        val focusedNow = controller.isFocused
+        val focusChanged = isFocused != focusedNow
+        isFocused = focusedNow
+        if (focusChanged || (forceRedrawBorder && isFocused)) {
+            invalidateDraw()
+        }
+        val target = if (fluidMotion && isFocused) focusedScale else 1f
+        if (scaleAnim.value != target) {
+            scaleJob?.cancel()
+            if (isAttached) {
+                scaleJob = coroutineScope.launch {
+                    scaleAnim.snapTo(target)
+                }
+            }
         }
     }
 
@@ -1111,8 +1143,9 @@ fun ContinueWatchingCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 val subParts = buildList {
-                    if (entry.mediaType == "tv" && entry.seasonNumber > 0) {
-                        add("С${entry.seasonNumber} · Е${entry.episodeNumber}")
+                    if (entry.mediaType == "tv" && entry.episodeNumber > 0) {
+                        val sShort = if (entry.seasonNumber == 0) "Спецвыпуски" else "С${entry.seasonNumber}"
+                        add("$sShort · Е${entry.episodeNumber}")
                     }
                     if (entry.preferredStudio.isNotBlank()) {
                         add(entry.preferredStudio)
@@ -1645,11 +1678,32 @@ fun LimioGlassLaunchOverlay(
     statusText: String,
     subDetail: String = ""
 ) {
+    val overlayFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { overlayFocus.requestFocus() }
+    }
+
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0x9906090F))
+            .pointerInput(Unit) { detectTapGestures { } }
+            .focusGroup()
+            .focusRequester(overlayFocus)
+            .onPreviewKeyEvent { ev ->
+                val code = ev.nativeKeyEvent.keyCode
+                code == AndroidKeyEvent.KEYCODE_DPAD_UP ||
+                    code == AndroidKeyEvent.KEYCODE_DPAD_DOWN ||
+                    code == AndroidKeyEvent.KEYCODE_DPAD_LEFT ||
+                    code == AndroidKeyEvent.KEYCODE_DPAD_RIGHT ||
+                    code == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
+                    code == AndroidKeyEvent.KEYCODE_ENTER ||
+                    code == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER ||
+                    code == AndroidKeyEvent.KEYCODE_BUTTON_A
+            }
+            .focusable()
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,

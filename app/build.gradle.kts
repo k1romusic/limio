@@ -21,8 +21,8 @@ android {
         applicationId = "com.k1romusic.limio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 48
-        versionName = "2.0.11"
+        versionCode = 49
+        versionName = "2.0.12"
 
         ndk {
             // Keep APK compact for Android TV & mobile ARM devices (zero x86/x86_64 bloat)
@@ -107,7 +107,8 @@ android {
     lint {
         checkReleaseBuilds = true
         abortOnError = true
-        disable += setOf("GradleDependency", "OldTargetApi")
+        // ChromeOsAbiSupport intentionally disabled: AGENTS.md Rule 2 & Gate 4 strictly forbid x86/x86_64 bloat in ARM TV APKs
+        disable += setOf("GradleDependency", "OldTargetApi", "ChromeOsAbiSupport")
     }
 
     packaging {

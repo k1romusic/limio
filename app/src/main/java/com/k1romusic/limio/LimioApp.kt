@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import androidx.compose.foundation.ComposeFoundationFlags
 import androidx.compose.foundation.ExperimentalFoundationApi
 import com.k1romusic.limio.BuildConfig
+import com.k1romusic.limio.player.LimioTorrentStreamer
 import com.k1romusic.limio.ui.LimioImageCache
 import com.k1romusic.limio.util.LimioLogger
 import com.k1romusic.limio.util.LimioTelemetry
@@ -20,6 +21,7 @@ class LimioApp : Application() {
         LimioLogger.init(this)
         LimioTelemetry.init(this)
         LimioImageCache.configureForDevice(this)
+        LimioTorrentStreamer.purgeOrphanBuffersOnStartup(this)
     }
 
     override fun onTrimMemory(level: Int) {

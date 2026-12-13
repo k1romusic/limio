@@ -20,7 +20,10 @@ echo "=========================================================="
 echo " 🚀 Публикация OTA-обновления LIMIO v${VER_NAME} + Lite (code ${VER_CODE})"
 echo "=========================================================="
 
-./gradlew testStandardDebugUnitTest testLiteDebugUnitTest lintVitalStandardRelease lintVitalLiteRelease assembleStandardRelease assembleLiteRelease --max-workers=4 --no-daemon
+for task in clean testStandardDebugUnitTest testLiteDebugUnitTest lintVitalStandardRelease lintVitalLiteRelease assembleStandardRelease assembleLiteRelease; do
+  echo "▶ Gradle: $task"
+  ./gradlew "$task" --max-workers=4 --no-daemon
+done
 
 mkdir -p release
 APK_NAME="LIMIO_v${VER_NAME}.apk"

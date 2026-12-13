@@ -7,15 +7,21 @@ import android.os.Looper
 import com.k1romusic.limio.BuildConfig
 import com.k1romusic.limio.model.TorrentVideoFile
 import com.k1romusic.limio.util.LimioLogger
+import com.k1romusic.limio.util.optCleanString
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.libtorrent4j.AddTorrentParams
 import org.libtorrent4j.Priority
@@ -27,9 +33,10 @@ import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
 import org.libtorrent4j.swig.settings_pack
-import java.io.BufferedReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.InputStreamReader
+import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
@@ -38,8 +45,12 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -52,6 +63,12 @@ data class TorrentStreamStatus(
     val readyUrl: String = "",
     val files: List<TorrentVideoFile> = emptyList(),
     val error: String = ""
+)
+
+data class TorrentStartOutcome(
+    val streamUrl: String?,
+    val errorMessage: String = "",
+    val isEpisodeMissing: Boolean = false
 )
 
 internal data class TorrentEngineConfig(
@@ -184,6 +201,14 @@ object LimioTorrentStreamer {
     @Volatile
     private var serverSocket: ServerSocket? = null
 
+    /** Per-session secret so other apps on the device cannot read the loopback stream. */
+    @Volatile
+    private var streamToken: String = ""
+
+    /** Tracks active & asynchronously stopping session dirs so orphan cleanup NEVER races with C++ libtorrent I/O. */
+    private val activeOrStoppingDirs: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    private val lifecycleLock = Any()
+
     @Volatile
     private var dhtStateFileRef: File? = null
 
@@ -192,9 +217,25 @@ object LimioTorrentStreamer {
     @Volatile
     private var lastMainPieceIndex: Int = -1
 
+    private sealed interface TorrServeResult {
+        data class Ready(val streamUrl: String) : TorrServeResult
+        data object EpisodeMissing : TorrServeResult
+        data object Unavailable : TorrServeResult
+    }
+
+    private val streamSessionGen = AtomicLong(0L)
+    private val streamerErrHandler = CoroutineExceptionHandler { _, t ->
+        LimioLogger.warn("STREAMER", "Background coroutine error: ${t.message}")
+    }
+
+    @Volatile
     private var serverScope: CoroutineScope? = null
+    @Volatile
     private var monitorJob: Job? = null
+    @Volatile
     private var bufferDir: File? = null
+    @Volatile
+    private var activeClientSockets: MutableSet<Socket>? = null
 
     suspend fun startStream(
         context: Context,
@@ -204,37 +245,104 @@ object LimioTorrentStreamer {
         targetEpisode: Int,
         preferEmbedded: Boolean = false,
         onStatus: (TorrentStreamStatus) -> Unit
-    ): String? = withContext(Dispatchers.IO) {
-        stopStream()
+    ): String? = startStreamOutcome(
+        context = context,
+        magnetUri = magnetUri,
+        title = title,
+        targetSeason = targetSeason,
+        targetEpisode = targetEpisode,
+        preferEmbedded = preferEmbedded,
+        onStatus = onStatus
+    ).streamUrl
+
+    suspend fun startStreamOutcome(
+        context: Context,
+        magnetUri: String,
+        title: String = "",
+        targetSeason: Int,
+        targetEpisode: Int,
+        preferEmbedded: Boolean = false,
+        onStatus: (TorrentStreamStatus) -> Unit
+    ): TorrentStartOutcome = withContext(Dispatchers.IO) {
+        val enrichedMagnet = enrichMagnetWithTrackers(magnetUri)
+        val myGen = beginNewStreamSession(
+            incomingHash = extractInfoHash(enrichedMagnet),
+            allowKeepSameTorrServe = !preferEmbedded
+        )
+        val capturedError = AtomicReference("")
+        val episodeMissingFlag = AtomicBoolean(false)
         val mainHandler = Handler(Looper.getMainLooper())
         val uiStatus: (TorrentStreamStatus) -> Unit = { st ->
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                onStatus(st)
-            } else {
-                mainHandler.post { onStatus(st) }
+            if (streamSessionGen.get() == myGen) {
+                if (st.error.isNotBlank()) {
+                    capturedError.set(st.error)
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    onStatus(st)
+                } else {
+                    mainHandler.post {
+                        if (streamSessionGen.get() == myGen) {
+                            onStatus(st)
+                        }
+                    }
+                }
             }
         }
-        val enrichedMagnet = enrichMagnetWithTrackers(magnetUri)
 
         // Contour 1: Check local TorrServe MatriX on 127.0.0.1:8090 unless caller explicitly bypassed it after a stall
         if (!preferEmbedded && isLocalTorrServeAlive()) {
             LimioLogger.info("STREAMER", "Detected local TorrServe on 127.0.0.1:8090 — using zero-RAM fast path")
-            val tsUrl = startViaLocalTorrServe(enrichedMagnet, title, targetSeason, targetEpisode, uiStatus)
-            if (!tsUrl.isNullOrBlank()) {
-                return@withContext tsUrl
+            when (val tsRes = startViaLocalTorrServe(enrichedMagnet, title, targetSeason, targetEpisode, myGen, uiStatus)) {
+                is TorrServeResult.Ready -> return@withContext TorrentStartOutcome(tsRes.streamUrl)
+                TorrServeResult.EpisodeMissing -> {
+                    return@withContext TorrentStartOutcome(
+                        streamUrl = null,
+                        errorMessage = capturedError.get(),
+                        isEpisodeMissing = true
+                    )
+                }
+                TorrServeResult.Unavailable -> {
+                    if (streamSessionGen.get() != myGen) {
+                        return@withContext TorrentStartOutcome(streamUrl = null)
+                    }
+                    LimioLogger.warn("STREAMER", "Local TorrServe fallback triggered -> switching to embedded engine")
+                }
             }
-            LimioLogger.warn("STREAMER", "Local TorrServe fallback triggered -> switching to embedded engine")
+        }
+
+        if (streamSessionGen.get() != myGen) {
+            return@withContext TorrentStartOutcome(streamUrl = null)
         }
 
         // Contour 2: Embedded on-demand libtorrent4j engine
-        startViaEmbeddedEngine(context, enrichedMagnet, targetSeason, targetEpisode, uiStatus)
+        val embeddedUrl = startViaEmbeddedEngine(
+            context = context,
+            enrichedMagnet = enrichedMagnet,
+            targetSeason = targetSeason,
+            targetEpisode = targetEpisode,
+            myGen = myGen,
+            episodeMissingOut = episodeMissingFlag,
+            onStatus = uiStatus
+        )
+        TorrentStartOutcome(
+            streamUrl = embeddedUrl,
+            errorMessage = if (embeddedUrl == null) capturedError.get() else "",
+            isEpisodeMissing = episodeMissingFlag.get()
+        )
     }
 
-    fun switchEmbeddedFilePriority(fileIdx: Int) {
-        val ti = activeInfo ?: return
-        val h = activeHandle ?: return
-        if (fileIdx !in 0 until ti.numFiles()) return
-        selectedFileIndex = fileIdx
+    fun switchEmbeddedFilePriority(fileIdx: Int, expectedGen: Long? = null) {
+        if (expectedGen != null && streamSessionGen.get() != expectedGen) return
+        val ti: TorrentInfo
+        val h: TorrentHandle
+        synchronized(lifecycleLock) {
+            if (expectedGen != null && streamSessionGen.get() != expectedGen) return
+            ti = activeInfo ?: return
+            h = activeHandle ?: return
+            if (fileIdx !in 0 until ti.numFiles()) return
+            selectedFileIndex = fileIdx
+        }
+        if (expectedGen != null && streamSessionGen.get() != expectedGen) return
         runCatching {
             val prios = Priority.array(Priority.IGNORE, ti.numFiles())
             prios[fileIdx] = Priority.TOP_PRIORITY
@@ -256,14 +364,38 @@ object LimioTorrentStreamer {
         }.getOrDefault(false)
     }
 
+    private fun dropTorrServeHashIfGen(hash: String, myGen: Long) {
+        if (hash.isBlank()) return
+        val shouldDrop = synchronized(lifecycleLock) {
+            if (streamSessionGen.get() == myGen && activeTorrServeHash == hash) {
+                activeTorrServeHash = ""
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldDrop) {
+            runCatching {
+                postTorrServeJson(
+                    JSONObject().put("action", "drop").put("hash", hash),
+                    timeoutMs = 1_500
+                )
+            }
+        }
+    }
+
     private suspend fun startViaLocalTorrServe(
         enrichedMagnet: String,
         title: String,
         targetSeason: Int,
         targetEpisode: Int,
+        myGen: Long,
         onStatus: (TorrentStreamStatus) -> Unit
-    ): String? {
+    ): TorrServeResult {
+        var trackedHash = ""
+        var localScope: CoroutineScope? = null
         return try {
+            if (streamSessionGen.get() != myGen) return TorrServeResult.Unavailable
             onStatus(TorrentStreamStatus(stageText = "Подключение к раздаче..."))
             val addPayload = JSONObject().apply {
                 put("action", "add")
@@ -271,15 +403,38 @@ object LimioTorrentStreamer {
                 put("title", title.ifBlank { "LIMIO Stream" })
                 put("save_to_db", false)
             }
-            val addResp = postTorrServeJson(addPayload, timeoutMs = 15_000) ?: return null
-            val hash = addResp.optString("hash").ifBlank { extractInfoHash(enrichedMagnet) }
-            if (hash.isBlank()) return null
-            activeTorrServeHash = hash
+            val addResp = postTorrServeJson(addPayload, timeoutMs = 15_000) ?: return TorrServeResult.Unavailable
+            val hash = addResp.optCleanString("hash").ifBlank { extractInfoHash(enrichedMagnet) }
+            if (hash.isBlank()) return TorrServeResult.Unavailable
+            val genOkHash = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    activeTorrServeHash = hash
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkHash) {
+                val shouldDropHash = synchronized(lifecycleLock) {
+                    !activeTorrServeHash.equals(hash, ignoreCase = true)
+                }
+                if (shouldDropHash) {
+                    runCatching {
+                        postTorrServeJson(
+                            JSONObject().put("action", "drop").put("hash", hash),
+                            timeoutMs = 1_500
+                        )
+                    }
+                }
+                return TorrServeResult.Unavailable
+            }
+            trackedHash = hash
 
             var statsObj = addResp
             var attempts = 0
-            while (statsObj.optJSONArray("file_stats") == null && attempts < 36) {
+            while (statsObj.optJSONArray("file_stats") == null && attempts < 36 && streamSessionGen.get() == myGen) {
                 delay(450)
+                if (streamSessionGen.get() != myGen) return TorrServeResult.Unavailable
                 val getReq = JSONObject().apply {
                     put("action", "get")
                     put("hash", hash)
@@ -301,13 +456,18 @@ object LimioTorrentStreamer {
                 }
                 attempts++
             }
+            if (streamSessionGen.get() != myGen) return TorrServeResult.Unavailable
 
-            val fileStats = statsObj.optJSONArray("file_stats") ?: return null
+            val fileStats = statsObj.optJSONArray("file_stats")
+            if (fileStats == null) {
+                dropTorrServeHashIfGen(hash, myGen)
+                return TorrServeResult.Unavailable
+            }
             val rawCandidates = mutableListOf<Triple<Int, String, Long>>()
             for (i in 0 until fileStats.length()) {
                 val f = fileStats.optJSONObject(i) ?: continue
                 val id = f.optInt("id", i + 1)
-                val path = f.optString("path")
+                val path = f.optCleanString("path")
                 val length = f.optLong("length", 0L)
                 val ext = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
                 val low = path.lowercase(Locale.ROOT)
@@ -315,7 +475,10 @@ object LimioTorrentStreamer {
                     rawCandidates.add(Triple(id, path, length))
                 }
             }
-            if (rawCandidates.isEmpty()) return null
+            if (rawCandidates.isEmpty()) {
+                dropTorrServeHashIfGen(hash, myGen)
+                return TorrServeResult.Unavailable
+            }
 
             val chosenId = selectBestCandidateId(rawCandidates, targetSeason, targetEpisode)
             val allVideoFiles = buildCleanVideoFileList(rawCandidates) { id, path ->
@@ -323,6 +486,7 @@ object LimioTorrentStreamer {
                 "$LOCAL_TORRSERVE_BASE/stream/$fName?link=$hash&index=$id&play"
             }
             if (chosenId == -2) {
+                dropTorrServeHashIfGen(hash, myGen)
                 onStatus(
                     TorrentStreamStatus(
                         stageText = "",
@@ -330,14 +494,26 @@ object LimioTorrentStreamer {
                         error = "В выбранной раздаче только ${rawCandidates.size} сер. — серии $targetEpisode в ней нет. Выберите полную раздачу во вкладке «Торренты» или файл в «Меню → Список файлов»."
                     )
                 )
-                return null
+                return TorrServeResult.EpisodeMissing
             }
             val chosenEntry = allVideoFiles.firstOrNull { it.fileIndex == chosenId } ?: allVideoFiles.first()
 
             // Trigger TorrServe preload buffer & verify actual swarm activity before handing URL to ExoPlayer
             val preloadUrl = chosenEntry.streamUrl.replace("&play", "&preload")
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            serverScope = scope
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + streamerErrHandler)
+            val genOkScope = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    serverScope = scope
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkScope) {
+                runCatching { scope.coroutineContext[Job]?.cancel() }
+                return TorrServeResult.Unavailable
+            }
+            localScope = scope
             scope.launch {
                 runCatching {
                     val conn = (URL(preloadUrl).openConnection() as HttpURLConnection).apply {
@@ -352,7 +528,7 @@ object LimioTorrentStreamer {
 
             var tsReady = false
             var preloadPolls = 0
-            while (preloadPolls < 22) {
+            while (preloadPolls < 22 && streamSessionGen.get() == myGen) {
                 val polled = postTorrServeJson(
                     JSONObject().put("action", "get").put("hash", hash),
                     timeoutMs = 2_000
@@ -382,36 +558,59 @@ object LimioTorrentStreamer {
                 delay(450)
                 preloadPolls++
             }
+            if (streamSessionGen.get() != myGen) {
+                runCatching { scope.coroutineContext[Job]?.cancel() }
+                return TorrServeResult.Unavailable
+            }
             if (!tsReady) {
                 LimioLogger.warn("STREAMER", "TorrServe stalled with 0 preload after 10s (hash=${hash.take(10)}) -> dropping to embedded engine")
-                runCatching { postTorrServeJson(JSONObject().put("action", "drop").put("hash", hash), timeoutMs = 1_200) }
-                activeTorrServeHash = ""
+                dropTorrServeHashIfGen(hash, myGen)
                 runCatching { scope.coroutineContext[Job]?.cancel() }
-                serverScope = null
-                return null
+                synchronized(lifecycleLock) {
+                    if (streamSessionGen.get() == myGen && serverScope === scope) serverScope = null
+                }
+                return TorrServeResult.Unavailable
             }
 
-            monitorJob = scope.launch {
-                while (isActive && activeTorrServeHash == hash) {
-                    val polled = postTorrServeJson(
-                        JSONObject().put("action", "get").put("hash", hash),
-                        timeoutMs = 2_500
-                    )
-                    if (polled != null) {
-                        onStatus(
-                            TorrentStreamStatus(
-                                stageText = "Воспроизведение",
-                                seeds = polled.optInt("connected_seeders", polled.optInt("active_peers", 0)),
-                                peers = polled.optInt("total_peers", 0),
-                                speedKbps = (polled.optDouble("download_speed", 0.0) / 1024.0).toInt(),
-                                selectedFileName = chosenEntry.displayTitle,
-                                readyUrl = chosenEntry.streamUrl,
-                                files = allVideoFiles
-                            )
+            val mJob = scope.launch {
+                try {
+                    while (isActive && streamSessionGen.get() == myGen && activeTorrServeHash == hash) {
+                        val polled = postTorrServeJson(
+                            JSONObject().put("action", "get").put("hash", hash),
+                            timeoutMs = 2_500
                         )
+                        if (polled != null) {
+                            onStatus(
+                                TorrentStreamStatus(
+                                    stageText = "Воспроизведение",
+                                    seeds = polled.optInt("connected_seeders", polled.optInt("active_peers", 0)),
+                                    peers = polled.optInt("total_peers", 0),
+                                    speedKbps = (polled.optDouble("download_speed", 0.0) / 1024.0).toInt(),
+                                    selectedFileName = chosenEntry.displayTitle,
+                                    readyUrl = chosenEntry.streamUrl,
+                                    files = allVideoFiles
+                                )
+                            )
+                        }
+                        delay(2000)
                     }
-                    delay(2000)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
                 }
+            }
+            val genOkMonitor = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    monitorJob = mJob
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkMonitor) {
+                runCatching { mJob.cancel() }
+                runCatching { scope.coroutineContext[Job]?.cancel() }
+                return TorrServeResult.Unavailable
             }
 
             onStatus(
@@ -425,12 +624,26 @@ object LimioTorrentStreamer {
                     files = allVideoFiles
                 )
             )
-            chosenEntry.streamUrl
+            TorrServeResult.Ready(chosenEntry.streamUrl)
         } catch (ce: CancellationException) {
+            dropTorrServeHashIfGen(trackedHash, myGen)
+            localScope?.let { sc ->
+                runCatching { sc.coroutineContext[Job]?.cancel() }
+                synchronized(lifecycleLock) {
+                    if (streamSessionGen.get() == myGen && serverScope === sc) serverScope = null
+                }
+            }
             throw ce
         } catch (t: Throwable) {
             LimioLogger.warn("STREAMER", "TorrServe start error: ${t.message}")
-            null
+            dropTorrServeHashIfGen(trackedHash, myGen)
+            localScope?.let { sc ->
+                runCatching { sc.coroutineContext[Job]?.cancel() }
+                synchronized(lifecycleLock) {
+                    if (streamSessionGen.get() == myGen && serverScope === sc) serverScope = null
+                }
+            }
+            TorrServeResult.Unavailable
         }
     }
 
@@ -452,22 +665,83 @@ object LimioTorrentStreamer {
         }.getOrNull()
     }
 
+    private fun cleanupUnstoredLocalResources(
+        localSrv: ServerSocket?,
+        srvStored: Boolean,
+        localSm: SessionManager?,
+        smStored: Boolean,
+        localScope: CoroutineScope?,
+        scopeStored: Boolean,
+        workDir: File?,
+        dirStored: Boolean,
+        localClientSockets: MutableSet<Socket>? = null
+    ) {
+        if (!scopeStored) {
+            localClientSockets?.toList()?.forEach { c -> runCatching { c.close() } }
+            localClientSockets?.clear()
+        }
+        if (localScope != null && !scopeStored) {
+            runCatching { localScope.coroutineContext[Job]?.cancel() }
+        }
+        if (localSrv != null && !srvStored) {
+            runCatching { localSrv.close() }
+        }
+        val unstoredSm = if (!smStored) localSm else null
+        val unstoredDir = if (!dirStored) workDir else null
+        if (unstoredSm != null || unstoredDir != null) {
+            val dirCanon = runCatching { unstoredDir?.canonicalPath }.getOrNull()
+            Thread {
+                try {
+                    runCatching { unstoredSm?.stop() }
+                    runCatching { unstoredDir?.deleteRecursively() }
+                } finally {
+                    if (dirCanon != null) activeOrStoppingDirs.remove(dirCanon)
+                }
+            }.start()
+        }
+    }
+
     private suspend fun startViaEmbeddedEngine(
         context: Context,
         enrichedMagnet: String,
         targetSeason: Int,
         targetEpisode: Int,
+        myGen: Long,
+        episodeMissingOut: AtomicBoolean = AtomicBoolean(false),
         onStatus: (TorrentStreamStatus) -> Unit
     ): String? {
         // Unique per-session workDir prevents async stopStream() cleanup of a previous torrent
         // from ever deleting an active new torrent session's downloaded pieces!
         val rootBufDir = File(context.cacheDir, "limio_torrent_buf").apply { mkdirs() }
+        purgeOrphanSessionDirs(rootBufDir)
         val workDir = File(rootBufDir, "s_${System.nanoTime()}").apply { mkdirs() }
-        bufferDir = workDir
+        runCatching { activeOrStoppingDirs.add(workDir.canonicalPath) }
         val dhtFile = File(context.cacheDir, DHT_STATE_FILE_NAME)
-        dhtStateFileRef = dhtFile
-        lastMainPieceIndex = -1
-        activeMainReaderGen.incrementAndGet()
+
+        var localSm: SessionManager? = null
+        var localSrv: ServerSocket? = null
+        var localScope: CoroutineScope? = null
+        var smStored = false
+        var srvStored = false
+        var scopeStored = false
+        var dirStored = false
+
+        val genOkDir = synchronized(lifecycleLock) {
+            if (streamSessionGen.get() == myGen) {
+                bufferDir = workDir
+                dhtStateFileRef = dhtFile
+                lastMainPieceIndex = -1
+                activeMainReaderGen.incrementAndGet()
+                dirStored = true
+                true
+            } else {
+                false
+            }
+        }
+        if (!genOkDir) {
+            cleanupUnstoredLocalResources(null, false, null, false, null, false, workDir, false)
+            return null
+        }
 
         return try {
             onStatus(TorrentStreamStatus(stageText = "Запуск торрент-движка..."))
@@ -528,9 +802,27 @@ object LimioTorrentStreamer {
                 runCatching { sessionParams.setPosixDiskIO() }
             }
 
+            currentCoroutineContext().ensureActive()
+            if (streamSessionGen.get() != myGen) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
             val sm = SessionManager(false)
+            localSm = sm
             sm.start(sessionParams)
-            sessionManager = sm
+            val genOkSm = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    sessionManager = sm
+                    smStored = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkSm) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
 
             // Single-stage live magnet join (DEFAULT_DONT_DOWNLOAD | SEQUENTIAL_DOWNLOAD):
             // Peers connected during metadata exchange STAY CONNECTED immediately for streaming with ZERO re-announce penalty!
@@ -542,7 +834,8 @@ object LimioTorrentStreamer {
             }
             if (targetSha1 == null) {
                 onStatus(TorrentStreamStatus(stageText = "", error = "Повреждённая magnet-ссылка раздачи."))
-                stopStream()
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                stopStreamIfGen(myGen)
                 return null
             }
 
@@ -551,7 +844,7 @@ object LimioTorrentStreamer {
 
             var handle: TorrentHandle? = null
             var findLoops = 0
-            while (handle == null && findLoops < 45) {
+            while (handle == null && findLoops < 45 && streamSessionGen.get() == myGen) {
                 val found = runCatching { sm.find(targetSha1) }.getOrNull()
                 if (found != null && found.isValid) {
                     handle = found
@@ -560,16 +853,32 @@ object LimioTorrentStreamer {
                 delay(100)
                 findLoops++
             }
-            if (handle == null) {
-                onStatus(TorrentStreamStatus(stageText = "", error = "Не удалось добавить раздачу. Пробуем соседний вариант."))
-                stopStream()
+            if (streamSessionGen.get() != myGen) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
                 return null
             }
-            activeHandle = handle
+            if (handle == null) {
+                onStatus(TorrentStreamStatus(stageText = "", error = "Не удалось добавить раздачу. Пробуем соседний вариант."))
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                stopStreamIfGen(myGen)
+                return null
+            }
+            val genOkHandle = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    activeHandle = handle
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkHandle) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
             runCatching { handle.resume() }
 
             var metaLoops = 0
-            while (!handle.status().hasMetadata() && metaLoops < 68) {
+            while (!handle.status().hasMetadata() && metaLoops < 68 && streamSessionGen.get() == myGen) {
                 val st = handle.status()
                 val dhtCount = runCatching { sm.dhtNodes() }.getOrDefault(0L)
                 if (metaLoops == 11 || metaLoops == 28 || metaLoops == 46) {
@@ -595,6 +904,10 @@ object LimioTorrentStreamer {
                 delay(350)
                 metaLoops++
             }
+            if (streamSessionGen.get() != myGen) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
 
             val ti = if (handle.status().hasMetadata()) runCatching { handle.torrentFile() }.getOrNull() else null
             if (ti == null) {
@@ -604,10 +917,22 @@ object LimioTorrentStreamer {
                     "Magnet metadata timeout (24s) peers=${st?.numPeers() ?: 0} dht=${runCatching { sm.dhtNodes() }.getOrDefault(0)} for ${enrichedMagnet.take(80)}"
                 )
                 onStatus(TorrentStreamStatus(stageText = "", error = "Раздача долго не отвечает (0 метаданных). Переключаемся или выберите соседнюю раздачу."))
-                stopStream()
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                stopStreamIfGen(myGen)
                 return null
             }
-            activeInfo = ti
+            val genOkInfo = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    activeInfo = ti
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkInfo) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
 
             val fs = ti.files()
             val rawCandidates = mutableListOf<Triple<Int, String, Long>>()
@@ -624,21 +949,35 @@ object LimioTorrentStreamer {
 
             val chosenIdx = selectBestCandidateId(rawCandidates, targetSeason, targetEpisode)
             if (chosenIdx == -2) {
+                episodeMissingOut.set(true)
                 onStatus(
                     TorrentStreamStatus(
                         stageText = "",
                         error = "В выбранной раздаче только ${rawCandidates.size} сер. — серии $targetEpisode в ней нет. Откройте полную раздачу во вкладке «Торренты»."
                     )
                 )
-                stopStream()
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                stopStreamIfGen(myGen)
                 return null
             }
             if (chosenIdx < 0) {
                 onStatus(TorrentStreamStatus(stageText = "", error = "В этой раздаче не найден видеофайл нужной серии."))
-                stopStream()
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                stopStreamIfGen(myGen)
                 return null
             }
-            selectedFileIndex = chosenIdx
+            val genOkIdx = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    selectedFileIndex = chosenIdx
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkIdx) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
 
             val filePriorities = Priority.array(Priority.IGNORE, ti.numFiles())
             filePriorities[chosenIdx] = Priority.TOP_PRIORITY
@@ -649,21 +988,60 @@ object LimioTorrentStreamer {
 
             prioritizeHeaderAndTail(ti, handle, chosenIdx, fileSize)
 
+            currentCoroutineContext().ensureActive()
+            if (streamSessionGen.get() != myGen) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
             val srv = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-            serverSocket = srv
+            localSrv = srv
+            val token = java.util.UUID.randomUUID().toString().replace("-", "")
+            val genOkSrv = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    serverSocket = srv
+                    streamToken = token
+                    srvStored = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkSrv) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
             val localPort = srv.localPort
 
             val allVideoFiles = buildCleanVideoFileList(rawCandidates) { idx, p ->
                 val ext = p.substringAfterLast('.', "mkv").lowercase(Locale.ROOT)
-                "http://127.0.0.1:$localPort/file/$idx/stream.$ext"
+                "http://127.0.0.1:$localPort/file/$idx/$token/stream.$ext"
             }
 
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            serverScope = scope
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + streamerErrHandler)
+            val sessionClients: MutableSet<Socket> = Collections.newSetFromMap(ConcurrentHashMap())
+            localScope = scope
+            val genOkScope = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    serverScope = scope
+                    activeClientSockets = sessionClients
+                    scopeStored = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkScope) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored, sessionClients)
+                return null
+            }
             scope.launch {
-                while (isActive && !srv.isClosed) {
+                while (isActive && !srv.isClosed && streamSessionGen.get() == myGen) {
                     val client = runCatching { srv.accept() }.getOrNull() ?: break
-                    launch { handleHttpClient(client, workDir, ti, handle) }
+                    if (streamSessionGen.get() != myGen || !isActive) {
+                        runCatching { client.close() }
+                        break
+                    }
+                    launch { handleHttpClient(client, workDir, ti, handle, myGen, token, sessionClients) }
                 }
             }
 
@@ -674,7 +1052,7 @@ object LimioTorrentStreamer {
             } else -1
 
             var waitedLoops = 0
-            while (!handle.havePiece(firstPiece) && waitedLoops < 62) {
+            while (!handle.havePiece(firstPiece) && waitedLoops < 62 && streamSessionGen.get() == myGen) {
                 val st = handle.status()
                 if (waitedLoops == 17 || waitedLoops == 37) {
                     if (st.downloadPayloadRate() <= 0) {
@@ -695,6 +1073,10 @@ object LimioTorrentStreamer {
                 delay(350)
                 waitedLoops++
             }
+            if (streamSessionGen.get() != myGen) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
 
             // NEVER hand ExoPlayer a dead 0-byte localhost URL when firstPiece never arrived!
             if (!handle.havePiece(firstPiece)) {
@@ -711,40 +1093,63 @@ object LimioTorrentStreamer {
                         error = "Раздача не отдаёт видеопоток (сидов: ${st?.numSeeds() ?: 0}, пиров: ${st?.numPeers() ?: 0}). Выберите другую раздачу."
                     )
                 )
-                stopStream()
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                stopStreamIfGen(myGen)
                 return null
             }
 
             // Give MKV Cues / MP4 moov tail piece up to 2.4s bonus when header loaded quickly so ExoPlayer opens instantaneously
             if (tailLastPiece >= 0 && !handle.havePiece(tailLastPiece) && waitedLoops < 20) {
                 var tailLoops = 0
-                while (!handle.havePiece(tailLastPiece) && tailLoops < 8) {
+                while (!handle.havePiece(tailLastPiece) && tailLoops < 8 && streamSessionGen.get() == myGen) {
                     delay(300)
                     tailLoops++
                 }
             }
+            if (streamSessionGen.get() != myGen) {
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
+            }
             runCatching { handle.flushCache() }
 
             val ext = fileName.substringAfterLast('.', "mkv").lowercase(Locale.ROOT)
-            val streamUrl = "http://127.0.0.1:$localPort/file/$chosenIdx/stream.$ext"
+            val streamUrl = "http://127.0.0.1:$localPort/file/$chosenIdx/$token/stream.$ext"
 
-            monitorJob = scope.launch {
-                while (isActive) {
-                    val h = activeHandle ?: break
-                    val st = h.status()
-                    onStatus(
-                        TorrentStreamStatus(
-                            stageText = "Воспроизведение",
-                            seeds = st.numSeeds(),
-                            peers = st.numPeers(),
-                            speedKbps = st.downloadPayloadRate() / 1024,
-                            selectedFileName = fileName,
-                            readyUrl = streamUrl,
-                            files = allVideoFiles
+            val mJob = scope.launch {
+                try {
+                    while (isActive && streamSessionGen.get() == myGen) {
+                        val h = activeHandle ?: break
+                        val st = runCatching { h.takeIf { it.isValid }?.status() }.getOrNull() ?: break
+                        onStatus(
+                            TorrentStreamStatus(
+                                stageText = "Воспроизведение",
+                                seeds = st.numSeeds(),
+                                peers = st.numPeers(),
+                                speedKbps = st.downloadPayloadRate() / 1024,
+                                selectedFileName = fileName,
+                                readyUrl = streamUrl,
+                                files = allVideoFiles
+                            )
                         )
-                    )
-                    delay(1500)
+                        delay(1500)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
                 }
+            }
+            val genOkMonitor = synchronized(lifecycleLock) {
+                if (streamSessionGen.get() == myGen) {
+                    monitorJob = mJob
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!genOkMonitor) {
+                runCatching { mJob.cancel() }
+                cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+                return null
             }
 
             val readyStatus = handle.status()
@@ -761,63 +1166,231 @@ object LimioTorrentStreamer {
             )
             streamUrl
         } catch (ce: CancellationException) {
-            stopStream()
+            cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+            stopStreamIfGen(myGen)
             throw ce
         } catch (t: Throwable) {
             LimioLogger.error("STREAMER", "Streamer failure", t)
             onStatus(TorrentStreamStatus(stageText = "", error = "Не удалось запустить выбранную раздачу. Попробуйте соседний вариант."))
-            stopStream()
+            cleanupUnstoredLocalResources(localSrv, srvStored, localSm, smStored, localScope, scopeStored, workDir, dirStored)
+            stopStreamIfGen(myGen)
             null
         }
     }
 
-    fun stopStream() {
-        runCatching { monitorJob?.cancel() }
-        monitorJob = null
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        runCatching { serverScope?.coroutineContext?.get(Job)?.cancel() }
-        serverScope = null
-        activeHandle = null
-        activeInfo = null
-        selectedFileIndex = -1
-
-        val tsHash = activeTorrServeHash
-        activeTorrServeHash = ""
-        if (tsHash.isNotBlank()) {
-            Thread {
-                runCatching {
-                    postTorrServeJson(JSONObject().put("action", "drop").put("hash", tsHash), timeoutMs = 1_500)
+    fun purgeOrphanBuffersOnStartup(context: Context) {
+        Thread({
+            runCatching {
+                val rootBufDir = File(context.cacheDir, "limio_torrent_buf")
+                if (rootBufDir.exists()) {
+                    purgeOrphanSessionDirs(rootBufDir)
                 }
-            }.start()
+            }
+        }, "limio-torrent-orphan-clean").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+            start()
+        }
+    }
+
+    private fun purgeOrphanSessionDirs(rootBufDir: File) {
+        val children = rootBufDir.listFiles() ?: return
+        for (child in children) {
+            val canon = runCatching { child.canonicalPath }.getOrNull() ?: continue
+            if (canon !in activeOrStoppingDirs) {
+                runCatching { child.deleteRecursively() }
+            }
+        }
+    }
+
+    private fun beginNewStreamSession(incomingHash: String, allowKeepSameTorrServe: Boolean): Long {
+        val myGen: Long
+        val mon: Job?
+        val sock: ServerSocket?
+        val scope: CoroutineScope?
+        val clientSockets: MutableSet<Socket>?
+        val oldTsHash: String
+        val sm: SessionManager?
+        val dirToClean: File?
+        val dhtFile: File?
+        synchronized(lifecycleLock) {
+            myGen = streamSessionGen.incrementAndGet()
+            mon = monitorJob
+            monitorJob = null
+            sock = serverSocket
+            serverSocket = null
+            streamToken = ""
+            scope = serverScope
+            serverScope = null
+            clientSockets = activeClientSockets
+            activeClientSockets = null
+            activeHandle = null
+            activeInfo = null
+            selectedFileIndex = -1
+            val keepSameTs = allowKeepSameTorrServe &&
+                incomingHash.isNotBlank() &&
+                activeTorrServeHash.equals(incomingHash, ignoreCase = true)
+            if (activeTorrServeHash.isNotBlank() && !keepSameTs) {
+                oldTsHash = activeTorrServeHash
+                activeTorrServeHash = ""
+            } else {
+                oldTsHash = ""
+            }
+            sm = sessionManager
+            sessionManager = null
+            dirToClean = bufferDir
+            bufferDir = null
+            dhtFile = dhtStateFileRef
+            activeMainReaderGen.incrementAndGet()
+            lastMainPieceIndex = -1
+        }
+        teardownCapturedResources(
+            mon = mon,
+            sock = sock,
+            scope = scope,
+            clientSockets = clientSockets,
+            tsHash = oldTsHash,
+            syncDropTorrServe = true,
+            sm = sm,
+            dirToClean = dirToClean,
+            dhtFile = dhtFile
+        )
+        return myGen
+    }
+
+    fun stopStream() {
+        stopStreamInternal(expectedGen = null)
+    }
+
+    private fun stopStreamIfGen(myGen: Long) {
+        stopStreamInternal(expectedGen = myGen)
+    }
+
+    private fun stopStreamInternal(expectedGen: Long?) {
+        val mon: Job?
+        val sock: ServerSocket?
+        val scope: CoroutineScope?
+        val clientSockets: MutableSet<Socket>?
+        val tsHash: String
+        val sm: SessionManager?
+        val dirToClean: File?
+        val dhtFile: File?
+        synchronized(lifecycleLock) {
+            if (expectedGen != null && streamSessionGen.get() != expectedGen) return
+            streamSessionGen.incrementAndGet()
+            mon = monitorJob
+            monitorJob = null
+            sock = serverSocket
+            serverSocket = null
+            streamToken = ""
+            scope = serverScope
+            serverScope = null
+            clientSockets = activeClientSockets
+            activeClientSockets = null
+            activeHandle = null
+            activeInfo = null
+            selectedFileIndex = -1
+            tsHash = activeTorrServeHash
+            activeTorrServeHash = ""
+            sm = sessionManager
+            sessionManager = null
+            dirToClean = bufferDir
+            bufferDir = null
+            dhtFile = dhtStateFileRef
+            activeMainReaderGen.incrementAndGet()
+            lastMainPieceIndex = -1
+        }
+        teardownCapturedResources(
+            mon = mon,
+            sock = sock,
+            scope = scope,
+            clientSockets = clientSockets,
+            tsHash = tsHash,
+            syncDropTorrServe = false,
+            sm = sm,
+            dirToClean = dirToClean,
+            dhtFile = dhtFile
+        )
+    }
+
+    private fun teardownCapturedResources(
+        mon: Job?,
+        sock: ServerSocket?,
+        scope: CoroutineScope?,
+        clientSockets: MutableSet<Socket>?,
+        tsHash: String,
+        syncDropTorrServe: Boolean,
+        sm: SessionManager?,
+        dirToClean: File?,
+        dhtFile: File?
+    ) {
+        runCatching { mon?.cancel() }
+        runCatching { sock?.close() }
+        clientSockets?.toList()?.forEach { c -> runCatching { c.close() } }
+        clientSockets?.clear()
+        val scopeJob = scope?.coroutineContext?.get(Job)
+        runCatching { scopeJob?.cancel() }
+
+        if (tsHash.isNotBlank()) {
+            if (syncDropTorrServe) {
+                runCatching {
+                    postTorrServeJson(JSONObject().put("action", "drop").put("hash", tsHash), timeoutMs = 1_200)
+                }
+            } else {
+                Thread {
+                    runCatching {
+                        postTorrServeJson(JSONObject().put("action", "drop").put("hash", tsHash), timeoutMs = 1_500)
+                    }
+                }.start()
+            }
         }
 
-        val sm = sessionManager
-        sessionManager = null
-        val dirToClean = bufferDir
-        bufferDir = null
-        val dhtFile = dhtStateFileRef
-        activeMainReaderGen.incrementAndGet()
-        lastMainPieceIndex = -1
+        val dirCanon = runCatching { dirToClean?.canonicalPath }.getOrNull()
         if (sm != null) {
             Thread {
-                if (dhtFile != null) {
+                try {
                     runCatching {
-                        if (sm.dhtNodes() >= 15L) {
-                            val stateBytes = sm.saveState()
-                            if (stateBytes != null && stateBytes.size in 32..512_000) {
-                                val tmp = File(dhtFile.parentFile, "${dhtFile.name}.tmp")
-                                tmp.writeBytes(stateBytes)
-                                tmp.renameTo(dhtFile)
+                        runBlocking {
+                            withTimeoutOrNull(1_500L) {
+                                mon?.join()
+                                scopeJob?.join()
                             }
                         }
                     }
+                    if (dhtFile != null) {
+                        runCatching {
+                            if (sm.dhtNodes() >= 15L) {
+                                val stateBytes = sm.saveState()
+                                if (stateBytes != null && stateBytes.size in 32..512_000) {
+                                    val tmp = File(dhtFile.parentFile, "${dhtFile.name}.tmp")
+                                    tmp.writeBytes(stateBytes)
+                                    tmp.renameTo(dhtFile)
+                                }
+                            }
+                        }
+                    }
+                    runCatching { sm.stop() }
+                    runCatching { dirToClean?.deleteRecursively() }
+                } finally {
+                    if (dirCanon != null) activeOrStoppingDirs.remove(dirCanon)
                 }
-                runCatching { sm.stop() }
-                runCatching { dirToClean?.deleteRecursively() }
             }.start()
-        } else {
-            runCatching { dirToClean?.deleteRecursively() }
+        } else if (dirToClean != null) {
+            Thread {
+                try {
+                    runCatching {
+                        runBlocking {
+                            withTimeoutOrNull(1_500L) {
+                                mon?.join()
+                                scopeJob?.join()
+                            }
+                        }
+                    }
+                    runCatching { dirToClean.deleteRecursively() }
+                } finally {
+                    if (dirCanon != null) activeOrStoppingDirs.remove(dirCanon)
+                }
+            }.start()
         }
     }
 
@@ -847,181 +1420,325 @@ object LimioTorrentStreamer {
         }
     }
 
+    /**
+     * Strictly byte-bounded HTTP header line reader: stops reading at [maxBytes] BEFORE allocating
+     * strings on the heap, so an untrusted local socket client can never trigger OOM via newline-less spam.
+     */
+    internal fun readBoundedHttpLine(input: InputStream, maxBytes: Int = 4096): String? {
+        val buf = ByteArrayOutputStream(min(maxBytes, 256))
+        var sawAny = false
+        while (buf.size() < maxBytes) {
+            val b = input.read()
+            if (b == -1) {
+                return if (sawAny) buf.toString(Charsets.ISO_8859_1.name()) else null
+            }
+            sawAny = true
+            if (b == '\n'.code) break
+            if (b != '\r'.code) {
+                buf.write(b)
+            }
+        }
+        return buf.toString(Charsets.ISO_8859_1.name())
+    }
+
+    internal sealed interface HttpByteRange {
+        data class Full(val startByte: Long, val endByte: Long) : HttpByteRange
+        data class Partial(val startByte: Long, val endByte: Long) : HttpByteRange
+        data object Unsatisfiable : HttpByteRange
+    }
+
+    internal fun parseHttpByteRange(rangeHeader: String, totalSize: Long): HttpByteRange {
+        if (totalSize <= 0L) return HttpByteRange.Unsatisfiable
+        val trimmed = rangeHeader.trim()
+        if (!trimmed.startsWith("bytes=", ignoreCase = true)) {
+            return HttpByteRange.Full(startByte = 0L, endByte = totalSize - 1L)
+        }
+        val spec = trimmed.drop(6).substringBefore(',').trim()
+        if (!spec.contains('-')) return HttpByteRange.Unsatisfiable
+        val sPart = spec.substringBefore('-').trim()
+        val ePart = spec.substringAfter('-', "").trim()
+        if (sPart.isEmpty()) {
+            if (ePart.isEmpty()) return HttpByteRange.Unsatisfiable
+            val suffixLen = ePart.toLongOrNull() ?: return HttpByteRange.Unsatisfiable
+            if (suffixLen <= 0L) return HttpByteRange.Unsatisfiable
+            return HttpByteRange.Partial(
+                startByte = (totalSize - suffixLen).coerceAtLeast(0L),
+                endByte = totalSize - 1L
+            )
+        }
+        val parsedStart = sPart.toLongOrNull() ?: return HttpByteRange.Unsatisfiable
+        if (parsedStart < 0L || parsedStart >= totalSize) return HttpByteRange.Unsatisfiable
+        if (ePart.isEmpty()) {
+            return HttpByteRange.Partial(startByte = parsedStart, endByte = totalSize - 1L)
+        }
+        val parsedEnd = ePart.toLongOrNull() ?: return HttpByteRange.Unsatisfiable
+        if (parsedEnd < parsedStart) return HttpByteRange.Unsatisfiable
+        return HttpByteRange.Partial(
+            startByte = parsedStart,
+            endByte = parsedEnd.coerceAtMost(totalSize - 1L)
+        )
+    }
+
     private suspend fun handleHttpClient(
         socket: Socket,
         saveRoot: File,
         ti: TorrentInfo,
-        handle: TorrentHandle
+        handle: TorrentHandle,
+        myGen: Long,
+        expectedToken: String,
+        sessionClients: MutableSet<Socket>
     ) {
-        socket.use { sock ->
-            sock.soTimeout = 35_000
-            runCatching { sock.tcpNoDelay = true }
-            val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
-            val reqLine = reader.readLine() ?: return
-            val isHead = reqLine.startsWith("HEAD", ignoreCase = true)
-            val reqPath = reqLine.substringAfter(' ').substringBefore(' ')
-            val pathFileIdx = Regex("""/file/(\d+)/""").find(reqPath)?.groupValues?.get(1)?.toIntOrNull()
-            val fileIndex = if (pathFileIdx != null && pathFileIdx in 0 until ti.numFiles()) {
-                if (pathFileIdx != selectedFileIndex) switchEmbeddedFilePriority(pathFileIdx)
-                pathFileIdx
-            } else {
-                selectedFileIndex.coerceAtLeast(0)
+        if (streamSessionGen.get() != myGen || !currentCoroutineContext().isActive) {
+            runCatching { socket.close() }
+            return
+        }
+        sessionClients.add(socket)
+        try {
+            if (streamSessionGen.get() != myGen || !currentCoroutineContext().isActive) {
+                runCatching { socket.close() }
+                return
             }
-
-            var rangeHeader = ""
-            while (true) {
-                val h = reader.readLine() ?: break
-                if (h.isEmpty()) break
-                if (h.startsWith("Range:", ignoreCase = true)) {
-                    rangeHeader = h.substringAfter(':').trim()
-                }
-            }
-
-            val fs = ti.files()
-            val totalSize = fs.fileSize(fileIndex)
-            val relPath = fs.filePath(fileIndex)
-            val targetFile = File(saveRoot, relPath)
-            val mime = guessMime(fs.fileName(fileIndex))
-
-            var startByte = 0L
-            var endByte = totalSize - 1L
-            val isPartial = rangeHeader.startsWith("bytes=", ignoreCase = true)
-            if (isPartial) {
-                val spec = rangeHeader.substringAfter("bytes=").substringBefore(',')
-                val sPart = spec.substringBefore('-').trim()
-                val ePart = spec.substringAfter('-', "").trim()
-                startByte = sPart.toLongOrNull()?.coerceIn(0L, totalSize - 1L) ?: 0L
-                if (ePart.isNotEmpty()) {
-                    endByte = ePart.toLongOrNull()?.coerceIn(startByte, totalSize - 1L) ?: (totalSize - 1L)
-                }
-            }
-
-            val contentLength = (endByte - startByte) + 1L
-            val out: OutputStream = sock.getOutputStream()
-            val statusHeader = if (isPartial) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
-            val headers = buildString {
-                append("$statusHeader\r\n")
-                append("Content-Type: $mime\r\n")
-                append("Accept-Ranges: bytes\r\n")
-                if (isPartial) {
-                    append("Content-Range: bytes $startByte-$endByte/$totalSize\r\n")
-                }
-                append("Content-Length: $contentLength\r\n")
-                append("Connection: close\r\n\r\n")
-            }
-            out.write(headers.toByteArray(Charsets.US_ASCII))
-            out.flush()
-            if (isHead) return
-
-            val pieceLen = ti.pieceLength().coerceAtLeast(32 * 1024)
-            val startPiece = ti.mapFile(fileIndex, startByte, 1).piece()
-            val isSmallTailOrHeaderProbe = contentLength <= 4L * 1024 * 1024 || startByte >= (totalSize - 8L * 1024 * 1024).coerceAtLeast(0L)
-            val myMainGen = if (!isSmallTailOrHeaderProbe) {
-                val gen = activeMainReaderGen.incrementAndGet()
-                val prevMain = lastMainPieceIndex
-                if (prevMain >= 0 && abs(startPiece - prevMain) > 12) {
-                    runCatching { handle.clearPieceDeadlines() }
-                }
-                lastMainPieceIndex = startPiece
-                gen
-            } else {
-                -1L
-            }
-
-            val buf = ByteArray(64 * 1024)
-            var pos = startByte
-            var lastScheduledWindowPiece = -1
-            var openRaf: RandomAccessFile? = null
-
-            try {
-                while (pos <= endByte && activeHandle != null) {
-                    if (myMainGen > 0L && activeMainReaderGen.get() != myMainGen) {
-                        return
-                    }
-                    val toRead = min(buf.size.toLong(), (endByte - pos) + 1L).toInt()
-                    val firstPiece = ti.mapFile(fileIndex, pos, 1).piece()
-                    val secondPiece = ti.mapFile(fileIndex, pos + toRead - 1, 1).piece()
-
-                    if (firstPiece != lastScheduledWindowPiece) {
-                        lastScheduledWindowPiece = firstPiece
-                        if (myMainGen > 0L) lastMainPieceIndex = firstPiece
-                        val windowBytes = if (isSmallTailOrHeaderProbe) 4L * 1024 * 1024 else 20L * 1024 * 1024
-                        val windowCount = (windowBytes / pieceLen).toInt().coerceIn(3, 36)
-                        for (w in 0 until windowCount) {
-                            val wp = firstPiece + w
-                            if (wp >= ti.numPieces()) break
-                            if (!handle.havePiece(wp)) {
-                                handle.piecePriority(wp, Priority.TOP_PRIORITY)
-                                handle.setPieceDeadline(wp, w * 130)
-                            }
+            socket.use { sock ->
+                sock.soTimeout = 35_000
+                runCatching { sock.tcpNoDelay = true }
+                val input = BufferedInputStream(sock.getInputStream(), 8 * 1024)
+                val reqLine = readBoundedHttpLine(input, maxBytes = 2048) ?: return
+                if (streamSessionGen.get() != myGen) return
+                val isHead = reqLine.startsWith("HEAD", ignoreCase = true)
+                val reqPath = reqLine.substringAfter(' ').substringBefore(' ')
+                if (expectedToken.isEmpty() || !reqPath.contains("/$expectedToken/")) {
+                    runCatching {
+                        sock.getOutputStream().apply {
+                            write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            flush()
                         }
                     }
+                    return
+                }
+                val pathFileIdx = Regex("""/file/(\d+)/""").find(reqPath)?.groupValues?.get(1)?.toIntOrNull()
+                if (streamSessionGen.get() != myGen) return
+                val fileIndex = if (pathFileIdx != null && pathFileIdx in 0 until ti.numFiles()) {
+                    if (pathFileIdx != selectedFileIndex) switchEmbeddedFilePriority(pathFileIdx, expectedGen = myGen)
+                    pathFileIdx
+                } else {
+                    selectedFileIndex.coerceAtLeast(0)
+                }
 
-                    // CRITICAL libtorrent streaming rule: set time-critical deadline ONCE on entry
-                    // (and refresh at most every ~4s), NEVER every 80ms — resetting every 80ms wipes
-                    // libtorrent's adaptive slow-peer timeout and stops double-requesting from faster peers!
-                    var waitCycles = 0
-                    while ((!handle.havePiece(firstPiece) || !handle.havePiece(secondPiece)) && activeHandle != null) {
+                var rangeHeader = ""
+                var headerCount = 0
+                while (headerCount++ < 100 && streamSessionGen.get() == myGen) {
+                    val h = readBoundedHttpLine(input, maxBytes = 4096) ?: break
+                    if (h.isEmpty()) break
+                    if (h.startsWith("Range:", ignoreCase = true)) {
+                        rangeHeader = h.substringAfter(':').trim()
+                    }
+                }
+                if (streamSessionGen.get() != myGen) return
+
+                val fs = ti.files()
+                val totalSize = fs.fileSize(fileIndex)
+                val relPath = fs.filePath(fileIndex)
+                val targetFile = File(saveRoot, relPath)
+                val insideRoot = runCatching {
+                    targetFile.canonicalPath.startsWith(saveRoot.canonicalPath + File.separator)
+                }.getOrDefault(false)
+                if (!insideRoot) {
+                    runCatching {
+                        sock.getOutputStream().apply {
+                            write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            flush()
+                        }
+                    }
+                    return
+                }
+                if (totalSize <= 0L) {
+                    runCatching {
+                        sock.getOutputStream().apply {
+                            write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            flush()
+                        }
+                    }
+                    return
+                }
+                val mime = guessMime(fs.fileName(fileIndex))
+
+                val parsedRange = parseHttpByteRange(rangeHeader, totalSize)
+                val isPartial: Boolean
+                val startByte: Long
+                val endByte: Long
+                when (parsedRange) {
+                    is HttpByteRange.Full -> {
+                        isPartial = false
+                        startByte = parsedRange.startByte
+                        endByte = parsedRange.endByte
+                    }
+                    is HttpByteRange.Partial -> {
+                        isPartial = true
+                        startByte = parsedRange.startByte
+                        endByte = parsedRange.endByte
+                    }
+                    HttpByteRange.Unsatisfiable -> {
+                        runCatching {
+                            sock.getOutputStream().apply {
+                                write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$totalSize\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                                flush()
+                            }
+                        }
+                        return
+                    }
+                }
+
+                val contentLength = (endByte - startByte) + 1L
+                val out: OutputStream = sock.getOutputStream()
+                val statusHeader = if (isPartial) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
+                val headers = buildString {
+                    append("$statusHeader\r\n")
+                    append("Content-Type: $mime\r\n")
+                    append("Accept-Ranges: bytes\r\n")
+                    if (isPartial) {
+                        append("Content-Range: bytes $startByte-$endByte/$totalSize\r\n")
+                    }
+                    append("Content-Length: $contentLength\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(headers.toByteArray(Charsets.US_ASCII))
+                out.flush()
+                if (isHead || streamSessionGen.get() != myGen) return
+
+                val pieceLen = ti.pieceLength().coerceAtLeast(32 * 1024)
+                val startPiece = ti.mapFile(fileIndex, startByte, 1).piece()
+                val isSmallTailOrHeaderProbe = contentLength <= 4L * 1024 * 1024 || startByte >= (totalSize - 8L * 1024 * 1024).coerceAtLeast(0L)
+                val myMainGen = if (!isSmallTailOrHeaderProbe) {
+                    val gen = activeMainReaderGen.incrementAndGet()
+                    val prevMain = lastMainPieceIndex
+                    if (prevMain >= 0 && abs(startPiece - prevMain) > 12) {
+                        runCatching { handle.clearPieceDeadlines() }
+                    }
+                    lastMainPieceIndex = startPiece
+                    gen
+                } else {
+                    -1L
+                }
+
+                val buf = ByteArray(64 * 1024)
+                var pos = startByte
+                var lastScheduledWindowPiece = -1
+                var openRaf: RandomAccessFile? = null
+                var diskFailRetries = 0
+
+                try {
+                    while (pos <= endByte && streamSessionGen.get() == myGen && currentCoroutineContext().isActive) {
                         if (myMainGen > 0L && activeMainReaderGen.get() != myMainGen) {
                             return
                         }
-                        if (shouldRefreshStalledDeadline(waitCycles)) {
-                            if (!handle.havePiece(firstPiece)) {
-                                handle.piecePriority(firstPiece, Priority.TOP_PRIORITY)
-                                handle.setPieceDeadline(firstPiece, 0)
-                            }
-                            if (secondPiece != firstPiece && !handle.havePiece(secondPiece)) {
-                                handle.piecePriority(secondPiece, Priority.TOP_PRIORITY)
-                                handle.setPieceDeadline(secondPiece, 60)
-                            }
-                            if (waitCycles > 0 && handle.status().numPeers() < 3) {
-                                runCatching { handle.forceReannounce(0, -1, TorrentHandle.IGNORE_MIN_INTERVAL) }
-                                runCatching { handle.forceDHTAnnounce() }
+                        if (streamSessionGen.get() != myGen) return
+                        val toRead = min(buf.size.toLong(), (endByte - pos) + 1L).toInt()
+                        val firstPiece = ti.mapFile(fileIndex, pos, 1).piece()
+                        val secondPiece = ti.mapFile(fileIndex, pos + toRead - 1, 1).piece()
+
+                        if (firstPiece != lastScheduledWindowPiece) {
+                            lastScheduledWindowPiece = firstPiece
+                            if (myMainGen > 0L) lastMainPieceIndex = firstPiece
+                            val windowBytes = if (isSmallTailOrHeaderProbe) 4L * 1024 * 1024 else 20L * 1024 * 1024
+                            val windowCount = (windowBytes / pieceLen).toInt().coerceIn(3, 36)
+                            for (w in 0 until windowCount) {
+                                if (streamSessionGen.get() != myGen) return
+                                val wp = firstPiece + w
+                                if (wp >= ti.numPieces()) break
+                                if (!handle.havePiece(wp)) {
+                                    handle.piecePriority(wp, Priority.TOP_PRIORITY)
+                                    handle.setPieceDeadline(wp, w * 130)
+                                }
                             }
                         }
-                        delay(80)
-                        waitCycles++
-                        if (waitCycles > 340) return
-                    }
 
-                    if (!targetFile.exists()) {
-                        runCatching { handle.flushCache() }
-                        delay(50)
-                        continue
-                    }
+                        // CRITICAL libtorrent streaming rule: set time-critical deadline ONCE on entry
+                        // (and refresh at most every ~4s), NEVER every 80ms — resetting every 80ms wipes
+                        // libtorrent's adaptive slow-peer timeout and stops double-requesting from faster peers!
+                        var waitCycles = 0
+                        while (streamSessionGen.get() == myGen &&
+                            currentCoroutineContext().isActive &&
+                            (!handle.havePiece(firstPiece) || !handle.havePiece(secondPiece))
+                        ) {
+                            if (myMainGen > 0L && activeMainReaderGen.get() != myMainGen) {
+                                return
+                            }
+                            if (shouldRefreshStalledDeadline(waitCycles)) {
+                                if (streamSessionGen.get() != myGen) return
+                                if (!handle.havePiece(firstPiece)) {
+                                    handle.piecePriority(firstPiece, Priority.TOP_PRIORITY)
+                                    handle.setPieceDeadline(firstPiece, 0)
+                                }
+                                if (secondPiece != firstPiece && !handle.havePiece(secondPiece)) {
+                                    handle.piecePriority(secondPiece, Priority.TOP_PRIORITY)
+                                    handle.setPieceDeadline(secondPiece, 60)
+                                }
+                                if (waitCycles > 0 && handle.status().numPeers() < 3) {
+                                    runCatching { handle.forceReannounce(0, -1, TorrentHandle.IGNORE_MIN_INTERVAL) }
+                                    runCatching { handle.forceDHTAnnounce() }
+                                }
+                            }
+                            delay(80)
+                            waitCycles++
+                            if (waitCycles > 340) return
+                        }
+                        if (streamSessionGen.get() != myGen || !currentCoroutineContext().isActive) return
 
-                    val raf = openRaf ?: runCatching { RandomAccessFile(targetFile, "r") }.getOrNull()?.also {
-                        openRaf = it
-                    }
-                    if (raf == null) {
-                        delay(50)
-                        continue
-                    }
+                        if (!targetFile.exists()) {
+                            if (++diskFailRetries > 160) return
+                            runCatching { handle.flushCache() }
+                            delay(50)
+                            continue
+                        }
 
-                    val readBytes = runCatching {
-                        raf.seek(pos)
-                        raf.read(buf, 0, toRead)
-                    }.getOrElse {
-                        runCatching { openRaf?.close() }
-                        openRaf = null
-                        -1
+                        if (streamSessionGen.get() != myGen) return
+                        val raf = openRaf ?: runCatching { RandomAccessFile(targetFile, "r") }.getOrNull()?.also {
+                            openRaf = it
+                        }
+                        if (raf == null) {
+                            if (++diskFailRetries > 160) return
+                            delay(50)
+                            continue
+                        }
+
+                        val readBytes = if (streamSessionGen.get() == myGen) {
+                            runCatching {
+                                raf.seek(pos)
+                                raf.read(buf, 0, toRead)
+                            }.getOrElse {
+                                runCatching { openRaf?.close() }
+                                openRaf = null
+                                -1
+                            }
+                        } else {
+                            return
+                        }
+                        if (readBytes <= 0) {
+                            if (streamSessionGen.get() != myGen) return
+                            if (++diskFailRetries > 160) return
+                            runCatching { handle.flushCache() }
+                            delay(45)
+                            continue
+                        }
+                        diskFailRetries = 0
+                        runCatching {
+                            out.write(buf, 0, readBytes)
+                        }.onFailure {
+                            return
+                        }
+                        pos += readBytes
                     }
-                    if (readBytes <= 0) {
-                        runCatching { handle.flushCache() }
-                        delay(45)
-                        continue
-                    }
-                    runCatching {
-                        out.write(buf, 0, readBytes)
-                    }.onFailure {
-                        return
-                    }
-                    pos += readBytes
+                    runCatching { out.flush() }
+                } finally {
+                    runCatching { openRaf?.close() }
                 }
-                runCatching { out.flush() }
-            } finally {
-                runCatching { openRaf?.close() }
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            /* Client closed socket or session stopped */
+        } finally {
+            sessionClients.remove(socket)
         }
     }
 
@@ -1047,6 +1764,46 @@ object LimioTorrentStreamer {
         return selectBestCandidateId(candidates, targetSeason, targetEpisode)
     }
 
+    internal fun comparePathsNaturally(a: String, b: String): Int {
+        var ia = 0
+        var ib = 0
+        val la = a.length
+        val lb = b.length
+        while (ia < la && ib < lb) {
+            val ca = a[ia]
+            val cb = b[ib]
+            if (ca in '0'..'9' && cb in '0'..'9') {
+                val startA = ia
+                while (ia < la && a[ia] in '0'..'9') ia++
+                val startB = ib
+                while (ib < lb && b[ib] in '0'..'9') ib++
+
+                var nonZeroA = startA
+                while (nonZeroA < ia && a[nonZeroA] == '0') nonZeroA++
+                var nonZeroB = startB
+                while (nonZeroB < ib && b[nonZeroB] == '0') nonZeroB++
+
+                val sigLenA = ia - nonZeroA
+                val sigLenB = ib - nonZeroB
+                if (sigLenA != sigLenB) return sigLenA - sigLenB
+
+                for (k in 0 until sigLenA) {
+                    val cmp = a[nonZeroA + k].compareTo(b[nonZeroB + k])
+                    if (cmp != 0) return cmp
+                }
+                val rawLenDiff = (ia - startA) - (ib - startB)
+                if (rawLenDiff != 0) return rawLenDiff
+            } else {
+                val lowA = ca.lowercaseChar()
+                val lowB = cb.lowercaseChar()
+                if (lowA != lowB) return lowA.compareTo(lowB)
+                ia++
+                ib++
+            }
+        }
+        return (la - ia) - (lb - ib)
+    }
+
     /**
      * Selects the exact video file for (targetSeason, targetEpisode).
      * Returns -2 when a multi-episode torrent pack genuinely does NOT contain [targetEpisode]
@@ -1061,33 +1818,127 @@ object LimioTorrentStreamer {
         if (targetEpisode <= 0) {
             return candidates.maxByOrNull { it.third }?.first ?: candidates.first().first
         }
-        if (candidates.size == 1) {
-            return if (targetEpisode == 1) candidates.first().first else {
-                // Single-file torrent: allow if filename explicitly matches targetEpisode, else reject if episode > 1 on series
-                val onlyPath = candidates.first().second
-                val epExplicit = Regex("""(?:s0?\d+[._\s-]*e0?${targetEpisode}\b|\b0?\d+x0?${targetEpisode}\b|(?:ep?|серия|выпуск)[._\s-]*0?${targetEpisode}\b)""", RegexOption.IGNORE_CASE)
-                if (targetSeason <= 0 || epExplicit.containsMatchIn(onlyPath)) candidates.first().first else -2
+
+        val explicitSpecialsRegex = Regex(
+            """(?:(?<![\p{L}\p{N}])s00(?:[._\s/\-\]]|e\d)|\[s00\]|(?<![\p{L}\p{N}])00x\d|(?<![\p{L}\p{N}])season[._\s-]*0+(?!\d)|(?<![\p{L}\p{N}])сезон[._\s-]*0+(?!\d)|(?<![\p{L}\p{N}])(?:specials|special(?=[._\s-]*#?\d)|спецвыпуск[а-я]*|спешл[а-я]*|спэшл[а-я]*|ova|oad|ona)(?![\p{L}\p{N}]))""",
+            RegexOption.IGNORE_CASE
+        )
+        val unambiguousBonusSpecialRegex = Regex(
+            """(?:(?<![\p{L}\p{N}])s00(?:[._\s/\-\]]|e\d)|\[s00\]|(?<![\p{L}\p{N}])00x\d|(?<![\p{L}\p{N}])season[._\s-]*0+(?!\d)|(?<![\p{L}\p{N}])сезон[._\s-]*0+(?!\d)|(?<![\p{L}\p{N}])(?:specials|special(?=[._\s-]*#?\d)|спецвыпуск[а-я]*|спешл[а-я]*|спэшл[а-я]*|ova|oad)(?![\p{L}\p{N}]))""",
+            RegexOption.IGNORE_CASE
+        )
+        val seasonZeroOtherSeasonRegex = Regex(
+            """(?:(?<![\p{L}\p{N}])s(?!0+(?!\d))\d{1,2}(?:[._\s/\-\]]|e\d)|\[s(?!0+(?!\d))\d{1,2}\]|(?<![\p{L}\p{N}])(?!4x3(?![\p{L}\p{N}])|16x9(?![\p{L}\p{N}])|16x10(?![\p{L}\p{N}])|21x9(?![\p{L}\p{N}])|0+x)0*\d{1,2}x0*\d{1,3}(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])season[._\s-]*(?!0+(?!\d))\d{1,2}(?!\d)|(?<![\p{L}\p{N}])сезон[._\s-]*(?!0+(?!\d))\d{1,2}(?!\d)|(?<![\p{L}\p{N}])(?!0+(?!\d))\d{1,2}(?:-?й)?[._\s-]*сезон(?![\p{L}\p{N}]))""",
+            RegexOption.IGNORE_CASE
+        )
+        val strictNonZeroSeasonEpRegex = Regex(
+            """(?:(?<![\p{L}\p{N}])s(?!0+(?!\d))0*\d{1,2}[._\s-]*e0*\d{1,3}(?!\d)|(?<![\p{L}\p{N}])(?!4x3(?![\p{L}\p{N}])|16x9(?![\p{L}\p{N}])|16x10(?![\p{L}\p{N}])|21x9(?![\p{L}\p{N}])|0+x)0*\d{1,2}x0*\d{1,3}(?!\d))""",
+            RegexOption.IGNORE_CASE
+        )
+        fun isSeasonZeroCandidatePath(path: String): Boolean {
+            if (!explicitSpecialsRegex.containsMatchIn(path)) return false
+            if (strictNonZeroSeasonEpRegex.containsMatchIn(path)) return false
+            val base = path.substringAfterLast('/')
+            if (explicitSpecialsRegex.containsMatchIn(base)) {
+                val lastSpecInBase = explicitSpecialsRegex.findAll(base).lastOrNull()?.range?.first ?: -1
+                val lastOtherInBase = seasonZeroOtherSeasonRegex.findAll(base).lastOrNull()?.range?.first ?: -1
+                if (lastOtherInBase > lastSpecInBase && !unambiguousBonusSpecialRegex.containsMatchIn(base)) {
+                    return false
+                }
+                return true
+            }
+            val lastSpec = explicitSpecialsRegex.findAll(path).lastOrNull()?.range?.first ?: -1
+            val lastOther = seasonZeroOtherSeasonRegex.findAll(path).lastOrNull()?.range?.first ?: -1
+            return lastSpec > lastOther
+        }
+        val hasSpecialsCandidates = targetSeason == 0 && candidates.any { isSeasonZeroCandidatePath(it.second) }
+        if (targetSeason == 0 && !hasSpecialsCandidates) {
+            return -2
+        }
+        val isExplicitSeasonOrSpecials = targetSeason > 0 || hasSpecialsCandidates
+        val sNum = if (hasSpecialsCandidates) 0 else targetSeason.coerceAtLeast(1)
+        val seasonToken = if (sNum == 0) "0+" else "0*${sNum}"
+
+        val otherSeasonRegex = if (isExplicitSeasonOrSpecials) {
+            Regex(
+                """(?:(?<![\p{L}\p{N}])s(?!0*${sNum}(?!\d))\d{1,2}(?:[._\s/\-\]]|e\d)|\[s(?!0*${sNum}(?!\d))\d{1,2}\]|(?<![\p{L}\p{N}])(?!4x3(?![\p{L}\p{N}])|16x9(?![\p{L}\p{N}])|16x10(?![\p{L}\p{N}])|21x9(?![\p{L}\p{N}])|0*${sNum}x)0*\d{1,2}x0*\d{1,3}(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])season[._\s-]*(?!0*${sNum}(?!\d))\d{1,2}(?!\d)|(?<![\p{L}\p{N}])сезон[._\s-]*(?!0*${sNum}(?!\d))\d{1,2}(?!\d)|(?<![\p{L}\p{N}])(?!0*${sNum}(?!\d))\d{1,2}(?:-?й)?[._\s-]*сезон(?![\p{L}\p{N}]))""",
+                RegexOption.IGNORE_CASE
+            )
+        } else null
+
+        val strictSeasonEpBody =
+            """(?<![\p{L}\p{N}])s0*\d{1,2}[._\s-]*e0*\d{1,3}(?!\d)|(?<![\p{L}\p{N}])(?!4x3(?![\p{L}\p{N}])|16x9(?![\p{L}\p{N}])|16x10(?![\p{L}\p{N}])|21x9(?![\p{L}\p{N}]))0*\d{1,2}x0*\d{1,3}(?!\d)"""
+        val strictAnySeasonEpTagRegex = Regex("(?:$strictSeasonEpBody)", RegexOption.IGNORE_CASE)
+
+        val unitSuffixExclusion = """(?!\s*-?\s*(?:bit|бит|fps|к/с|hz|гц|ch|кан|p|i|k|mb|gb)\b)"""
+        val specialsEpTagPrefix =
+            """(?<![\p{L}\p{N}])(?:ova|oad|ona|specials?|спецвыпуск[а-я]*|спешл[а-я]*|спэшл[а-я]*)[._\s-]*#?"""
+
+        val anyKeywordEpisodeTagPart =
+            """(?<![\p{L}\p{N}])(?:(?:episode|ep|серия|эпизод|выпуск)[._\s-]*|e[._-]?)0*\d{1,3}(?!\d)|(?<!\d)0*\d{1,3}(?:-?я)?[._\s-]*(?:серия|эпизод|выпуск)(?![\p{L}\p{N}])"""
+        val anySpecialsEpTagPart = """${specialsEpTagPrefix}0*\d{1,3}(?![\p{L}\p{N}])$unitSuffixExclusion"""
+
+        val anyExplicitEpisodeTagRegex = Regex(
+            buildList {
+                add(strictSeasonEpBody)
+                add(anyKeywordEpisodeTagPart)
+                add(anySpecialsEpTagPart)
+            }.joinToString("|", prefix = "(?:", postfix = ")"),
+            RegexOption.IGNORE_CASE
+        )
+
+        val episodeKeywordPatterns = buildList {
+            add(Regex("""(?<![\p{L}\p{N}])(?:(?:episode|ep|серия|эпизод|выпуск)[._\s-]*|e[._-]?)0*${targetEpisode}(?!\d)""", RegexOption.IGNORE_CASE))
+            add(Regex("""(?<!\d)0*${targetEpisode}(?:-?я)?[._\s-]*(?:серия|эпизод|выпуск)(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE))
+            if (hasSpecialsCandidates) {
+                add(Regex("""${specialsEpTagPrefix}0*${targetEpisode}(?![\p{L}\p{N}])$unitSuffixExclusion""", RegexOption.IGNORE_CASE))
             }
         }
 
-        val sNum = targetSeason.coerceAtLeast(1)
+        if (candidates.size == 1) {
+            val onlyPath = candidates.first().second
+            val onlyBase = onlyPath.substringAfterLast('/')
+            val allowSeason0WithSeasonLabel = hasSpecialsCandidates && isSeasonZeroCandidatePath(onlyPath)
+            if (targetSeason > 0 && unambiguousBonusSpecialRegex.containsMatchIn(onlyPath)) return -2
+            if (!allowSeason0WithSeasonLabel && otherSeasonRegex != null && otherSeasonRegex.containsMatchIn(onlyPath)) return -2
+            // Single-file torrent (including Season 0 Specials): enforce strict SxxExx when present; avoid title-word false positives!
+            val epSeasonToken = if (isExplicitSeasonOrSpecials) seasonToken else """0*\d+"""
+            val epStrictOnly = Regex(
+                """(?:(?<![\p{L}\p{N}])s${epSeasonToken}[._\s-]*e0*${targetEpisode}(?!\d)|(?<![\p{L}\p{N}])(?!4x3(?![\p{L}\p{N}])|16x9(?![\p{L}\p{N}])|16x10(?![\p{L}\p{N}])|21x9(?![\p{L}\p{N}]))${epSeasonToken}x0*${targetEpisode}(?!\d))""",
+                RegexOption.IGNORE_CASE
+            )
+            return when {
+                epStrictOnly.containsMatchIn(onlyPath) -> candidates.first().first
+                strictAnySeasonEpTagRegex.containsMatchIn(onlyPath) -> -2
+                episodeKeywordPatterns.any { it.containsMatchIn(onlyPath) } -> candidates.first().first
+                targetEpisode == 1 &&
+                    !anyExplicitEpisodeTagRegex.containsMatchIn(onlyBase) &&
+                    !anyExplicitEpisodeTagRegex.containsMatchIn(onlyPath) -> candidates.first().first
+                else -> -2
+            }
+        }
+
         val ePad = String.format(Locale.US, "%02d", targetEpisode)
 
-        // Match both Western ("Season 2", "S02", "02x") and Russian ("2 сезон", "02 сезон", "2-й сезон", "Сезон 2") folders/names!
+        // Match Season N / Season 0 Specials folders cleanly across space, dot, dash, slash, and underscore delimiters!
         val seasonFolderRegex = Regex(
-            """(?:\bs0?${sNum}(?:[._\s/\-\]]|e\d)|\[s0?${sNum}\]|\b0?${sNum}x\d|\bseason[._\s-]*0?${sNum}\b|\bсезон[._\s-]*0?${sNum}\b|\b0?${sNum}(?:-?й)?[._\s-]*сезон\b)""",
+            """(?:(?<![\p{L}\p{N}])s${seasonToken}(?:[._\s/\-\]]|e\d)|\[s${seasonToken}\]|(?<![\p{L}\p{N}])${seasonToken}x\d|(?<![\p{L}\p{N}])season[._\s-]*${seasonToken}(?!\d)|(?<![\p{L}\p{N}])сезон[._\s-]*${seasonToken}(?!\d)|(?<![\p{L}\p{N}])${seasonToken}(?:-?й)?[._\s-]*сезон(?![\p{L}\p{N}]))""",
             RegexOption.IGNORE_CASE
         )
-        val matchedSeasonPool = if (targetSeason > 0) {
-            candidates.filter { (_, path, _) -> seasonFolderRegex.containsMatchIn(path) }
-        } else emptyList()
+        val matchedSeasonPool = when {
+            hasSpecialsCandidates -> candidates.filter { (_, path, _) -> isSeasonZeroCandidatePath(path) }
+            targetSeason > 0 -> candidates
+                .filter { (_, path, _) -> seasonFolderRegex.containsMatchIn(path) && !unambiguousBonusSpecialRegex.containsMatchIn(path) }
+                .let { pool -> pool.filterNot { isSeasonZeroCandidatePath(it.second) }.ifEmpty { pool } }
+            else -> emptyList()
+        }
 
         val seasonFiltered = matchedSeasonPool.ifEmpty { candidates }
 
-        // 1. High-confidence season+episode patterns first (e.g. S02E09, s02.E09, 02x09)
+        // 1. High-confidence season+episode patterns first (e.g. S02E09, S01E02_1080p, Series_01x02_RUS, S00E02, S01E009)
         val strictSeasonEpPatterns = listOf(
-            Regex("""s0?${sNum}[._\s-]*e0?${targetEpisode}\b""", RegexOption.IGNORE_CASE),
-            Regex("""\b0?${sNum}x0?${targetEpisode}\b""", RegexOption.IGNORE_CASE)
+            Regex("""(?<![\p{L}\p{N}])s${seasonToken}[._\s-]*e0*${targetEpisode}(?!\d)""", RegexOption.IGNORE_CASE),
+            Regex("""(?<![\p{L}\p{N}])${seasonToken}x0*${targetEpisode}(?!\d)""", RegexOption.IGNORE_CASE)
         )
         for (pat in strictSeasonEpPatterns) {
             val hit = seasonFiltered.firstOrNull { pat.containsMatchIn(it.second) }
@@ -1095,28 +1946,100 @@ object LimioTorrentStreamer {
         }
 
         // 2. Episode-number patterns inside the isolated season folder (avoiding false matches against S01 when S02 wasn't isolated!)
-        val otherSeasonRegex = if (targetSeason > 0) {
-            Regex("""(?:\bs0?(?!${sNum}\b)\d+(?:[._\s/\-\]]|e\d)|\b0?(?!${sNum}\b)\d+x\d|\bсезон[._\s-]*0?(?!${sNum}\b)\d+\b|\b0?(?!${sNum}\b)\d+(?:-?й)?[._\s-]*сезон\b)""", RegexOption.IGNORE_CASE)
-        } else null
-
-        val safeEpisodePool = if (otherSeasonRegex != null && matchedSeasonPool.isEmpty()) {
+        val baseSafePool = if (otherSeasonRegex != null && matchedSeasonPool.isEmpty()) {
             seasonFiltered.filterNot { otherSeasonRegex.containsMatchIn(it.second) }
         } else {
             seasonFiltered
         }
+        val safeEpisodePool = if (targetSeason > 0) {
+            baseSafePool
+                .filterNot { unambiguousBonusSpecialRegex.containsMatchIn(it.second) }
+                .let { pool -> pool.filterNot { isSeasonZeroCandidatePath(it.second) }.ifEmpty { pool } }
+        } else {
+            baseSafePool
+        }
+        if (safeEpisodePool.isEmpty()) return -2
 
-        val episodeOnlyPatterns = listOf(
-            Regex("""(?:ep?|серия|эпизод|выпуск)[._\s-]*0?${targetEpisode}\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[/\\._\s\-\[])${ePad}(?:[._\s\-\]]|$)""")
-        )
-        for (pat in episodeOnlyPatterns) {
-            val hit = safeEpisodePool.firstOrNull { pat.containsMatchIn(it.second.substringAfterLast('/')) }
-                ?: safeEpisodePool.firstOrNull { pat.containsMatchIn(it.second) }
+        val prefixOnlyPattern = Regex("""^0*${targetEpisode}\.[a-z0-9]{2,4}$""", RegexOption.IGNORE_CASE)
+
+        // 2a. Explicit episode-keyword match ONLY on files without a conflicting SxxExx / NNxNN tag
+        val nonConflictingSeasonEpPool = safeEpisodePool.filterNot {
+            strictAnySeasonEpTagRegex.containsMatchIn(it.second)
+        }
+        for (pat in episodeKeywordPatterns) {
+            val hit = nonConflictingSeasonEpPool.firstOrNull { pat.containsMatchIn(it.second.substringAfterLast('/')) }
+                ?: nonConflictingSeasonEpPool.firstOrNull { pat.containsMatchIn(it.second) }
             if (hit != null) return hit.first
         }
 
-        // 3. Ordered positional match within isolated season folder (handles TNT through-numbered files like 21..36 inside Season 2!)
-        val sorted = safeEpisodePool.sortedBy { it.second.lowercase(Locale.ROOT) }
+        // 2b. Bare numeric filename stem match — ONLY when ALL pool files are untagged
+        val untaggedEpisodePool = safeEpisodePool.filterNot {
+            anyExplicitEpisodeTagRegex.containsMatchIn(it.second.substringAfterLast('/')) ||
+                anyExplicitEpisodeTagRegex.containsMatchIn(it.second)
+        }
+        // If ANY files carry explicit episode tags (e.g. partial S01E01..S01E08 + Extras/Bonus 10.mkv),
+        // NEVER fall through to untagged stem matching or positional fallback!
+        if (untaggedEpisodePool.size != safeEpisodePool.size) {
+            return -2
+        }
+
+        val stemNoiseRegex = Regex(
+            """[\[\(]\s*0*\d{1,3}\s*(?:[-–—~]|\.\.)\s*0*\d{1,3}(?:\s*(?:of|из|/)\s*0*\d{1,3})?\s*[\]\)]|\b(?:of|из)\s+0*\d{1,3}\b|[\[\(]\s*0*\d{1,3}\s*(?:ep|eps|episodes?|сер(?:ий|ии|\.)?|выпуск(?:ов)?)\s*[\]\)]|\b(?:19|20)\d{2}[._-]\d{2}[._-]\d{2}\b|\b\d{2}[._-]\d{2}[._-](?:19|20)\d{2}\b""",
+            RegexOption.IGNORE_CASE
+        )
+        val bareNumericStemPattern = Regex(
+            """(?<!\b(?:x|h)\.?)(?:^|[._\s\-\[\(])0*${ePad}(?!\s*-?\s*(?:bit|бит|fps|к/с|hz|гц|ch|кан|p|i|k|mb|gb)\b)(?:[._\s\-\]\)]|$)""",
+            RegexOption.IGNORE_CASE
+        )
+        val bareHit = untaggedEpisodePool.firstOrNull {
+            val baseName = it.second.substringAfterLast('/')
+            val stem = baseName.substringBeforeLast('.', baseName)
+            val cleanStem = stemNoiseRegex.replace(stem, " ")
+            bareNumericStemPattern.containsMatchIn(cleanStem)
+        }
+        if (bareHit != null) return bareHit.first
+
+        val pureNumericHit = untaggedEpisodePool.firstOrNull {
+            prefixOnlyPattern.containsMatchIn(it.second.substringAfterLast('/'))
+        }
+        if (pureNumericHit != null) return pureNumericHit.first
+
+        val unpaddedSlotPattern = Regex(
+            """(?:^0*${targetEpisode}(?=\s*[-._\)\]]\s+|\s*[-._]\s*(?!\d))|[-–—]\s*0*${targetEpisode}(?!\s*-?\s*(?:bit|бит|fps|к/с|hz|гц|ch|кан|p|i|k|mb|gb)\b)\s*(?:(?:[\[\(][^\]\)]*[\]\)]\s*)*)$)""",
+            RegexOption.IGNORE_CASE
+        )
+        val unpaddedSlotHit = untaggedEpisodePool.firstOrNull {
+            val baseName = it.second.substringAfterLast('/')
+            val rawStem = baseName.substringBeforeLast('.', baseName)
+            val cleanedStem = stemNoiseRegex.replace(rawStem, " ")
+            unpaddedSlotPattern.containsMatchIn(cleanedStem)
+        }
+        if (unpaddedSlotHit != null) return unpaddedSlotHit.first
+
+        // 3. Ordered positional match within untagged season pool (handles TNT through-numbered files 21..36 inside Season 2!)
+        val sorted = untaggedEpisodePool.sortedWith { x, y -> comparePathsNaturally(x.second, y.second) }
+        val slotExtractor = Regex(
+            """(?:^\s*0*(\d{1,3})(?=\s*[-._\)\]]\s+|\s*[-._]\s*(?!\d)|\s*\.[a-z0-9]{2,4}$)|[-–—]\s*0*(\d{1,3})(?!\s*-?\s*(?:bit|бит|fps|к/с|hz|гц|ch|кан|p|i|k|mb|gb)\b)\s*(?:(?:[\[\(][^\]\)]*[\]\)]\s*)*)$)""",
+            RegexOption.IGNORE_CASE
+        )
+        val pureStemRegex = Regex("""^0*(\d{1,3})\.[a-z0-9]{2,4}$""", RegexOption.IGNORE_CASE)
+        val extractedNums = sorted.mapNotNull { (_, path, _) ->
+            val baseName = path.substringAfterLast('/')
+            val pure = pureStemRegex.find(baseName)?.groupValues?.get(1)?.toIntOrNull()
+            if (pure != null) return@mapNotNull pure
+            val rawStem = baseName.substringBeforeLast('.', baseName)
+            val cleanedStem = stemNoiseRegex.replace(rawStem, " ")
+            slotExtractor.find(cleanedStem)?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toIntOrNull()
+        }
+        if (extractedNums.size == sorted.size && extractedNums.isNotEmpty()) {
+            val minEp = extractedNums.min()
+            val maxEp = extractedNums.max()
+            val isContiguousSeason2Plus = targetSeason > 1 &&
+                minEp > 1 &&
+                (maxEp - minEp + 1 == sorted.size) &&
+                extractedNums.distinct().size == sorted.size
+            if (!isContiguousSeason2Plus) return -2
+        }
         return if (targetEpisode - 1 in sorted.indices) {
             sorted[targetEpisode - 1].first
         } else {
@@ -1129,15 +2052,22 @@ object LimioTorrentStreamer {
         candidates: List<Triple<Int, String, Long>>,
         urlBuilder: (Int, String) -> String
     ): List<TorrentVideoFile> {
-        val sorted = candidates.sortedBy { it.second.lowercase(Locale.ROOT) }
+        val sorted = candidates.sortedWith { x, y -> comparePathsNaturally(x.second, y.second) }
         return sorted.mapIndexed { orderIdx, (id, path, bytes) ->
             val rawBase = path.substringAfterLast('/')
-            val epMatch = Regex("""(?:s(\d+)[._\s-]*e(\d+)|(?:ep?|серия)\s*0?(\d+))""", RegexOption.IGNORE_CASE).find(rawBase)
+            val epMatch = Regex(
+                """(?:(?<![\p{L}\p{N}])s(\d+)[._\s-]*e0*(\d+)(?!\d)|(?<![\p{L}\p{N}])(?!4x3(?![\p{L}\p{N}])|16x9(?![\p{L}\p{N}])|16x10(?![\p{L}\p{N}])|21x9(?![\p{L}\p{N}]))0*(\d{1,2})x0*(\d{1,3})(?!\d)|(?<![\p{L}\p{N}])(?:episode|ep?|серия)[._\s-]*0*(\d+)(?!\d)|(?<!\d)0*(\d+)(?:-?я)?[._\s-]*(?:серия|эпизод)(?![\p{L}\p{N}]))""",
+                RegexOption.IGNORE_CASE
+            ).find(rawBase)
             val cleanTitle = when {
                 sorted.size == 1 -> "Основной фильм"
                 epMatch != null -> {
-                    val sNum = epMatch.groupValues[1].toIntOrNull()
-                    val eNum = epMatch.groupValues[2].toIntOrNull() ?: epMatch.groupValues[3].toIntOrNull() ?: (orderIdx + 1)
+                    val sNum = epMatch.groupValues[1].toIntOrNull() ?: epMatch.groupValues[3].toIntOrNull()
+                    val eNum = epMatch.groupValues[2].toIntOrNull()
+                        ?: epMatch.groupValues[4].toIntOrNull()
+                        ?: epMatch.groupValues[5].toIntOrNull()
+                        ?: epMatch.groupValues[6].toIntOrNull()
+                        ?: (orderIdx + 1)
                     if (sNum != null && sNum > 0) "Сезон $sNum · $eNum серия" else "$eNum серия"
                 }
                 else -> "${orderIdx + 1} файл · ${rawBase.substringBeforeLast('.')}"

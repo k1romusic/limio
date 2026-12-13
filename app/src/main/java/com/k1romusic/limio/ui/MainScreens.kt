@@ -106,6 +106,7 @@ import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -157,9 +158,11 @@ import com.k1romusic.limio.model.TvChannel
 import com.k1romusic.limio.update.UpdateUiState
 import com.k1romusic.limio.util.LimioLogger
 import com.k1romusic.limio.util.LimioTelemetry
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -236,6 +239,16 @@ fun LimioBrowseRoot(
     val emptyStageFocus = remember { FocusRequester() }
     val showUpdateModal = updateState.shouldShowPromptModal
     val anyModalOpen = showUpdateModal || historyActionTarget != null || confirmClearAllHistory || confirmExitApp
+    var searchVoiceOverlayOpen by remember { mutableStateOf(false) }
+    val curtainBlocked = anyModalOpen || searchVoiceOverlayOpen
+
+    LaunchedEffect(activeSection) {
+        if (activeSection != NavSection.SEARCH) searchVoiceOverlayOpen = false
+    }
+
+    LaunchedEffect(curtainBlocked) {
+        if (curtainBlocked && curtainOpen) curtainOpen = false
+    }
 
     // Unified single BackHandler on Browse (zero multi-BackHandler ordering/R8 edge cases):
     // 1) Close open modal -> 2) Close curtain -> 3) Reset active catalog filter -> 4) Return to HOME -> 5) Prompt exit confirmation
@@ -245,6 +258,12 @@ fun LimioBrowseRoot(
             "Browse Back pressed: exit=$confirmExitApp, hist=${historyActionTarget != null}, clear=$confirmClearAllHistory, upd=$showUpdateModal, curtain=$curtainOpen, sec=$activeSection, preset=$catalogPresetId, genre=$catalogGenreId, year=$catalogYearId"
         )
         when {
+            showUpdateModal -> {
+                val rel = updateState.availableRelease
+                if (!updateState.isDownloading && !updateState.isInstallingSession && rel?.mandatory != true) {
+                    vm.updateManager.dismissPromptForSession()
+                }
+            }
             confirmExitApp -> {
                 confirmExitApp = false
                 stageChildHasFocus = false
@@ -255,11 +274,6 @@ fun LimioBrowseRoot(
                 confirmClearAllHistory = false
                 stageChildHasFocus = false
                 focusRetryTick++
-            }
-            showUpdateModal -> {
-                if (!updateState.isDownloading && !updateState.isInstallingSession) {
-                    vm.updateManager.dismissPromptForSession()
-                }
             }
             curtainOpen -> {
                 curtainOpen = false
@@ -337,7 +351,9 @@ fun LimioBrowseRoot(
                     ) {
                         when (ev.nativeKeyEvent.keyCode) {
                             AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
-                                curtainOpen = true
+                                if (!curtainBlocked) {
+                                    curtainOpen = true
+                                }
                                 true
                             }
                             AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
@@ -392,7 +408,7 @@ fun LimioBrowseRoot(
                             AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
                                 LimioImageCache.notifyScrollActivity()
                                 val moved = focusManager.moveFocus(FocusDirection.Left)
-                                if (!moved) {
+                                if (!moved && !curtainBlocked) {
                                     curtainOpen = true
                                 }
                                 true
@@ -421,7 +437,14 @@ fun LimioBrowseRoot(
                         .onFocusChanged { stageChildHasFocus = it.hasFocus }
                 ) {
                     when (activeSection) {
-                        NavSection.SEARCH -> SearchPane(vm, stageFallbackFocus, resumeStageFocus, curtainOpen)
+                        NavSection.SEARCH -> SearchPane(
+                            vm = vm,
+                            stageFallbackFocus = stageFallbackFocus,
+                            resumeStageFocus = resumeStageFocus,
+                            curtainOpen = curtainOpen,
+                            anyModalOpen = anyModalOpen,
+                            onVoiceListeningChanged = { searchVoiceOverlayOpen = it }
+                        )
                         NavSection.LIVE_TV -> LiveTvPane(
                             vm = vm,
                             stageFallbackFocus = stageFallbackFocus,
@@ -479,7 +502,7 @@ fun LimioBrowseRoot(
 
         // Air-Mouse / USB Mouse left-edge hover trigger: sliding cursor to the left edge reveals the Curtain!
         // Non-focusable (zero D-Pad interference), accepts any pointer/HID air-mouse hover, and respects a short close cooldown.
-        if (!curtainOpen && !anyModalOpen) {
+        if (!curtainOpen && !curtainBlocked) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
@@ -509,7 +532,7 @@ fun LimioBrowseRoot(
 
         // Pre-mounted GPU Sliding Liquid Glass Curtain (0 ms mount latency, pure RenderNode translationX at 60/120 FPS!)
         SlidingGlassCurtain(
-            isOpen = curtainOpen,
+            isOpen = curtainOpen && !curtainBlocked,
             curtainProgress = curtainProgressState,
             activeSection = activeSection,
             isDark = isDark,
@@ -535,11 +558,13 @@ fun LimioBrowseRoot(
             onCloseCurtain = { curtainOpen = false }
         )
 
-        if (historyActionTarget != null) {
-            val target = historyActionTarget!!
+        val historyActionTargetSnap = historyActionTarget
+        if (historyActionTargetSnap != null) {
+            val target = historyActionTargetSnap
             HistoryItemActionOverlay(
                 entry = target,
                 totalHistoryCount = history.size,
+                canFocus = !showUpdateModal,
                 onRemoveSingle = {
                     val keyPrefix = if (activeSection == NavSection.LIBRARY) "lib_hist_" else "hist_"
                     val curIdx = history.indexOfFirst { it.mediaKey == target.mediaKey }
@@ -576,6 +601,7 @@ fun LimioBrowseRoot(
         if (confirmClearAllHistory) {
             ClearWatchHistoryConfirmOverlay(
                 totalCount = history.size,
+                canFocus = !showUpdateModal,
                 onConfirmClear = {
                     vm.storage.clearWatchHistory()
                     confirmClearAllHistory = false
@@ -593,6 +619,7 @@ fun LimioBrowseRoot(
         if (confirmExitApp) {
             ExitAppConfirmOverlay(
                 isLiteEdition = BuildConfig.IS_LITE_EDITION,
+                canFocus = !showUpdateModal,
                 onConfirmExit = {
                     confirmExitApp = false
                     if (onExitApp != null) {
@@ -626,6 +653,7 @@ fun LimioBrowseRoot(
 private fun HistoryItemActionOverlay(
     entry: com.k1romusic.limio.model.WatchHistoryEntry,
     totalHistoryCount: Int,
+    canFocus: Boolean = true,
     onRemoveSingle: () -> Unit,
     onOpenDetails: () -> Unit,
     onClearAll: () -> Unit,
@@ -634,9 +662,11 @@ private fun HistoryItemActionOverlay(
     val palette = LocalGlassPalette.current
     val primaryFocus = remember { FocusRequester() }
 
-    LaunchedEffect(entry.mediaKey) {
-        withFrameNanos { }
-        runCatching { primaryFocus.requestFocus() }
+    LaunchedEffect(entry.mediaKey, canFocus) {
+        if (canFocus) {
+            withFrameNanos { }
+            runCatching { primaryFocus.requestFocus() }
+        }
     }
 
     Box(
@@ -644,6 +674,8 @@ private fun HistoryItemActionOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.glassScrim)
+            .focusProperties { this.canFocus = canFocus }
+            .focusGroup()
             .pointerInput(Unit) { detectTapGestures { onDismiss() } }
     ) {
         val modalShape = RoundedCornerShape(24.dp)
@@ -655,6 +687,7 @@ private fun HistoryItemActionOverlay(
                 .clip(modalShape)
                 .background(palette.glassModalFill, modalShape)
                 .border(1.dp, palette.accentSky.copy(alpha = 0.45f), modalShape)
+                .focusGroup()
                 .pointerInput(Unit) { detectTapGestures { } }
                 .padding(horizontal = 26.dp, vertical = 22.dp)
         ) {
@@ -667,8 +700,9 @@ private fun HistoryItemActionOverlay(
                 overflow = TextOverflow.Ellipsis
             )
             val subInfo = buildList {
-                if (entry.mediaType == "tv" && entry.seasonNumber > 0) {
-                    add("Сезон ${entry.seasonNumber} · Серия ${entry.episodeNumber}")
+                if (entry.mediaType == "tv" && entry.episodeNumber > 0) {
+                    val sText = if (entry.seasonNumber == 0) "Спецвыпуски" else "Сезон ${entry.seasonNumber}"
+                    add("$sText · Серия ${entry.episodeNumber}")
                 } else if (entry.year.isNotBlank()) {
                     add(entry.year)
                 }
@@ -716,6 +750,7 @@ private fun HistoryItemActionOverlay(
 @Composable
 private fun ExitAppConfirmOverlay(
     isLiteEdition: Boolean,
+    canFocus: Boolean = true,
     onConfirmExit: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -724,9 +759,11 @@ private fun ExitAppConfirmOverlay(
     val cancelFocus = remember { FocusRequester() }
     val appTitle = if (isLiteEdition) "LIMIO Lite" else "LIMIO"
 
-    LaunchedEffect(Unit) {
-        withFrameNanos { }
-        runCatching { exitFocus.requestFocus() }
+    LaunchedEffect(canFocus) {
+        if (canFocus) {
+            withFrameNanos { }
+            runCatching { exitFocus.requestFocus() }
+        }
     }
 
     // Full-screen Wink-style cinema confirmation screen so accidental Back presses are impossible to miss
@@ -735,6 +772,8 @@ private fun ExitAppConfirmOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.stageBgColor.copy(alpha = 0.94f))
+            .focusProperties { this.canFocus = canFocus }
+            .focusGroup()
             .pointerInput(Unit) { detectTapGestures { onDismiss() } }
     ) {
         val modalShape = RoundedCornerShape(28.dp)
@@ -746,6 +785,7 @@ private fun ExitAppConfirmOverlay(
                 .clip(modalShape)
                 .background(palette.glassModalFill, modalShape)
                 .border(1.dp, palette.accentSky.copy(alpha = 0.40f), modalShape)
+                .focusGroup()
                 .pointerInput(Unit) { detectTapGestures { } }
                 .padding(horizontal = 36.dp, vertical = 32.dp)
         ) {
@@ -812,15 +852,18 @@ private fun ExitAppConfirmOverlay(
 @Composable
 private fun ClearWatchHistoryConfirmOverlay(
     totalCount: Int,
+    canFocus: Boolean = true,
     onConfirmClear: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = LocalGlassPalette.current
     val confirmFocus = remember { FocusRequester() }
 
-    LaunchedEffect(Unit) {
-        withFrameNanos { }
-        runCatching { confirmFocus.requestFocus() }
+    LaunchedEffect(canFocus) {
+        if (canFocus) {
+            withFrameNanos { }
+            runCatching { confirmFocus.requestFocus() }
+        }
     }
 
     Box(
@@ -828,6 +871,8 @@ private fun ClearWatchHistoryConfirmOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.glassScrim)
+            .focusProperties { this.canFocus = canFocus }
+            .focusGroup()
             .pointerInput(Unit) { detectTapGestures { onDismiss() } }
     ) {
         val modalShape = RoundedCornerShape(24.dp)
@@ -839,6 +884,7 @@ private fun ClearWatchHistoryConfirmOverlay(
                 .clip(modalShape)
                 .background(palette.glassModalFill, modalShape)
                 .border(1.dp, palette.accentSky.copy(alpha = 0.45f), modalShape)
+                .focusGroup()
                 .pointerInput(Unit) { detectTapGestures { } }
                 .padding(horizontal = 26.dp, vertical = 22.dp)
         ) {
@@ -882,10 +928,13 @@ fun LimioUpdatePromptOverlay(
     val context = LocalContext.current
     val currentVerName = remember(context) { com.k1romusic.limio.update.LimioUpdateManager.installedVersionName(context) }
     val primaryFocus = remember { FocusRequester() }
+    val progressFocus = remember { FocusRequester() }
 
     LaunchedEffect(rel.versionCode, updateState.isDownloading, updateState.isInstallingSession, updateState.awaitingInstallPermission) {
         withFrameNanos { }
-        if (!updateState.isDownloading && !updateState.isInstallingSession) {
+        if (updateState.isDownloading || updateState.isInstallingSession) {
+            runCatching { progressFocus.requestFocus() }
+        } else {
             runCatching { primaryFocus.requestFocus() }
         }
     }
@@ -895,6 +944,8 @@ fun LimioUpdatePromptOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xAD06090F))
+            .focusGroup()
+            .pointerInput(Unit) { detectTapGestures { } }
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -914,6 +965,8 @@ fun LimioUpdatePromptOverlay(
                     ),
                     RoundedCornerShape(26.dp)
                 )
+                .focusGroup()
+                .pointerInput(Unit) { detectTapGestures { } }
                 .padding(horizontal = 30.dp, vertical = 26.dp)
         ) {
             LimioBrandEmblem(size = 48.dp, withTitaniumTile = true)
@@ -958,41 +1011,51 @@ fun LimioUpdatePromptOverlay(
                 }
             }
 
-            if (updateState.isInstallingSession) {
-                Spacer(Modifier.height(18.dp))
-                LimioAppleProgressPill(width = 180.dp)
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    text = "Устанавливаем обновление v${rel.versionName}…",
-                    color = Color(0xFFBAE6FD),
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            } else if (updateState.isDownloading) {
-                Spacer(Modifier.height(18.dp))
-                val pct = (updateState.downloadProgress * 100f).toInt().coerceIn(1, 100)
-                LinearProgressIndicator(
-                    progress = { updateState.downloadProgress.coerceIn(0.02f, 1f) },
-                    color = Color(0xFF38BDF8),
-                    trackColor = Color(0x33FFFFFF),
+            if (updateState.isInstallingSession || updateState.isDownloading) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(5.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = String.format(
-                        Locale.US,
-                        "Скачивание обновления… %d%% (%.1f / %.1f МБ)",
-                        pct,
-                        updateState.downloadedMb,
-                        updateState.totalMb
-                    ),
-                    color = Color(0xFFCBD5E1),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                )
+                        .focusRequester(progressFocus)
+                        .focusable()
+                ) {
+                    if (updateState.isInstallingSession) {
+                        Spacer(Modifier.height(18.dp))
+                        LimioAppleProgressPill(width = 180.dp)
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "Устанавливаем обновление v${rel.versionName}…",
+                            color = Color(0xFFBAE6FD),
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    } else {
+                        Spacer(Modifier.height(18.dp))
+                        val pct = (updateState.downloadProgress * 100f).toInt().coerceIn(1, 100)
+                        LinearProgressIndicator(
+                            progress = { updateState.downloadProgress.coerceIn(0.02f, 1f) },
+                            color = Color(0xFF38BDF8),
+                            trackColor = Color(0x33FFFFFF),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "Скачивание обновления… %d%% (%.1f / %.1f МБ)",
+                                pct,
+                                updateState.downloadedMb,
+                                updateState.totalMb
+                            ),
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
             } else {
                 if (updateState.awaitingInstallPermission) {
                     Spacer(Modifier.height(12.dp))
@@ -2313,7 +2376,9 @@ private fun SearchPane(
     vm: LimioViewModel,
     stageFallbackFocus: FocusRequester,
     resumeStageFocus: FocusRequester,
-    curtainOpen: Boolean = false
+    curtainOpen: Boolean = false,
+    anyModalOpen: Boolean = false,
+    onVoiceListeningChanged: (Boolean) -> Unit = {}
 ) {
     val palette = LocalGlassPalette.current
     val context = LocalContext.current
@@ -2339,6 +2404,9 @@ private fun SearchPane(
     val gridState = rememberLazyGridState(cacheWindow = gridCacheWindow)
     val searchFieldFocus = remember { FocusRequester() }
     val firstSearchResultFocus = remember { FocusRequester() }
+    val micBtnFocus = remember { FocusRequester() }
+    val voiceStopFocus = remember { FocusRequester() }
+    var hadVoiceOverlayFocus by remember { mutableStateOf(false) }
 
     fun showSystemKeyboard() {
         runCatching { searchFieldFocus.requestFocus() }
@@ -2384,13 +2452,28 @@ private fun SearchPane(
         liveVoicePartial = ""
     }
 
-    DisposableEffect(Unit) {
+    val searchLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(searchLifecycleOwner) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                stopInlineVoice()
+            }
+        }
+        searchLifecycleOwner.lifecycle.addObserver(obs)
         onDispose {
+            searchLifecycleOwner.lifecycle.removeObserver(obs)
+            stopInlineVoice()
+            onVoiceListeningChanged(false)
+        }
+    }
+
+    LaunchedEffect(anyModalOpen, curtainOpen) {
+        if ((anyModalOpen || curtainOpen) && isVoiceListening) {
             stopInlineVoice()
         }
     }
 
-    BackHandler(enabled = isVoiceListening) {
+    BackHandler(enabled = isVoiceListening && !anyModalOpen && !curtainOpen) {
         stopInlineVoice()
     }
 
@@ -2423,10 +2506,24 @@ private fun SearchPane(
         }
     }
 
-    fun startInlineVoiceRecognition() {
+    LaunchedEffect(isVoiceListening) {
+        onVoiceListeningChanged(isVoiceListening)
         if (isVoiceListening) {
+            hadVoiceOverlayFocus = true
+            withFrameNanos { }
+            runCatching { voiceStopFocus.requestFocus() }
+        } else if (hadVoiceOverlayFocus) {
+            hadVoiceOverlayFocus = false
+            withFrameNanos { }
+            runCatching { micBtnFocus.requestFocus() }
+        }
+    }
+
+    fun startInlineVoiceRecognition() {
+        val wasListening = isVoiceListening
+        if (wasListening || speechRecognizerRef != null) {
             stopInlineVoice()
-            return
+            if (wasListening) return
         }
         voiceStatusHint = ""
         keyboardController?.hide()
@@ -2448,6 +2545,7 @@ private fun SearchPane(
 
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                if (speechRecognizerRef !== sr) return
                 isVoiceListening = true
             }
             override fun onBeginningOfSpeech() {}
@@ -2455,6 +2553,7 @@ private fun SearchPane(
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
             override fun onError(error: Int) {
+                if (speechRecognizerRef !== sr) return
                 stopInlineVoice()
                 if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                     voiceStatusHint = "Не расслышал — нажмите на микрофон и повторите."
@@ -2463,6 +2562,7 @@ private fun SearchPane(
                 }
             }
             override fun onResults(resultsBundle: Bundle?) {
+                if (speechRecognizerRef !== sr) return
                 val spoken = resultsBundle
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -2474,6 +2574,7 @@ private fun SearchPane(
                 }
             }
             override fun onPartialResults(partialResults: Bundle?) {
+                if (speechRecognizerRef !== sr) return
                 val partial = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -2523,6 +2624,7 @@ private fun SearchPane(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .focusProperties { canFocus = !isVoiceListening }
                 .padding(start = 40.dp, end = 40.dp, top = 20.dp, bottom = 20.dp)
         ) {
             // Zona-style clean top Search Bar: [ 🎤 ]  [ 🔍 Поиск... ✕ ] (always opens Android system keyboard on click/OK!)
@@ -2554,6 +2656,7 @@ private fun SearchPane(
                         }
                         .then(if (rememberedKey == "search_voice") Modifier.focusRequester(resumeStageFocus) else Modifier)
                         .focusRequester(stageFallbackFocus)
+                        .focusRequester(micBtnFocus)
                         .onFocusChanged {
                             micFocused = it.isFocused
                             if (it.isFocused) recordFocus("search_voice")
@@ -2804,14 +2907,27 @@ private fun SearchPane(
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.focusGroup()
                 ) {
+                    var stopFocused by remember { mutableStateOf(false) }
                     Surface(
-                        color = Color(0xFF0284C7),
+                        color = if (stopFocused) Color(0xFF0EA5E9) else Color(0xFF0284C7),
                         shape = CircleShape,
-                        border = BorderStroke(4.dp, palette.accentSky.copy(alpha = 0.65f)),
+                        border = BorderStroke(
+                            width = if (stopFocused) 4.dp else 2.5.dp,
+                            color = if (stopFocused) palette.focusBorder else palette.accentSky.copy(alpha = 0.65f)
+                        ),
                         modifier = Modifier
                             .size(92.dp)
+                            .focusProperties {
+                                left = voiceStopFocus
+                                right = voiceStopFocus
+                                up = voiceStopFocus
+                                down = voiceStopFocus
+                            }
+                            .focusRequester(voiceStopFocus)
+                            .onFocusChanged { stopFocused = it.isFocused }
                             .tvClickable(onClick = { stopInlineVoice() })
                     ) {
                         Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
@@ -2896,9 +3012,13 @@ private fun LiveTvPane(
     val categories = remember(channels) {
         listOf("Все") + channels.map { it.category }.distinct()
     }
-    val filtered = remember(channels, selectedCategory) {
-        if (selectedCategory == "Все") channels
-        else channels.filter { it.category == selectedCategory }
+    LaunchedEffect(categories) {
+        if (selectedCategory !in categories) selectedCategory = "Все"
+    }
+    val effectiveCategory = if (selectedCategory in categories) selectedCategory else "Все"
+    val filtered = remember(channels, effectiveCategory) {
+        if (effectiveCategory == "Все") channels
+        else channels.filter { it.category == effectiveCategory }
     }
 
     if (isLoading && channels.isEmpty()) {
@@ -3127,7 +3247,7 @@ private fun TvChannelRow(
                 val cur = channel.currentProgram
                 if (cur != null) {
                     val range = remember(cur.startEpochMs, cur.stopEpochMs) {
-                        val fmt = TvTimeFormatter.get()!!
+                        val fmt = TvTimeFormatter.get() ?: SimpleDateFormat("HH:mm", Locale.getDefault())
                         "${fmt.format(Date(cur.startEpochMs))}–${fmt.format(Date(cur.stopEpochMs))}"
                     }
                     Text(
@@ -3380,6 +3500,7 @@ private fun LibraryPane(
 
         item(key = "lib_updates", contentType = "lib_panel") {
             val shape = RoundedCornerShape(16.dp)
+            val availRel = updateState.availableRelease
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -3389,33 +3510,36 @@ private fun LibraryPane(
                     .padding(horizontal = 18.dp, vertical = 14.dp)
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val installedVersionName = remember(context) {
+                        com.k1romusic.limio.update.LimioUpdateManager.installedVersionName(context)
+                    }
                     Text(
-                        text = "Версия приложения · LIMIO v${com.k1romusic.limio.update.LimioUpdateManager.installedVersionName(context)}",
+                        text = "Версия приложения · LIMIO v$installedVersionName",
                         color = palette.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
                     val updSubtitle = when {
                         updateState.isChecking -> "Проверяем наличие обновлений на сервере…"
-                        updateState.availableRelease != null ->
-                            "Доступна новая версия v${updateState.availableRelease!!.versionName} — нажмите для обновления"
+                        availRel != null ->
+                            "Доступна новая версия v${availRel.versionName} — нажмите для обновления"
                         updateState.statusNotice.isNotBlank() -> updateState.statusNotice
                         else -> "Автоматическая проверка обновлений и зеркал при каждом запуске"
                     }
                     Text(
                         text = updSubtitle,
-                        color = if (updateState.availableRelease != null) palette.accentSky else palette.textSecondary,
+                        color = if (availRel != null) palette.accentSky else palette.textSecondary,
                         fontSize = 12.sp
                     )
                 }
                 Spacer(Modifier.width(12.dp))
                 LimioActionButton(
-                    text = if (updateState.availableRelease != null) {
-                        "Обновить до v${updateState.availableRelease!!.versionName}"
+                    text = if (availRel != null) {
+                        "Обновить до v${availRel.versionName}"
                     } else {
                         "Проверить обновления"
                     },
-                    primary = updateState.availableRelease != null,
+                    primary = availRel != null,
                     modifier = Modifier
                         .then(if (rememberedKey == "lib_btn_update") Modifier.focusRequester(resumeStageFocus) else Modifier)
                         .then(if (updateBtnIsFallback) Modifier.focusRequester(stageFallbackFocus) else Modifier)
@@ -3465,9 +3589,13 @@ private fun LibraryPane(
         }
 
         item(key = "lib_diagnostics", contentType = "lib_panel") {
-            var logSizeKb by remember { mutableStateOf(LimioLogger.getLogSizeKb()) }
+            var logSizeKb by remember { mutableLongStateOf(0L) }
             var reportBtnStatus by remember { mutableStateOf("") }
             var sendingReport by remember { mutableStateOf(false) }
+            val diagScope = rememberCoroutineScope()
+            LaunchedEffect(sendingReport) {
+                logSizeKb = withContext(Dispatchers.IO) { LimioLogger.getLogSizeKb() }
+            }
             val shape = RoundedCornerShape(16.dp)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -3522,9 +3650,13 @@ private fun LibraryPane(
                             .then(if (clearLogsIsFallback) Modifier.focusRequester(stageFallbackFocus) else Modifier)
                             .onFocusChanged { if (it.isFocused) recordFocus("lib_btn_clear_logs", isTopRegion = false) },
                         onClick = {
-                            LimioLogger.clearLogs()
-                            logSizeKb = LimioLogger.getLogSizeKb()
                             reportBtnStatus = ""
+                            diagScope.launch {
+                                logSizeKb = withContext(Dispatchers.IO) {
+                                    LimioLogger.clearLogs()
+                                    LimioLogger.getLogSizeKb()
+                                }
+                            }
                         }
                     )
                 }

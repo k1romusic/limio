@@ -69,6 +69,7 @@ import com.k1romusic.limio.model.PersonDetails
 import com.k1romusic.limio.model.TorrentReleaseOption
 import com.k1romusic.limio.model.TrailerItem
 import com.k1romusic.limio.util.TvCapabilities
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -136,7 +137,7 @@ fun DetailsScreen(vm: LimioViewModel) {
         return
     }
 
-    val det = details!!
+    val det = details ?: return
     val savedEntry = history.firstOrNull { it.mediaKey == det.mediaKey }
     val isFav = favorites.any { it.mediaKey == det.mediaKey }
 
@@ -185,13 +186,17 @@ fun DetailsScreen(vm: LimioViewModel) {
             )
         }
 
+        val uniqueCast = remember(det.cast) {
+            det.cast.filter { it.id > 0 && it.name.isNotBlank() }.distinctBy { it.id }
+        }
+
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(start = 42.dp, end = 42.dp, top = 0.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
             modifier = Modifier
                 .fillMaxSize()
-                .focusProperties { canFocus = sourceTarget == null }
+                .focusProperties { canFocus = sourceTarget == null && !isQuickStarting && !isLaunchingTrailer }
         ) {
             // Compact, uncropped Hero Card (top=0 scrollOffset lock -> ZERO vertical shift between buttons!)
             item(key = "details_hero", contentType = "details_hero") {
@@ -299,8 +304,9 @@ fun DetailsScreen(vm: LimioViewModel) {
                                     } else {
                                         buildString {
                                             append("▶ Продолжить")
-                                            if (det.isSeries && savedEntry.seasonNumber > 0) {
-                                                append(" · С${savedEntry.seasonNumber} Е${savedEntry.episodeNumber}")
+                                            if (det.isSeries && savedEntry.episodeNumber > 0) {
+                                                val sShort = if (savedEntry.seasonNumber == 0) "Спецвыпуски" else "С${savedEntry.seasonNumber}"
+                                                append(" · $sShort Е${savedEntry.episodeNumber}")
                                             }
                                             val mins = savedEntry.positionMs / 60_000L
                                             if (mins > 0) append(" (${mins} мин)")
@@ -311,7 +317,7 @@ fun DetailsScreen(vm: LimioViewModel) {
                                         primary = true,
                                         modifier = Modifier.focusRequester(primaryBtnFocus),
                                         onClick = {
-                                            val s = if (det.isSeries) savedEntry.seasonNumber.coerceAtLeast(1) else 0
+                                            val s = if (det.isSeries) savedEntry.seasonNumber.coerceAtLeast(0) else 0
                                             val e = if (det.isSeries) savedEntry.episodeNumber.coerceAtLeast(1) else 0
                                             vm.playQuickBest(det, s, e, savedEntry.positionMs)
                                         }
@@ -319,7 +325,7 @@ fun DetailsScreen(vm: LimioViewModel) {
                                 } else {
                                     val watchText = when {
                                         isQuickStarting -> "⏳ Запускаем..."
-                                        det.isSeries -> "▶ Смотреть · С$selectedSeason Е1"
+                                        det.isSeries -> if (selectedSeason == 0) "▶ Смотреть · Спецвыпуски Е1" else "▶ Смотреть · С$selectedSeason Е1"
                                         else -> "▶ Смотреть"
                                     }
                                     LimioActionButton(
@@ -430,8 +436,9 @@ fun DetailsScreen(vm: LimioViewModel) {
             if (det.isSeries && det.seasons.isNotEmpty()) {
                 item(key = "details_seasons", contentType = "details_seasons") {
                     Column {
+                        val regSeasonCount = det.seasons.count { it.seasonNumber > 0 }
                         Text(
-                            text = "Все сезоны и серии (${det.seasons.count { it.seasonNumber > 0 }} сез.)",
+                            text = if (regSeasonCount > 0) "Все сезоны и серии ($regSeasonCount сез.)" else "Спецвыпуски и серии",
                             color = palette.textPrimary,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
@@ -525,7 +532,7 @@ fun DetailsScreen(vm: LimioViewModel) {
             }
 
             // Clickable Actors -> Full Filmography
-            if (det.cast.isNotEmpty()) {
+            if (uniqueCast.isNotEmpty()) {
                 item(key = "details_cast", contentType = "details_cast_shelf") {
                     Column {
                         Text(
@@ -540,7 +547,7 @@ fun DetailsScreen(vm: LimioViewModel) {
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             items(
-                                items = det.cast,
+                                items = uniqueCast,
                                 key = { it.id },
                                 contentType = { "actor_chip" }
                             ) { actor ->
@@ -585,6 +592,9 @@ fun DetailsScreen(vm: LimioViewModel) {
             }
         }
         // Instant Apple Liquid Glass Launch Modal when user presses Смотреть / Продолжить / Episode / Трейлер!
+        BackHandler(enabled = (isQuickStarting || isLaunchingTrailer) && sourceTarget == null) {
+            vm.cancelPendingLaunch()
+        }
         if ((isQuickStarting || isLaunchingTrailer) && sourceTarget == null) {
             val statusCaption = when {
                 isLaunchingTrailer -> "Запускаем трейлер Full HD…"
@@ -595,10 +605,11 @@ fun DetailsScreen(vm: LimioViewModel) {
                 if (det.year.isNotBlank()) add(det.year)
                 if (det.isSeries) {
                     val targetPair = quickStartTarget
-                    if (targetPair != null && targetPair.first > 0 && targetPair.second > 0) {
-                        add("Сезон ${targetPair.first} · Серия ${targetPair.second}")
+                    if (targetPair != null && targetPair.first >= 0 && targetPair.second > 0) {
+                        val sLabel = if (targetPair.first == 0) "Спецвыпуски" else "Сезон ${targetPair.first}"
+                        add("$sLabel · Серия ${targetPair.second}")
                     } else {
-                        add("Сезон $selectedSeason")
+                        add(if (selectedSeason == 0) "Спецвыпуски" else "Сезон $selectedSeason")
                     }
                 }
             }.joinToString(" · ")
@@ -646,10 +657,11 @@ fun DetailsScreen(vm: LimioViewModel) {
                             primary = true,
                             onClick = {
                                 val targetPair = quickStartTarget
-                                val s = if (det.isSeries) (targetPair?.first?.takeIf { it > 0 } ?: selectedSeason) else 0
+                                val s = if (det.isSeries) (targetPair?.first?.takeIf { it >= 0 } ?: selectedSeason) else 0
                                 val e = if (det.isSeries) (targetPair?.second?.takeIf { it > 0 } ?: 1) else 0
                                 openedPickerSource = 1
                                 vm.clearQuickStartNotice()
+                                if (det.isSeries && s != selectedSeason) vm.selectSeason(det.id, s)
                                 vm.openTorrentPicker(s, e)
                             }
                         )
@@ -659,8 +671,9 @@ fun DetailsScreen(vm: LimioViewModel) {
         }
 
         // INLINE FOCUS-LOCKED TORRENT & VOICE PICKER OVERLAY (zero OS Dialog flicker, 100% deterministic TV D-Pad!)
-        if (sourceTarget != null) {
-            val (targetS, targetE) = sourceTarget!!
+        val sourceTargetSnap = sourceTarget
+        if (sourceTargetSnap != null) {
+            val (targetS, targetE) = sourceTargetSnap
             val resumeMs = if (savedEntry != null &&
                 savedEntry.seasonNumber == targetS &&
                 savedEntry.episodeNumber == targetE
@@ -672,7 +685,8 @@ fun DetailsScreen(vm: LimioViewModel) {
 
             BackHandler(onBack = closeOverlay)
 
-            val pickerEpisodes = episodes.filter { it.isReleased }.ifEmpty { episodes }
+            val matchingSeasonEps = if (det.isSeries) episodes.filter { it.seasonNumber == targetS } else episodes
+            val pickerEpisodes = matchingSeasonEps.filter { it.isReleased }.ifEmpty { matchingSeasonEps }
 
             SourceAndVoicePickerOverlay(
                 details = det,
@@ -697,9 +711,6 @@ fun DetailsScreen(vm: LimioViewModel) {
                         savedEntry.seasonNumber == targetS &&
                         savedEntry.episodeNumber == chosenEp
                     ) savedEntry.positionMs else 0L
-                    if (det.isSeries && chosenEp > 0 && chosenEp != targetE) {
-                        vm.updateSourcePickerEpisode(chosenEp)
-                    }
                     vm.playTorrentRelease(det, tor, targetS, chosenEp, epResume)
                 },
                 onSelectTrailer = { tr ->
@@ -716,6 +727,20 @@ fun DetailsScreen(vm: LimioViewModel) {
                 withFrameNanos { }
                 runCatching {
                     if (restoreId == 2) onlineBtnFocus.requestFocus() else torrentBtnFocus.requestFocus()
+                }
+            }
+        }
+
+        val launchOverlayActive = isQuickStarting || isLaunchingTrailer
+        var wasLaunchOverlayOpen by remember { mutableStateOf(false) }
+        LaunchedEffect(launchOverlayActive, sourceTarget) {
+            if (launchOverlayActive && sourceTarget == null) {
+                wasLaunchOverlayOpen = true
+            } else if (!launchOverlayActive && wasLaunchOverlayOpen) {
+                wasLaunchOverlayOpen = false
+                if (sourceTarget == null) {
+                    withFrameNanos { }
+                    runCatching { primaryBtnFocus.requestFocus() }
                 }
             }
         }
@@ -868,11 +893,12 @@ private fun SourceAndVoicePickerOverlay(
     val onlineTabFocus = remember { FocusRequester() }
     val firstRowFocus = remember { FocusRequester() }
     var autoFocusedListOnce by remember { mutableStateOf(false) }
+    var focusFirstRowTick by remember { mutableIntStateOf(0) }
 
     val onlineList = sources?.onlineStreams.orEmpty()
     val torrentList = sources?.torrents.orEmpty()
-    val waitingForTorrents = (isLoadingTorrents || (isLoading && onlineList.isEmpty())) && torrentList.isEmpty()
-    val waitingForOnline = (isLoadingOnline || (isLoading && torrentList.isEmpty())) && onlineList.isEmpty()
+    val waitingForTorrents = isLoadingTorrents && torrentList.isEmpty()
+    val waitingForOnline = isLoadingOnline && onlineList.isEmpty()
     val waitingForTrailers = isLoadingTrailers && trailers.isEmpty()
 
     LaunchedEffect(Unit) {
@@ -882,7 +908,7 @@ private fun SourceAndVoicePickerOverlay(
         }
     }
 
-    LaunchedEffect(isLoading, onlineList.size, torrentList.size, activeTab) {
+    LaunchedEffect(isLoading, isLoadingTorrents, isLoadingOnline, onlineList.size, torrentList.size, activeTab) {
         if (!autoFocusedListOnce) {
             val activeHasRows = (activeTab == 1 && torrentList.isNotEmpty()) || (activeTab == 0 && onlineList.isNotEmpty())
             if (activeHasRows) {
@@ -890,6 +916,14 @@ private fun SourceAndVoicePickerOverlay(
                 delay(60)
                 runCatching { firstRowFocus.requestFocus() }
             }
+        }
+    }
+
+    LaunchedEffect(focusFirstRowTick) {
+        if (focusFirstRowTick > 0) {
+            withFrameNanos { }
+            runCatching { firstRowFocus.requestFocus() }
+                .onFailure { runCatching { torrentTabFocus.requestFocus() } }
         }
     }
 
@@ -919,7 +953,17 @@ private fun SourceAndVoicePickerOverlay(
         }
     }
 
-    val filteredTorrents = remember(torrentList, selectedStudioFilter, qualityCapFilter, dynamicRangeFilter, unlimitedNetworkMode, tvCaps) {
+    val filteredTorrents = remember(
+        torrentList,
+        selectedStudioFilter,
+        qualityCapFilter,
+        dynamicRangeFilter,
+        unlimitedNetworkMode,
+        tvCaps,
+        episodes.size,
+        details.isSeries,
+        preferredStudio
+    ) {
         fun matchesRange(t: TorrentReleaseOption): Boolean = when (dynamicRangeFilter) {
             "AUTO_TV" -> when {
                 tvCaps.supportsDolbyVision -> true
@@ -951,7 +995,10 @@ private fun SourceAndVoicePickerOverlay(
             studioOk && qualityOk && rangeOk && netOk
         }
 
-        val candidatePool = if (base.isEmpty() && (!unlimitedNetworkMode || dynamicRangeFilter == "AUTO_TV" || qualityCapFilter != 0)) {
+        val hasExplicitQualityOrColorFilter = qualityCapFilter != 0 ||
+            dynamicRangeFilter == "SDR" ||
+            dynamicRangeFilter == "HDR"
+        val candidatePool = if (base.isEmpty() && !hasExplicitQualityOrColorFilter && (!unlimitedNetworkMode || dynamicRangeFilter == "AUTO_TV")) {
             torrentList.filter { t ->
                 selectedStudioFilter == "Все озвучки" ||
                     t.studios.any { VoiceNormalizer.studioMatchesPreference(it, selectedStudioFilter) }
@@ -1044,8 +1091,9 @@ private fun SourceAndVoicePickerOverlay(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        val headerSub = if (details.isSeries && seasonNumber > 0) {
-                            "${details.title} · Сезон $seasonNumber, Серия $episodeNumber"
+                        val headerSub = if (details.isSeries && seasonNumber >= 0 && episodeNumber > 0) {
+                            val sLabel = if (seasonNumber == 0) "Спецвыпуски" else "Сезон $seasonNumber"
+                            "${details.title} · $sLabel, Серия $episodeNumber"
                         } else {
                             "${details.title} (${details.year})"
                         }
@@ -1080,7 +1128,7 @@ private fun SourceAndVoicePickerOverlay(
                     contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    item {
+                    item(key = "tab_torrents") {
                         val torrentTabCount = if (waitingForTorrents) "…" else filteredTorrents.size.toString()
                         LimioActionButton(
                             text = "⚡ Торренты ($torrentTabCount)",
@@ -1090,7 +1138,7 @@ private fun SourceAndVoicePickerOverlay(
                             onClick = { activeTab = 1 }
                         )
                     }
-                    item {
+                    item(key = "tab_online") {
                         val onlineTabCount = if (waitingForOnline) "…" else filteredOnline.size.toString()
                         LimioActionButton(
                             text = "☁ Онлайн ($onlineTabCount)",
@@ -1101,7 +1149,7 @@ private fun SourceAndVoicePickerOverlay(
                         )
                     }
                     if (trailers.isNotEmpty()) {
-                        item {
+                        item(key = "tab_trailers") {
                             LimioActionButton(
                                 text = "🎬 Трейлеры (${trailers.size})",
                                 primary = activeTab == 2,
@@ -1112,7 +1160,7 @@ private fun SourceAndVoicePickerOverlay(
                     }
 
                     if (activeTab == 0 || activeTab == 1) {
-                        item {
+                        item(key = "filter_quality") {
                             val qLabel = when (qualityCapFilter) {
                                 2160 -> "Качество: 4K UHD"
                                 1080 -> "Качество: 1080p"
@@ -1135,7 +1183,7 @@ private fun SourceAndVoicePickerOverlay(
                     }
 
                     if (activeTab == 1) {
-                        item {
+                        item(key = "filter_hdr") {
                             val drLabel = when (dynamicRangeFilter) {
                                 "AUTO_TV" -> when {
                                     tvCaps.supportsDolbyVision -> "Цвет: Авто (DV + HDR)"
@@ -1159,7 +1207,7 @@ private fun SourceAndVoicePickerOverlay(
                                 }
                             )
                         }
-                        item {
+                        item(key = "filter_network") {
                             LimioActionButton(
                                 text = if (unlimitedNetworkMode) "Сеть: Все раздачи" else "Сеть: Быстрые",
                                 selected = unlimitedNetworkMode,
@@ -1192,7 +1240,11 @@ private fun SourceAndVoicePickerOverlay(
                         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(allStudios) { studio ->
+                        items(
+                            items = allStudios,
+                            key = { studio -> "studio_$studio" },
+                            contentType = { "studio_filter_chip" }
+                        ) { studio ->
                             LimioActionButton(
                                 text = studio,
                                 selected = selectedStudioFilter == studio,
@@ -1265,9 +1317,13 @@ private fun SourceAndVoicePickerOverlay(
                     ) {
                         if (activeTab == 0) {
                             if (filteredOnline.isEmpty()) {
-                                item {
+                                item(key = "empty_online") {
                                     Text(
-                                        text = "Для выбранного фильтра переключитесь на «⚡ Торренты» выше или выберите «Все озвучки».",
+                                        text = if (onlineList.isEmpty()) {
+                                            "Онлайн-потоки пока не найдены. Переключитесь на «⚡ Торренты» выше."
+                                        } else {
+                                            "Для выбранного фильтра переключитесь на «⚡ Торренты» выше или выберите «Все озвучки»."
+                                        },
                                         color = palette.textSecondary,
                                         fontSize = 14.sp,
                                         modifier = Modifier.padding(vertical = 20.dp)
@@ -1289,14 +1345,20 @@ private fun SourceAndVoicePickerOverlay(
                             }
                         } else if (activeTab == 1) {
                             if (filteredTorrents.isEmpty()) {
-                                item {
+                                item(key = "empty_torrents") {
                                     Column(modifier = Modifier.padding(vertical = 18.dp)) {
                                         Text(
-                                            text = "По выбранным фильтрам подходящих раздач не найдено.",
+                                            text = if (torrentList.isEmpty()) {
+                                                "Торрент-раздачи для этого материала пока не найдены."
+                                            } else {
+                                                "По выбранным фильтрам подходящих раздач не найдено."
+                                            },
                                             color = palette.textSecondary,
                                             fontSize = 14.sp
                                         )
-                                        if (qualityCapFilter != 0 || dynamicRangeFilter != "ANY" || selectedStudioFilter != "Все озвучки" || !unlimitedNetworkMode) {
+                                        if (torrentList.isNotEmpty() &&
+                                            (qualityCapFilter != 0 || dynamicRangeFilter != "ANY" || selectedStudioFilter != "Все озвучки" || !unlimitedNetworkMode)
+                                        ) {
                                             Spacer(Modifier.height(10.dp))
                                             LimioActionButton(
                                                 text = "Показать все раздачи (${torrentList.size})",
@@ -1306,6 +1368,7 @@ private fun SourceAndVoicePickerOverlay(
                                                     dynamicRangeFilter = "ANY"
                                                     selectedStudioFilter = "Все озвучки"
                                                     unlimitedNetworkMode = true
+                                                    focusFirstRowTick++
                                                 }
                                             )
                                         }
@@ -1342,7 +1405,7 @@ private fun SourceAndVoicePickerOverlay(
                             }
                         } else {
                             if (trailers.isEmpty()) {
-                                item {
+                                item(key = "empty_trailers") {
                                     Text(
                                         text = "Для этого проекта русских трейлеров пока не найдено.",
                                         color = palette.textSecondary,
@@ -1380,8 +1443,9 @@ private fun SourceAndVoicePickerOverlay(
         }
 
         // IMMEDIATE EPISODE SELECTOR STEP WHEN LAUNCHING A SERIES TORRENT PACK!
-        if (pendingSeriesTorrent != null) {
-            val chosenTor = pendingSeriesTorrent!!
+        val pendingSeriesTorrentSnap = pendingSeriesTorrent
+        if (pendingSeriesTorrentSnap != null) {
+            val chosenTor = pendingSeriesTorrentSnap
             val partialCap = remember(chosenTor.title, episodes.size) {
                 extractPartialTorrentMaxEpisode(chosenTor.title, episodes.size)
             }
@@ -1393,7 +1457,12 @@ private fun SourceAndVoicePickerOverlay(
 
             LaunchedEffect(chosenTor.id) {
                 if (selEpIndex > 2) {
-                    runCatching { epListState.scrollToItem((selEpIndex - 1).coerceAtLeast(0)) }
+                    try {
+                        epListState.scrollToItem((selEpIndex - 1).coerceAtLeast(0))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                    }
                 }
                 withFrameNanos { }
                 runCatching { targetEpFocus.requestFocus() }
@@ -1417,6 +1486,7 @@ private fun SourceAndVoicePickerOverlay(
                         .pointerInput(Unit) { detectTapGestures { } }
                         .padding(horizontal = 26.dp, vertical = 20.dp)
                 ) {
+                    val pickSeasonTitle = if (seasonNumber == 0) "Спецвыпуски" else "Сезон $seasonNumber"
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1424,7 +1494,7 @@ private fun SourceAndVoicePickerOverlay(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Выберите серию для запуска · Сезон $seasonNumber",
+                                text = "Выберите серию для запуска · $pickSeasonTitle",
                                 color = palette.textPrimary,
                                 fontSize = 19.sp,
                                 fontWeight = FontWeight.Bold
@@ -1488,10 +1558,10 @@ private fun SourceAndVoicePickerOverlay(
                             OnlineStreamRowItem(
                                 option = OnlineStreamOption(
                                     id = "pick_ep_${ep.episodeNumber}",
-                                    providerName = subMeta.ifBlank { "Сезон $seasonNumber" },
+                                    providerName = subMeta.ifBlank { pickSeasonTitle },
                                     studioName = epTitleText,
                                     qualityLabel = if (outOfPack) "Нет в паке" else "▶ Запустить",
-                                    audioFormatLabel = if (ep.episodeNumber == episodeNumber) "Выбранная серия" else "Сезон $seasonNumber",
+                                    audioFormatLabel = if (ep.episodeNumber == episodeNumber) "Выбранная серия" else pickSeasonTitle,
                                     streamUrl = "",
                                     warningLabel = if (outOfPack) "1–$partialCap сер." else ""
                                 ),
@@ -1820,6 +1890,24 @@ fun PersonFilmographyScreen(
                     color = palette.accentSky,
                     modifier = Modifier.align(Alignment.Center)
                 )
+            } else {
+                LaunchedEffect(Unit) {
+                    withFrameNanos { }
+                    runCatching { backBtnFocus.requestFocus() }
+                }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    Text("Не удалось загрузить фильмографию", color = palette.textPrimary, fontSize = 18.sp)
+                    Spacer(Modifier.height(14.dp))
+                    LimioActionButton(
+                        text = "← Назад",
+                        primary = true,
+                        modifier = Modifier.focusRequester(backBtnFocus),
+                        onClick = onBack
+                    )
+                }
             }
             return
         }
@@ -1828,7 +1916,7 @@ fun PersonFilmographyScreen(
         val series = person.credits.filter { it.mediaType == "tv" }
 
         LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(22.dp)) {
-            item {
+            item(key = "person_header") {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(22.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1889,7 +1977,7 @@ fun PersonFilmographyScreen(
             }
 
             if (isLoading && series.isEmpty() && movies.isEmpty()) {
-                item {
+                item(key = "person_loading") {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),

@@ -43,7 +43,9 @@ class MainActivity : ComponentActivity() {
         enableImmersiveCinemaWindow()
         vm.refreshTvCapabilities(this)
         TvCapabilitiesDetector.ensureFluidUiDisplayMode(this)
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val isDark by vm.storage.isDarkTheme.collectAsStateWithLifecycle()
@@ -158,15 +160,20 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         com.k1romusic.limio.util.LimioLogger.setForegroundState(true)
+        runCatching {
+            val nm = getSystemService(android.content.Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            nm?.cancel(com.k1romusic.limio.update.LimioUpdateManager.OTA_RELAUNCH_NOTIFICATION_ID)
+        }
         if (vm.currentRoute.value !is ScreenRoute.Player) {
             TvCapabilitiesDetector.ensureFluidUiDisplayMode(this)
             vm.checkUpdatesOnResumeIfStale()
         }
-        vm.updateManager.onActivityResumed(this)
+        vm.onActivityResumed(this)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
@@ -186,6 +193,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         // 1) Compose 1.7+ maps KEYCODE_BACK / KEYCODE_ESCAPE to FocusDirection.Exit inside Modifier.focusGroup(),
         //    silently consuming Back before ComponentActivity.onBackPressed() can invoke BackHandler.
@@ -231,7 +239,8 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         val dataStr = intent?.dataString.orEmpty()
-        if (dataStr.startsWith("magnet:?")) {
+        if (dataStr.startsWith("magnet:?", ignoreCase = true)) {
+            intent?.data = null
             vm.playExternalMagnet(dataStr)
         }
     }

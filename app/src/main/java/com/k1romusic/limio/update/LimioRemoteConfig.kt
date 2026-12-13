@@ -3,6 +3,7 @@ package com.k1romusic.limio.update
 import android.content.Context
 import com.k1romusic.limio.network.LimioNetwork
 import com.k1romusic.limio.util.LimioLogger
+import com.k1romusic.limio.util.optCleanString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -51,7 +52,7 @@ object LimioRemoteConfig {
     suspend fun refreshAsync(context: Context) = withContext(Dispatchers.IO) {
         initFromCache(context)
         for (url in CONFIG_URLS) {
-            val raw = LimioNetwork.getString(url) ?: continue
+            val raw = LimioNetwork.getStringCancellable(url, requireHttps = true) ?: continue
             if (applyJson(raw)) {
                 context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
@@ -71,7 +72,8 @@ object LimioRemoteConfig {
         catalogMirrors = parseCleanUrlArray(obj.optJSONArray("catalogMirrors"))
         embedMirrors = parseCleanUrlArray(obj.optJSONArray("embedMirrors"))
         torrentIndexers = parseCleanUrlArray(obj.optJSONArray("torrentIndexers"))
-        bwaBaseUrl = obj.optString("bwaBaseUrl", "").trim().trimEnd('/')
+        val rawBwa = obj.optCleanString("bwaBaseUrl").trimEnd('/')
+        bwaBaseUrl = if (rawBwa.startsWith("http://") || rawBwa.startsWith("https://")) rawBwa else ""
         true
     }.getOrDefault(false)
 
@@ -79,7 +81,7 @@ object LimioRemoteConfig {
         if (arr == null) return emptyList()
         val out = ArrayList<String>(arr.length())
         for (i in 0 until arr.length()) {
-            val u = arr.optString(i, "").trim().trimEnd('/')
+            val u = arr.optCleanString(i).trimEnd('/')
             if (u.startsWith("http://") || u.startsWith("https://")) {
                 out.add(u)
             }

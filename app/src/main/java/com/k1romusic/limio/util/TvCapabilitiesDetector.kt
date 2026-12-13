@@ -180,6 +180,7 @@ object TvCapabilitiesDetector {
 
         val appCtx = context.applicationContext
         val pm = appCtx.packageManager
+        @Suppress("DEPRECATION")
         val isTv = pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
             pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
 
@@ -219,8 +220,8 @@ object TvCapabilitiesDetector {
                     }
                     if (m.refreshRate > maxHz) maxHz = m.refreshRate
                     hzSet.add(m.refreshRate.roundToInt())
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        m.supportedHdrTypes.forEach { hdrTypesSet.add(it) }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        runCatching { m.supportedHdrTypes.forEach { hdrTypesSet.add(it) } }
                     }
                 }
                 @Suppress("DEPRECATION")
@@ -230,9 +231,7 @@ object TvCapabilitiesDetector {
                     hdrCaps.supportedHdrTypes?.forEach { hdrTypesSet.add(it) }
                     maxNits = hdrCaps.desiredMaxLuminance.roundToInt().coerceAtLeast(0)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wideColor = display.isWideColorGamut
-                }
+                wideColor = display.isWideColorGamut
             }
         }
 
@@ -278,7 +277,8 @@ object TvCapabilitiesDetector {
                             val has10 = caps?.profileLevels?.any {
                                 it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
                                     it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
-                                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+                                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                        it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
                             } ?: true
                             if (has10) hwHevc10 = true
                         }
@@ -286,7 +286,8 @@ object TvCapabilitiesDetector {
                             val caps = runCatching { info.getCapabilitiesForType(type) }.getOrNull()
                             val hasHdr = caps?.profileLevels?.any {
                                 it.profile == MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR ||
-                                    it.profile == MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR10Plus
+                                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                        it.profile == MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR10Plus)
                             } ?: false
                             if (hasHdr) hwVp9Hdr = true
                         }
@@ -450,7 +451,7 @@ object TvCapabilitiesDetector {
      * after exiting 24p cinema playback!
      */
     fun ensureFluidUiDisplayMode(activity: Activity?) {
-        if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        if (activity == null) return
         runCatching {
             val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 activity.display
@@ -488,7 +489,16 @@ object TvCapabilitiesDetector {
             ?: runCatching { Settings.System.getInt(cr, key) }.getOrNull()
     }
 
+    @android.annotation.SuppressLint("PrivateApi")
     private fun readSysProp(key: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            (key == "ro.soc.model" || key == "ro.board.platform")
+        ) {
+            val publicSoc = runCatching { Build.SOC_MODEL.orEmpty().trim() }.getOrDefault("")
+            if (publicSoc.isNotBlank() && !publicSoc.equals("unknown", ignoreCase = true)) {
+                return publicSoc
+            }
+        }
         return runCatching {
             val cls = Class.forName("android.os.SystemProperties")
             val m = cls.getMethod("get", String::class.java, String::class.java)

@@ -3,6 +3,7 @@ package com.k1romusic.limio.data
 import com.k1romusic.limio.model.TrailerItem
 import com.k1romusic.limio.network.LimioNetwork
 import com.k1romusic.limio.util.LimioLogger
+import com.k1romusic.limio.util.optCleanString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -15,7 +16,10 @@ import java.util.Locale
  */
 class TrailerRepository {
 
-    private val listCache = LinkedHashMap<String, List<TrailerItem>>(40, 0.75f, true)
+    private val listCache = object : LinkedHashMap<String, List<TrailerItem>>(48, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<TrailerItem>>?): Boolean =
+            size > 48
+    }
 
     suspend fun loadTrailers(
         mediaKey: String,
@@ -63,24 +67,24 @@ class TrailerRepository {
     suspend fun resolveStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {
         if (videoId.isBlank()) return@withContext null
         val url = "https://rutube.ru/api/play/options/$videoId/?no_404=true&referer=https://rutube.ru&format=json"
-        val raw = LimioNetwork.getString(url, mapOf("Referer" to "https://rutube.ru/")) ?: return@withContext null
+        val raw = LimioNetwork.getStringCancellable(url, mapOf("Referer" to "https://rutube.ru/")) ?: return@withContext null
         runCatching {
             val obj = JSONObject(raw)
-            val m3u8 = obj.optJSONObject("video_balancer")?.optString("m3u8").orEmpty()
+            val m3u8 = obj.optJSONObject("video_balancer")?.optCleanString("m3u8").orEmpty()
             m3u8.takeIf { it.startsWith("http") }
         }.onFailure { err ->
             LimioLogger.warn("TRAILER", "Failed to resolve trailer stream for $videoId: ${err.message}")
         }.getOrNull()
     }
 
-    private fun searchRutubeTrailers(
+    private suspend fun searchRutubeTrailers(
         query: String,
         ruTitle: String,
         origTitle: String
     ): List<TrailerItem> {
         val enc = URLEncoder.encode(query, "UTF-8")
         val url = "https://rutube.ru/api/search/video/?query=$enc&format=json"
-        val raw = LimioNetwork.getString(url, mapOf("Referer" to "https://rutube.ru/")) ?: return emptyList()
+        val raw = LimioNetwork.getStringCancellable(url, mapOf("Referer" to "https://rutube.ru/")) ?: return emptyList()
         val results = runCatching { JSONObject(raw).optJSONArray("results") }.getOrNull() ?: return emptyList()
 
         val significantWords = (ruTitle.split(Regex("[^\\p{L}\\p{N}]+")) +
@@ -93,8 +97,8 @@ class TrailerRepository {
         for (i in 0 until minOf(results.length(), 14)) {
             val o = results.optJSONObject(i) ?: continue
             if (o.optBoolean("is_adult", false)) continue
-            val vid = o.optString("id")
-            val rawTitle = o.optString("title").replace(Regex("\\s+"), " ").trim()
+            val vid = o.optCleanString("id")
+            val rawTitle = o.optCleanString("title").replace(Regex("\\s+"), " ").trim()
             val dur = o.optInt("duration", 0)
             // Trailers & teasers are between 25 sec and 6 minutes (filters out full-movie uploads & long reviews)
             if (vid.isBlank() || rawTitle.isBlank() || dur !in 25..360) continue
@@ -109,8 +113,8 @@ class TrailerRepository {
             val matchesTitle = significantWords.isEmpty() || significantWords.any { lower.contains(it) }
             if (!looksLikeTrailer && !matchesTitle) continue
 
-            val thumb = o.optString("thumbnail_url")
-            val author = o.optJSONObject("author")?.optString("name").orEmpty()
+            val thumb = o.optCleanString("thumbnail_url")
+            val author = o.optJSONObject("author")?.optCleanString("name").orEmpty()
             items.add(
                 TrailerItem(
                     videoId = vid,

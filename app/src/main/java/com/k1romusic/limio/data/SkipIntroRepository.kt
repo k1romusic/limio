@@ -14,6 +14,8 @@ import org.json.JSONObject
  */
 object SkipIntroRepository {
 
+    private val SAFE_IMDB_ID_REGEX = Regex("""^tt\d{5,12}$""")
+
     fun fromEmbedded(embeddedSkips: List<SkipSegment>): EpisodeSkipSegments = EpisodeSkipSegments(
         intro = embeddedSkips.firstOrNull { it.kind == "intro" && it.endMs > it.startMs },
         recap = embeddedSkips.firstOrNull { it.kind == "recap" && it.endMs > it.startMs },
@@ -34,14 +36,15 @@ object SkipIntroRepository {
         val ads = embeddedSkips.filter { it.kind == "ads" && it.endMs > it.startMs }
         var noIntroConfirmed = false
 
-        if (imdbId.startsWith("tt") && (intro == null || outro == null)) {
-            val url = if (isSeries && seasonNumber > 0 && episodeNumber > 0) {
-                "https://api.introdb.app/segments?imdb_id=$imdbId&season=$seasonNumber&episode=$episodeNumber"
+        val cleanImdb = imdbId.trim()
+        if (SAFE_IMDB_ID_REGEX.matches(cleanImdb) && (intro == null || outro == null)) {
+            val url = if (isSeries && seasonNumber >= 0 && episodeNumber > 0) {
+                "https://api.introdb.app/segments?imdb_id=$cleanImdb&season=$seasonNumber&episode=$episodeNumber"
             } else {
-                "https://api.introdb.app/segments?imdb_id=$imdbId&is_movie=true"
+                "https://api.introdb.app/segments?imdb_id=$cleanImdb&is_movie=true"
             }
 
-            val raw = LimioNetwork.getString(url)
+            val raw = LimioNetwork.getStringCancellable(url)
             if (!raw.isNullOrBlank()) {
                 runCatching {
                     val obj = JSONObject(raw)

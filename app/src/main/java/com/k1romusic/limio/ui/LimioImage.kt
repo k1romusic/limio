@@ -306,7 +306,7 @@ object LimioImageCache {
             var fetched: ByteArray? = null
             val nowMs = System.currentTimeMillis()
             for ((prefix, candidateUrl) in candidates) {
-                val b = LimioNetwork.getBytes(candidateUrl)
+                val b = LimioNetwork.getBytesCancellable(candidateUrl)
                 if (b != null && b.size > 256) {
                     fetched = b
                     if (prefix.isNotEmpty()) {
@@ -321,7 +321,19 @@ object LimioImageCache {
             if (fetched != null) {
                 downloadedFromNet = true
                 runCatching {
-                    diskFile.writeBytes(fetched)
+                    val tmpFile = File(
+                        diskDir,
+                        "${diskFile.name}.${System.nanoTime()}.${tmpSeq.incrementAndGet()}.tmp"
+                    )
+                    try {
+                        tmpFile.writeBytes(fetched)
+                        if (!tmpFile.renameTo(diskFile)) {
+                            tmpFile.delete()
+                        }
+                    } catch (t: Throwable) {
+                        runCatching { tmpFile.delete() }
+                        throw t
+                    }
                     pruneDiskIfNeeded(diskDir)
                 }
             }
@@ -341,9 +353,14 @@ object LimioImageCache {
             }
         }
         if (decodedPair == null) {
-            return getFromMemory(rawUrl, maxPixelDim)?.let {
-                LoadedImageResult(it, fromNetwork = false)
+            val memAlt = getFromMemory(rawUrl, maxPixelDim)
+            if (memAlt != null) {
+                return LoadedImageResult(memAlt, fromNetwork = false)
             }
+            if (!downloadedFromNet) {
+                runCatching { diskFile.delete() }
+            }
+            return null
         }
         val (decoded, wasDownsampled) = decodedPair
         val imgBitmap = decoded.asImageBitmap()
@@ -430,6 +447,7 @@ object LimioImageCache {
     }
 
     private val writeCounter = AtomicInteger(0)
+    private val tmpSeq = AtomicInteger(0)
 
     private fun pruneDiskIfNeeded(dir: File) {
         if (writeCounter.incrementAndGet() % 50 != 0) return
@@ -439,14 +457,25 @@ object LimioImageCache {
             diskPruneExecutor.execute {
                 try {
                     runCatching {
-                        val files = dir.listFiles() ?: return@runCatching
+                        val allFiles = dir.listFiles() ?: return@runCatching
+                        val now = System.currentTimeMillis()
+                        val cacheFiles = ArrayList<File>(allFiles.size)
+                        for (f in allFiles) {
+                            if (f.name.endsWith(".tmp")) {
+                                if (now - f.lastModified() > 60_000L) {
+                                    runCatching { f.delete() }
+                                }
+                            } else {
+                                cacheFiles.add(f)
+                            }
+                        }
                         val maxFiles = if (BuildConfig.IS_LITE_EDITION) 180 else 380
                         val keepFiles = if (BuildConfig.IS_LITE_EDITION) 120 else 280
-                        if (files.size > maxFiles) {
+                        if (cacheFiles.size > maxFiles) {
                             // Snapshot lastModified BEFORE sorting so concurrent IO writes can NEVER violate TimSort contract!
-                            files.map { it to it.lastModified() }
+                            cacheFiles.map { it to it.lastModified() }
                                 .sortedBy { it.second }
-                                .take(files.size - keepFiles)
+                                .take(cacheFiles.size - keepFiles)
                                 .forEach { (f, _) -> runCatching { f.delete() } }
                         }
                     }

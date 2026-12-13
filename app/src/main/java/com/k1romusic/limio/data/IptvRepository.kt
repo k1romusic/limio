@@ -3,15 +3,19 @@ package com.k1romusic.limio.data
 import com.k1romusic.limio.model.TvChannel
 import com.k1romusic.limio.model.TvProgramItem
 import com.k1romusic.limio.network.LimioNetwork
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
+import java.io.BufferedInputStream
 import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -132,6 +136,19 @@ class IptvRepository {
             "тнт4" to "ТНТ4",
             "тнт 4" to "ТНТ4"
         )
+
+        internal fun wrapGzipIfMagicPresent(rawStream: InputStream): InputStream {
+            val buffered = BufferedInputStream(rawStream, 16 * 1024)
+            buffered.mark(4)
+            val b0 = buffered.read()
+            val b1 = buffered.read()
+            buffered.reset()
+            return if (b0 == 0x1f && b1 == 0x8b) {
+                GZIPInputStream(buffered, 16 * 1024)
+            } else {
+                buffered
+            }
+        }
     }
 
     @Volatile
@@ -152,7 +169,7 @@ class IptvRepository {
         val rawPlaylists = coroutineScope {
             PLAYLIST_URLS.map { url ->
                 async {
-                    withTimeoutOrNull(6_500L) { LimioNetwork.getString(url) }.orEmpty()
+                    withTimeoutOrNull(6_500L) { LimioNetwork.getStringCancellable(url) }.orEmpty()
                 }
             }.awaitAll().filter { it.isNotBlank() }
         }
@@ -206,25 +223,26 @@ class IptvRepository {
         (healthy + rest).distinct()
     }
 
-    private fun probeStreamAlive(url: String, headers: Map<String, String>): Boolean {
-        return runCatching {
+    private suspend fun probeStreamAlive(url: String, headers: Map<String, String>): Boolean {
+        return try {
+            currentCoroutineContext().ensureActive()
             val reqBuilder = Request.Builder().url(url).get()
             headers.forEach { (k, v) -> reqBuilder.header(k, v) }
             if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
                 reqBuilder.header("User-Agent", defaultUserAgentFor(url))
             }
-            probeClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) return@use false
+            LimioNetwork.executeStreamingCancellable(probeClient, reqBuilder.build()) { resp ->
+                if (!resp.isSuccessful) return@executeStreamingCancellable false
                 val finalUrl = resp.request.url.toString().lowercase(Locale.ROOT)
                 if (finalUrl.contains("rtk_block") || finalUrl.contains("zastavka") || finalUrl.contains("/block")) {
-                    return@use false
+                    return@executeStreamingCancellable false
                 }
                 val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
-                if (contentType.contains("text/html")) return@use false
-                val body = resp.body ?: return@use false
+                if (contentType.contains("text/html")) return@executeStreamingCancellable false
+                val body = resp.body ?: return@executeStreamingCancellable false
                 val buf = ByteArray(512)
                 val read = body.byteStream().read(buf)
-                if (read <= 0) return@use false
+                if (read <= 0) return@executeStreamingCancellable false
                 val head = String(buf, 0, read, Charsets.UTF_8)
                 val isHls = head.contains("#EXTM3U")
                 val isBinaryVideo = contentType.contains("mpegurl") ||
@@ -234,7 +252,11 @@ class IptvRepository {
                 val isBlockStub = head.contains("rtk_block", ignoreCase = true)
                 (isHls || isBinaryVideo) && !isBlockStub
             }
-        }.getOrDefault(false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     internal fun parseAndMergePlaylists(rawPlaylists: List<String>): List<TvChannel> {
@@ -423,30 +445,32 @@ class IptvRepository {
         }
     }
 
-    private fun fetchCurrentAndNextEpg(wantedChannelIds: Set<String>): Map<String, Pair<TvProgramItem?, TvProgramItem?>> {
+    private suspend fun fetchCurrentAndNextEpg(wantedChannelIds: Set<String>): Map<String, Pair<TvProgramItem?, TvProgramItem?>> {
         val now = System.currentTimeMillis()
         val fmt = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US)
 
         for (epgUrl in EPG_URLS) {
+            currentCoroutineContext().ensureActive()
             val result = HashMap<String, Pair<TvProgramItem?, TvProgramItem?>>()
-            runCatching {
+            try {
                 val req = Request.Builder().url(epgUrl).build()
-                LimioNetwork.streamHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val rawStream: InputStream = resp.body?.byteStream() ?: return@use
-                    val xmlStream: InputStream = if (epgUrl.endsWith(".gz") ||
-                        resp.header("Content-Type").orEmpty().contains("gzip", ignoreCase = true) ||
-                        epgUrl.contains("EPG_LITE", ignoreCase = true)
-                    ) {
-                        runCatching { GZIPInputStream(rawStream, 16 * 1024) }.getOrElse { rawStream }
-                    } else rawStream
+                LimioNetwork.executeStreamingCancellable(LimioNetwork.streamHttpClient, req) { resp ->
+                    if (!resp.isSuccessful) return@executeStreamingCancellable
+                    val rawStream: InputStream = resp.body?.byteStream() ?: return@executeStreamingCancellable
+                    // Peek actual GZIP magic bytes (0x1f 0x8b) on a markable stream so non-gzipped XML
+                    // (or OkHttp auto-gunzipped responses) NEVER lose their leading "<?" bytes!
+                    val xmlStream: InputStream = wrapGzipIfMagicPresent(rawStream)
 
                     xmlStream.use { stream ->
                         val parser = XmlPullParserFactory.newInstance().newPullParser()
                         parser.setInput(stream, "UTF-8")
 
                         var event = parser.eventType
+                        var loopCounter = 0
                         while (event != XmlPullParser.END_DOCUMENT) {
+                            if ((++loopCounter and 63) == 0) {
+                                currentCoroutineContext().ensureActive()
+                            }
                             if (event == XmlPullParser.START_TAG && parser.name == "programme") {
                                 val ch = parser.getAttributeValue(null, "channel").orEmpty()
                                 val matchedId = wantedChannelIds.firstOrNull {
@@ -469,9 +493,10 @@ class IptvRepository {
                                         if (progTitle.isNotBlank()) {
                                             val item = TvProgramItem(progTitle, startMs, stopMs)
                                             val curPair = result[matchedId]
+                                            val existingNext = curPair?.second
                                             if (startMs <= now && stopMs >= now) {
-                                                result[matchedId] = item to curPair?.second
-                                            } else if (startMs > now && (curPair?.second == null || startMs < curPair.second!!.startEpochMs)) {
+                                                result[matchedId] = item to existingNext
+                                            } else if (startMs > now && (existingNext == null || startMs < existingNext.startEpochMs)) {
                                                 result[matchedId] = curPair?.first to item
                                             }
                                         }
@@ -482,6 +507,9 @@ class IptvRepository {
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
             if (result.isNotEmpty()) return result
         }
