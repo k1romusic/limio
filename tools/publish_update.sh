@@ -115,6 +115,7 @@ if [ "$VPS_AVAILABLE" = "1" ]; then
 fi
 
 # 2. Публикация в резервную витрину GitHub k1romusic/limio-updates по SSH-ключу
+GH_SSH_SYNCED=0
 GH_RAW_APK_URL="https://raw.githubusercontent.com/k1romusic/limio-updates/main/${APK_NAME}"
 GH_RAW_LITE_APK_URL="https://raw.githubusercontent.com/k1romusic/limio-updates/main/${LITE_APK_NAME}"
 if ssh -o BatchMode=yes -o ConnectTimeout=6 -T git@github.com 2>&1 | grep -qi "successfully authenticated"; then
@@ -189,7 +190,7 @@ YML
     git add README.md version.json version_lite.json remote_config.json "${APK_NAME}" "${LITE_APK_NAME}" .github/workflows/publish-release.yml
     git commit -q -m "Publish LIMIO v${VER_NAME} + Lite (code ${VER_CODE})"
     git push -f -q git@github.com:k1romusic/limio-updates.git main
-  ) && echo "✅ Синхронизирована резервная HTTPS-витрина GitHub (Standard + Lite)"
+  ) && { GH_SSH_SYNCED=1; echo "✅ Синхронизирована резервная HTTPS-витрина GitHub (Standard + Lite)"; }
   mv "$UPD_STAGE" "$HOME/.Trash/limio_upd_stage_$(date +%s)" 2>/dev/null || true
 fi
 
@@ -202,8 +203,8 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   git push origin main || echo "⚠️ Не удалось отправить git push в k1romusic/limio"
 fi
 
-# 4. Дополнительная прямая синхронизация GitHub Releases (если активна сессия gh CLI)
-if gh auth status >/dev/null 2>&1; then
+# 4. Резервная прямая синхронизация GitHub Releases (только если GitHub Actions в п.2 не сработал по SSH)
+if [ "$GH_SSH_SYNCED" = "0" ] && gh auth status >/dev/null 2>&1; then
   if gh release view "v${VER_NAME}" --repo k1romusic/limio-updates >/dev/null 2>&1; then
     gh release upload "v${VER_NAME}" "$APK_PATH" "$LITE_APK_PATH" "tools/version.json" "tools/version_lite.json" "tools/remote_config.json" --clobber --repo k1romusic/limio-updates
   else
