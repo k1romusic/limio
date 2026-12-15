@@ -51,6 +51,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusEventModifierNode
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.FocusState
@@ -58,6 +59,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -65,7 +67,6 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
@@ -80,11 +81,9 @@ import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.node.DelegatingNode
-import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.SemanticsModifierNode
-import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
@@ -242,12 +241,14 @@ fun rememberFluidFocusScale(focused: Boolean, focusedScale: Float = 1.048f): Sta
 }
 
 /**
- * Zero-coroutine, zero-snapshotFlow focus visual controller for PosterMediaCard:
- * Animates scale & draws the crisp focus border ONLY on the single focused card using a single
- * `Modifier.Node` — all 39 unfocused cards run ZERO coroutines, ZERO Snapshot observers, and ZERO border strokes!
+ * Zero-coroutine, zero-recomposition GPU scale controller for PosterMediaCard in fluid-motion mode:
+ * Runs spring scale animation ONLY on the single focused card via `LayoutModifierNode.placeWithLayer`
+ * (0 coroutines on unfocused cards). The focus border itself is drawn in `Modifier.drawWithContent`
+ * inside this layer by reading `focusedState.value` in the draw phase, so Compose's SnapshotStateObserver
+ * guarantees 100% deterministic redraws in both Lite (`fluidMotion = false`) and Standard editions!
  */
-private class PosterFocusVisualController {
-    var node: TvPosterFocusVisualNode? = null
+private class PosterFocusScaleController {
+    var node: TvPosterFocusScaleNode? = null
     var isFocused: Boolean = false
         private set
 
@@ -257,30 +258,26 @@ private class PosterFocusVisualController {
     }
 }
 
-private data class TvPosterFocusVisualElement(
-    val controller: PosterFocusVisualController,
-    val borderColor: Color,
-    val fluidMotion: Boolean,
+private data class TvPosterFocusScaleElement(
+    val controller: PosterFocusScaleController,
     val focusedScale: Float = 1.052f
-) : ModifierNodeElement<TvPosterFocusVisualNode>() {
-    override fun create(): TvPosterFocusVisualNode =
-        TvPosterFocusVisualNode(controller, borderColor, fluidMotion, focusedScale)
+) : ModifierNodeElement<TvPosterFocusScaleNode>() {
+    override fun create(): TvPosterFocusScaleNode =
+        TvPosterFocusScaleNode(controller, focusedScale)
 
-    override fun update(node: TvPosterFocusVisualNode) {
-        node.updateParams(controller, borderColor, fluidMotion, focusedScale)
+    override fun update(node: TvPosterFocusScaleNode) {
+        node.updateParams(controller, focusedScale)
     }
 
     override fun InspectorInfo.inspectableProperties() {
-        name = "tvPosterFocusVisual"
+        name = "tvPosterFocusScale"
     }
 }
 
-private class TvPosterFocusVisualNode(
-    private var controller: PosterFocusVisualController,
-    private var borderColor: Color,
-    private var fluidMotion: Boolean,
+private class TvPosterFocusScaleNode(
+    private var controller: PosterFocusScaleController,
     private var focusedScale: Float
-) : Modifier.Node(), LayoutModifierNode, DrawModifierNode {
+) : Modifier.Node(), LayoutModifierNode {
 
     private var isFocused = false
     private val scaleAnim = Animatable(1f)
@@ -288,7 +285,7 @@ private class TvPosterFocusVisualNode(
 
     override fun onAttach() {
         controller.node = this
-        syncFocusVisualImmediately()
+        syncScaleImmediately()
     }
 
     override fun onDetach() {
@@ -299,9 +296,7 @@ private class TvPosterFocusVisualNode(
     }
 
     fun updateParams(
-        newController: PosterFocusVisualController,
-        newBorderColor: Color,
-        newFluidMotion: Boolean,
+        newController: PosterFocusScaleController,
         newFocusedScale: Float
     ) {
         val controllerChanged = controller !== newController
@@ -310,26 +305,16 @@ private class TvPosterFocusVisualNode(
             controller = newController
             controller.node = this
         }
-        val motionOrScaleChanged = fluidMotion != newFluidMotion || focusedScale != newFocusedScale
-        val borderChanged = borderColor != newBorderColor
-        borderColor = newBorderColor
-        fluidMotion = newFluidMotion
+        val scaleChanged = focusedScale != newFocusedScale
         focusedScale = newFocusedScale
-        if (controllerChanged || motionOrScaleChanged) {
-            syncFocusVisualImmediately(forceRedrawBorder = borderChanged)
-        } else if (borderChanged && isFocused) {
-            invalidateDraw()
+        if (controllerChanged || scaleChanged) {
+            syncScaleImmediately()
         }
     }
 
-    private fun syncFocusVisualImmediately(forceRedrawBorder: Boolean = false) {
-        val focusedNow = controller.isFocused
-        val focusChanged = isFocused != focusedNow
-        isFocused = focusedNow
-        if (focusChanged || (forceRedrawBorder && isFocused)) {
-            invalidateDraw()
-        }
-        val target = if (fluidMotion && isFocused) focusedScale else 1f
+    private fun syncScaleImmediately() {
+        isFocused = controller.isFocused
+        val target = if (isFocused) focusedScale else 1f
         if (scaleAnim.value != target) {
             scaleJob?.cancel()
             if (isAttached) {
@@ -343,19 +328,14 @@ private class TvPosterFocusVisualNode(
     fun onFocusTargetChanged(focused: Boolean) {
         if (isFocused == focused) return
         isFocused = focused
-        invalidateDraw()
-        val target = if (fluidMotion && focused) focusedScale else 1f
+        val target = if (focused) focusedScale else 1f
         scaleJob?.cancel()
         if (!isAttached) return
         scaleJob = coroutineScope.launch {
-            if (fluidMotion) {
-                scaleAnim.animateTo(
-                    targetValue = target,
-                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 460f)
-                )
-            } else {
-                scaleAnim.snapTo(target)
-            }
+            scaleAnim.animateTo(
+                targetValue = target,
+                animationSpec = spring(dampingRatio = 0.85f, stiffness = 460f)
+            )
         }
     }
 
@@ -372,19 +352,6 @@ private class TvPosterFocusVisualNode(
                 shape = PosterCardShape
                 clip = true
             }
-        }
-    }
-
-    override fun ContentDrawScope.draw() {
-        drawContent()
-        // Draw anti-aliased rounded border STRICTLY on the 1 focused card (saves 20 stroked RRect GPU passes/frame!)
-        if (isFocused) {
-            val cr = CornerRadius(16.dp.toPx(), 16.dp.toPx())
-            drawRoundRect(
-                color = borderColor,
-                cornerRadius = cr,
-                style = Stroke(width = 2.5.dp.toPx())
-            )
         }
     }
 }
@@ -907,10 +874,11 @@ fun PosterMediaCard(
 ) {
     val palette = LocalGlassPalette.current
     val fluidMotion = LocalFluidMotion.current
-    // Zero-coroutine, zero-snapshotFlow focus pipeline: unfocused cards hold 0 LaunchedEffects,
-    // 0 Snapshot apply observers, 0 border strokes, and 0 background overdraw once loaded!
+    // Draw-phase focus border + zero-recomposition GPU scale: unfocused cards hold 0 coroutines,
+    // 0 border strokes, and 0 background overdraw once loaded; reading focusedState.value inside
+    // drawWithContent guarantees deterministic border redraws on EVERY focus change (including Lite!).
     val focusedState = remember { mutableStateOf(false) }
-    val focusController = remember { PosterFocusVisualController() }
+    val scaleController = remember { PosterFocusScaleController() }
     val ratingText = remember(card.rating) {
         if (card.rating > 0.1) String.format(Locale.US, "★ %.1f", card.rating) else ""
     }
@@ -918,6 +886,8 @@ fun PosterMediaCard(
         card.badge.ifBlank { if (card.mediaType == "tv") "СЕРИАЛ" else "" }
     }
     val fallbackInitials = remember(card.title) { card.title.take(2).uppercase(Locale.ROOT) }
+    val borderColor = palette.focusBorder
+    val borderWidthDp = if (fluidMotion) 2.5.dp else 3.dp
 
     Column(
         modifier = modifier
@@ -927,7 +897,7 @@ fun PosterMediaCard(
                 val f = it.isFocused
                 if (focusedState.value != f) {
                     focusedState.value = f
-                    focusController.setFocused(f)
+                    scaleController.setFocused(f)
                 }
             }
             .tvClickable(onClick)
@@ -937,13 +907,51 @@ fun PosterMediaCard(
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
                 .then(
-                    TvPosterFocusVisualElement(
-                        controller = focusController,
-                        borderColor = palette.focusBorder,
-                        fluidMotion = fluidMotion,
-                        focusedScale = 1.052f
-                    )
+                    if (fluidMotion) {
+                        TvPosterFocusScaleElement(
+                            controller = scaleController,
+                            focusedScale = 1.052f
+                        )
+                    } else {
+                        Modifier.graphicsLayer {
+                            shape = PosterCardShape
+                            clip = true
+                        }
+                    }
                 )
+                .drawWithContent {
+                    drawContent()
+                    if (focusedState.value) {
+                        val strokePx = borderWidthDp.toPx()
+                        val half = strokePx * 0.5f
+                        val outerRadius = 16.dp.toPx()
+                        if (palette.isDark) {
+                            val innerInset = strokePx + 0.5.dp.toPx()
+                            val innerRadius = (outerRadius - innerInset).coerceAtLeast(0f)
+                            drawRoundRect(
+                                color = Color(0x66000000),
+                                topLeft = Offset(innerInset, innerInset),
+                                size = Size(
+                                    (size.width - innerInset * 2f).coerceAtLeast(0f),
+                                    (size.height - innerInset * 2f).coerceAtLeast(0f)
+                                ),
+                                cornerRadius = CornerRadius(innerRadius, innerRadius),
+                                style = Stroke(width = 1.dp.toPx())
+                            )
+                        }
+                        val radiusPx = (outerRadius - half).coerceAtLeast(0f)
+                        drawRoundRect(
+                            color = borderColor,
+                            topLeft = Offset(half, half),
+                            size = Size(
+                                (size.width - strokePx).coerceAtLeast(0f),
+                                (size.height - strokePx).coerceAtLeast(0f)
+                            ),
+                            cornerRadius = CornerRadius(radiusPx, radiusPx),
+                            style = Stroke(width = strokePx)
+                        )
+                    }
+                }
         ) {
             if (card.posterUrl.isNotBlank()) {
                 LimioRemoteImage(

@@ -51,7 +51,11 @@ class CatalogRepository {
         } else {
             "http://nmtmdb.duckdns.org/t/p/w500"
         }
-        private const val BACKDROP_BASE = "http://nmtmdb.duckdns.org/t/p/w1280"
+        private val BACKDROP_BASE = if (BuildConfig.IS_LITE_EDITION) {
+            "http://nmtmdb.duckdns.org/t/p/w780"
+        } else {
+            "http://nmtmdb.duckdns.org/t/p/w1280"
+        }
         private const val PROFILE_BASE = "http://nmtmdb.duckdns.org/t/p/w342"
         private const val STILL_BASE = "http://nmtmdb.duckdns.org/t/p/w500"
     }

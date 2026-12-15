@@ -4,12 +4,18 @@ import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
@@ -1979,5 +1985,90 @@ class PlayerDpadControlsTest {
         assertTrue(
             composeRule.onAllNodesWithText("Найти").fetchSemanticsNodes().isEmpty()
         )
+    }
+
+    @Test
+    fun posterFocusBorderRendersAndMovesInLiteModeTest() {
+        composeRule.mainClock.autoAdvance = false
+        val cards = listOf(
+            MediaCard(id = 101, mediaType = "movie", title = "Фильм Первый", year = "2026", posterUrl = ""),
+            MediaCard(id = 102, mediaType = "movie", title = "Фильм Второй", year = "2026", posterUrl = ""),
+            MediaCard(id = 103, mediaType = "movie", title = "Фильм Третий", year = "2026", posterUrl = "")
+        )
+        val firstRequester = androidx.compose.ui.focus.FocusRequester()
+        var rootViewRef: android.view.View? = null
+
+        composeRule.setContent {
+            rootViewRef = androidx.compose.ui.platform.LocalView.current
+            CompositionLocalProvider(
+                LocalGlassPalette provides DarkLiquidGlass,
+                com.k1romusic.limio.ui.LocalFluidMotion provides false
+            ) {
+                androidx.compose.foundation.layout.Row(
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(14.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(DarkLiquidGlass.stageBgColor)
+                        .padding(16.dp)
+                ) {
+                    cards.forEachIndexed { idx, card ->
+                        com.k1romusic.limio.ui.PosterMediaCard(
+                            card = card,
+                            modifier = if (idx == 0) Modifier.focusRequester(firstRequester) else Modifier,
+                            onClick = {}
+                        )
+                    }
+                }
+            }
+        }
+
+        composeRule.runOnIdle { firstRequester.requestFocus() }
+        composeRule.mainClock.advanceTimeBy(120L)
+        composeRule.waitForIdle()
+
+        fun cardHasWhiteTopBorder(title: String): Boolean {
+            val view = rootViewRef!!
+            val bmp = android.graphics.Bitmap.createBitmap(
+                view.width.coerceAtLeast(1),
+                view.height.coerceAtLeast(1),
+                android.graphics.Bitmap.Config.ARGB_8888
+            )
+            view.draw(android.graphics.Canvas(bmp))
+            val bounds = composeRule.onNodeWithText(title, useUnmergedTree = true).fetchSemanticsNode().let {
+                // Find the PosterMediaCard root (parent Column with merged Button semantics)
+                composeRule.onNode(
+                    androidx.compose.ui.test.hasText(title) and androidx.compose.ui.test.hasClickAction()
+                ).fetchSemanticsNode().boundsInRoot
+            }
+            val cx = ((bounds.left + bounds.right) * 0.5f).toInt().coerceIn(0, bmp.width - 1)
+            val topStart = bounds.top.toInt().coerceIn(0, bmp.height - 1)
+            val topEnd = (topStart + 12).coerceAtMost(bmp.height - 1)
+            var brightWhitePixels = 0
+            for (y in topStart..topEnd) {
+                val px = bmp.getPixel(cx, y)
+                val r = android.graphics.Color.red(px)
+                val g = android.graphics.Color.green(px)
+                val b = android.graphics.Color.blue(px)
+                if (r >= 240 && g >= 240 && b >= 240) {
+                    brightWhitePixels++
+                }
+            }
+            bmp.recycle()
+            return brightWhitePixels >= 2
+        }
+
+        // 1. Card 1 focused in Lite mode -> crisp white border MUST render on Card 1, NOT on Card 2/3!
+        assertTrue("Expected white focus border on Card 1 in Lite mode", cardHasWhiteTopBorder("Фильм Первый"))
+        assertTrue("Unfocused Card 2 must NOT have white focus border", !cardHasWhiteTopBorder("Фильм Второй"))
+
+        // 2. Press DPAD_RIGHT -> border MUST move cleanly to Card 2 and clear from Card 1!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 120L)
+        assertTrue("Card 1 border must clear after moving right", !cardHasWhiteTopBorder("Фильм Первый"))
+        assertTrue("Expected white focus border on Card 2 in Lite mode", cardHasWhiteTopBorder("Фильм Второй"))
+
+        // 3. Press DPAD_RIGHT -> border MUST move cleanly to Card 3 and clear from Card 2!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 120L)
+        assertTrue("Card 2 border must clear after moving right", !cardHasWhiteTopBorder("Фильм Второй"))
+        assertTrue("Expected white focus border on Card 3 in Lite mode", cardHasWhiteTopBorder("Фильм Третий"))
     }
 }
