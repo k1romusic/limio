@@ -145,7 +145,9 @@ fun DetailsScreen(vm: LimioViewModel) {
     LaunchedEffect(det.mediaKey) {
         listState.scrollToItem(0, 0)
         delay(80)
-        runCatching { primaryBtnFocus.requestFocus() }
+        if (sourceTarget == null && quickStartNotice.isBlank()) {
+            runCatching { primaryBtnFocus.requestFocus() }
+        }
         listState.scrollToItem(0, 0)
     }
 
@@ -190,13 +192,18 @@ fun DetailsScreen(vm: LimioViewModel) {
             det.cast.filter { it.id > 0 && it.name.isNotBlank() }.distinctBy { it.id }
         }
 
+        val showQuickStartNotice = quickStartNotice.isNotBlank() && !isQuickStarting && !isLaunchingTrailer && sourceTarget == null
+        val isInteractiveTorrentPrompt = showQuickStartNotice && quickStartTarget != null
+
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(start = 42.dp, end = 42.dp, top = 0.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
             modifier = Modifier
                 .fillMaxSize()
-                .focusProperties { canFocus = sourceTarget == null && !isQuickStarting && !isLaunchingTrailer }
+                .focusProperties {
+                    canFocus = sourceTarget == null && !isQuickStarting && !isLaunchingTrailer && !isInteractiveTorrentPrompt
+                }
         ) {
             // Compact, uncropped Hero Card (top=0 scrollOffset lock -> ZERO vertical shift between buttons!)
             item(key = "details_hero", contentType = "details_hero") {
@@ -620,12 +627,24 @@ fun DetailsScreen(vm: LimioViewModel) {
             )
         }
 
-        // Always-visible floating bottom notice when an episode/movie has no online stream yet (visible even when scrolled to Episodes!)
-        if (quickStartNotice.isNotBlank() && !isQuickStarting && !isLaunchingTrailer && sourceTarget == null) {
+        // Interactive floating bottom notice when an episode/movie has no online stream yet:
+        // auto-focuses "⚡ Перейти в торренты" for TV remote D-Pad + offers "✕ Закрыть" / Back dismiss.
+        BackHandler(enabled = showQuickStartNotice) {
+            vm.clearQuickStartNotice()
+        }
+        if (showQuickStartNotice) {
             var bannerFocused by remember { mutableStateOf(false) }
-            LaunchedEffect(quickStartNotice, bannerFocused) {
-                if (!bannerFocused) {
-                    delay(9_000L)
+            val noticeTorrentBtnFocus = remember { FocusRequester() }
+            val noticeCloseBtnFocus = remember { FocusRequester() }
+            LaunchedEffect(quickStartNotice, isInteractiveTorrentPrompt) {
+                if (isInteractiveTorrentPrompt) {
+                    withFrameNanos { }
+                    runCatching { noticeTorrentBtnFocus.requestFocus() }
+                }
+            }
+            LaunchedEffect(quickStartNotice, bannerFocused, isInteractiveTorrentPrompt) {
+                if (!isInteractiveTorrentPrompt && !bannerFocused) {
+                    delay(7_000L)
                     vm.clearQuickStartNotice()
                 }
             }
@@ -637,11 +656,12 @@ fun DetailsScreen(vm: LimioViewModel) {
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = 42.dp, vertical = 22.dp)
+                    .focusGroup()
                     .onFocusChanged { bannerFocused = it.hasFocus }
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
                 ) {
                     Text(
@@ -653,8 +673,16 @@ fun DetailsScreen(vm: LimioViewModel) {
                     )
                     if (quickStartTarget != null) {
                         LimioActionButton(
-                            text = "⚡ Торренты",
+                            text = "⚡ Перейти в торренты",
                             primary = true,
+                            modifier = Modifier
+                                .focusRequester(noticeTorrentBtnFocus)
+                                .focusProperties {
+                                    right = noticeCloseBtnFocus
+                                    left = FocusRequester.Cancel
+                                    up = FocusRequester.Cancel
+                                    down = FocusRequester.Cancel
+                                },
                             onClick = {
                                 val targetPair = quickStartTarget
                                 val s = if (det.isSeries) (targetPair?.first?.takeIf { it >= 0 } ?: selectedSeason) else 0
@@ -666,6 +694,18 @@ fun DetailsScreen(vm: LimioViewModel) {
                             }
                         )
                     }
+                    LimioActionButton(
+                        text = "✕ Закрыть",
+                        modifier = Modifier
+                            .focusRequester(noticeCloseBtnFocus)
+                            .focusProperties {
+                                left = if (quickStartTarget != null) noticeTorrentBtnFocus else FocusRequester.Cancel
+                                right = FocusRequester.Cancel
+                                up = FocusRequester.Cancel
+                                down = FocusRequester.Cancel
+                            },
+                        onClick = { vm.clearQuickStartNotice() }
+                    )
                 }
             }
         }
@@ -733,11 +773,24 @@ fun DetailsScreen(vm: LimioViewModel) {
 
         val launchOverlayActive = isQuickStarting || isLaunchingTrailer
         var wasLaunchOverlayOpen by remember { mutableStateOf(false) }
-        LaunchedEffect(launchOverlayActive, sourceTarget) {
+        LaunchedEffect(launchOverlayActive, sourceTarget, isInteractiveTorrentPrompt) {
             if (launchOverlayActive && sourceTarget == null) {
                 wasLaunchOverlayOpen = true
             } else if (!launchOverlayActive && wasLaunchOverlayOpen) {
                 wasLaunchOverlayOpen = false
+                if (sourceTarget == null && !isInteractiveTorrentPrompt) {
+                    withFrameNanos { }
+                    runCatching { primaryBtnFocus.requestFocus() }
+                }
+            }
+        }
+
+        var wasInteractivePromptOpen by remember { mutableStateOf(false) }
+        LaunchedEffect(isInteractiveTorrentPrompt, sourceTarget) {
+            if (isInteractiveTorrentPrompt) {
+                wasInteractivePromptOpen = true
+            } else if (!isInteractiveTorrentPrompt && wasInteractivePromptOpen) {
+                wasInteractivePromptOpen = false
                 if (sourceTarget == null) {
                     withFrameNanos { }
                     runCatching { primaryBtnFocus.requestFocus() }
@@ -882,15 +935,10 @@ private fun SourceAndVoicePickerOverlay(
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab) } // 1 = Торренты, 0 = Онлайн, 2 = Трейлеры
     var pendingSeriesTorrent by remember { mutableStateOf<TorrentReleaseOption?>(null) }
     var hadOpenedEpisodePicker by remember { mutableStateOf(false) }
-    var selectedStudioFilter by remember { mutableStateOf("Все озвучки") }
-    // Always show ALL available qualities by default on every TV (4K, Full HD, HD, budget TVs & boxes),
-    // and use smart sorting below so 1080p/720p SDR sits at the top on Full HD TVs while 4K sits at the top on 4K TVs!
-    var qualityCapFilter by remember { mutableIntStateOf(0) }
-    var dynamicRangeFilter by remember { mutableStateOf("AUTO_TV") } // "AUTO_TV", "SDR", "HDR", "ANY"
-    var unlimitedNetworkMode by remember { mutableStateOf(false) }
+    var selectedStudioFilter by remember(activeTab) { mutableStateOf("Все озвучки") }
+    var showAllUnfiltered by remember(activeTab) { mutableStateOf(false) }
 
-    val torrentTabFocus = remember { FocusRequester() }
-    val onlineTabFocus = remember { FocusRequester() }
+    val closeBtnFocus = remember { FocusRequester() }
     val firstRowFocus = remember { FocusRequester() }
     var autoFocusedListOnce by remember { mutableStateOf(false) }
     var focusFirstRowTick by remember { mutableIntStateOf(0) }
@@ -903,8 +951,16 @@ private fun SourceAndVoicePickerOverlay(
 
     LaunchedEffect(Unit) {
         withFrameNanos { }
+        val activeHasRows = (activeTab == 1 && torrentList.isNotEmpty()) ||
+            (activeTab == 0 && onlineList.isNotEmpty()) ||
+            (activeTab == 2 && trailers.isNotEmpty())
         runCatching {
-            if (activeTab == 1) torrentTabFocus.requestFocus() else onlineTabFocus.requestFocus()
+            if (activeHasRows) {
+                autoFocusedListOnce = true
+                firstRowFocus.requestFocus()
+            } else {
+                closeBtnFocus.requestFocus()
+            }
         }
     }
 
@@ -923,82 +979,52 @@ private fun SourceAndVoicePickerOverlay(
         if (focusFirstRowTick > 0) {
             withFrameNanos { }
             runCatching { firstRowFocus.requestFocus() }
-                .onFailure { runCatching { torrentTabFocus.requestFocus() } }
+                .onFailure { runCatching { closeBtnFocus.requestFocus() } }
         }
     }
 
-    val allStudios = remember(onlineList, torrentList) {
+    val allStudios = remember(activeTab, onlineList, torrentList) {
         val set = linkedSetOf("Все озвучки")
-        torrentList.flatMap { it.studios }.forEach { if (it.isNotBlank()) set.add(it) }
-        onlineList.forEach { if (it.studioName.isNotBlank()) set.add(it.studioName) }
+        if (activeTab == 1) {
+            torrentList.flatMap { it.studios }.forEach { if (it.isNotBlank()) set.add(it) }
+        } else if (activeTab == 0) {
+            onlineList.forEach { if (it.studioName.isNotBlank()) set.add(it.studioName) }
+        }
         set.take(14).toList()
     }
 
-    val filteredOnline = remember(onlineList, selectedStudioFilter, qualityCapFilter) {
-        val byStudio = if (selectedStudioFilter == "Все озвучки") onlineList
+    val filteredOnline = remember(onlineList, selectedStudioFilter) {
+        if (selectedStudioFilter == "Все озвучки") onlineList
         else onlineList.filter { VoiceNormalizer.studioMatchesPreference(it.studioName, selectedStudioFilter) }
-        if (qualityCapFilter == 0) {
-            byStudio
-        } else {
-            val byQ = byStudio.filter { opt ->
-                val qLow = opt.qualityLabel.lowercase(Locale.ROOT)
-                when (qualityCapFilter) {
-                    2160 -> qLow.contains("4k") || qLow.contains("2160") || qLow.contains("uhd")
-                    1080 -> qLow.contains("1080") || qLow.contains("full hd")
-                    720 -> qLow.contains("720") || (qLow.contains("hd") && !qLow.contains("full hd") && !qLow.contains("1080") && !qLow.contains("4k"))
-                    else -> true
-                }
-            }
-            byQ
-        }
     }
 
     val filteredTorrents = remember(
         torrentList,
         selectedStudioFilter,
-        qualityCapFilter,
-        dynamicRangeFilter,
-        unlimitedNetworkMode,
+        showAllUnfiltered,
         tvCaps,
         episodes.size,
         details.isSeries,
         preferredStudio
     ) {
-        fun matchesRange(t: TorrentReleaseOption): Boolean = when (dynamicRangeFilter) {
-            "AUTO_TV" -> when {
-                tvCaps.supportsDolbyVision -> true
-                // On non-DV TVs (both HDR10 and regular SDR Full HD TVs), only skip pure single-layer Dolby Vision
-                // (which renders purple/green without DV hardware); keep ALL SDR and HDR10 releases!
-                else -> t.videoType != "dolbyvision" || HDR_TAG_REGEX.containsMatchIn(t.title)
-            }
-            "SDR" -> t.videoType == "sdr"
-            "HDR" -> t.videoType == "hdr" || t.videoType == "dolbyvision"
-            else -> true
-        }
-
         val base = torrentList.filter { t ->
             val studioOk = selectedStudioFilter == "Все озвучки" ||
                 t.studios.any { VoiceNormalizer.studioMatchesPreference(it, selectedStudioFilter) }
-            val qualityOk = when (qualityCapFilter) {
-                2160 -> t.qualityInt >= 2000
-                1080 -> t.qualityInt in 1000..1999
-                720 -> t.qualityInt in 600..999
-                else -> true
-            }
-            val rangeOk = matchesRange(t)
-            val netOk = if (unlimitedNetworkMode) {
-                true
+            if (showAllUnfiltered) {
+                studioOk
             } else {
+                // On non-DV TVs (both HDR10 and regular SDR Full HD TVs), skip pure single-layer Dolby Vision
+                // (which renders purple/green without DV hardware); keep ALL SDR and HDR10 releases!
+                val rangeOk = tvCaps.supportsDolbyVision ||
+                    t.videoType != "dolbyvision" ||
+                    HDR_TAG_REGEX.containsMatchIn(t.title)
                 val maxComfortBytes = if (details.isSeries) 160L * 1024 * 1024 * 1024 else 65L * 1024 * 1024 * 1024
-                t.seeds >= 1 && (t.sizeBytes <= 0L || t.sizeBytes <= maxComfortBytes)
+                val netOk = t.seeds >= 1 && (t.sizeBytes <= 0L || t.sizeBytes <= maxComfortBytes)
+                studioOk && rangeOk && netOk
             }
-            studioOk && qualityOk && rangeOk && netOk
         }
 
-        val hasExplicitQualityOrColorFilter = qualityCapFilter != 0 ||
-            dynamicRangeFilter == "SDR" ||
-            dynamicRangeFilter == "HDR"
-        val candidatePool = if (base.isEmpty() && !hasExplicitQualityOrColorFilter && (!unlimitedNetworkMode || dynamicRangeFilter == "AUTO_TV")) {
+        val candidatePool = if (base.isEmpty() && !showAllUnfiltered) {
             torrentList.filter { t ->
                 selectedStudioFilter == "Все озвучки" ||
                     t.studios.any { VoiceNormalizer.studioMatchesPreference(it, selectedStudioFilter) }
@@ -1007,10 +1033,10 @@ private fun SourceAndVoicePickerOverlay(
             base
         }
 
-        // On Full HD / HD / SDR TVs (when user hasn't forced 4K filter), prioritize complete, well-seeded
-        // 1080p/720p SDR releases at the top so 1-seed partial "[+9 серия]" uploads never bury full 200-seed packs!
+        // On Full HD / HD / SDR TVs, prioritize complete, well-seeded 1080p/720p SDR releases at the top
+        // so 1-seed partial "[+9 серия]" uploads never bury full 200-seed packs!
         val totalReleasedCount = episodes.size
-        if (!tvCaps.is4kDisplay && qualityCapFilter == 0) {
+        if (!tvCaps.is4kDisplay) {
             candidatePool.sortedWith(
                 compareBy<TorrentReleaseOption> { if (it.hasAdsWarning) 1 else 0 }
                     .thenBy { item ->
@@ -1055,6 +1081,7 @@ private fun SourceAndVoicePickerOverlay(
             hadOpenedEpisodePicker = false
             withFrameNanos { }
             runCatching { firstRowFocus.requestFocus() }
+                .onFailure { runCatching { closeBtnFocus.requestFocus() } }
         }
     }
 
@@ -1072,8 +1099,8 @@ private fun SourceAndVoicePickerOverlay(
         val modalShape = RoundedCornerShape(24.dp)
         Box(
             modifier = Modifier
-                .fillMaxWidth(0.90f)
-                .fillMaxHeight(0.88f)
+                .fillMaxWidth(0.92f)
+                .fillMaxHeight(0.90f)
                 .clip(modalShape)
                 .background(palette.glassModalFill, modalShape)
                 .border(1.dp, palette.accentSky.copy(alpha = 0.45f), modalShape)
@@ -1081,7 +1108,7 @@ private fun SourceAndVoicePickerOverlay(
         ) {
             Column(
                 modifier = Modifier
-                    .padding(horizontal = 26.dp, vertical = 20.dp)
+                    .padding(horizontal = 24.dp, vertical = 16.dp)
                     .focusProperties { canFocus = pendingSeriesTorrent == null }
                     .focusGroup()
             ) {
@@ -1090,151 +1117,30 @@ private fun SourceAndVoicePickerOverlay(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        val headerSub = if (details.isSeries && seasonNumber >= 0 && episodeNumber > 0) {
-                            val sLabel = if (seasonNumber == 0) "Спецвыпуски" else "Сезон $seasonNumber"
-                            "${details.title} · $sLabel, Серия $episodeNumber"
-                        } else {
-                            "${details.title} (${details.year})"
-                        }
-                        Text(
-                            text = headerSub,
-                            color = palette.textPrimary,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val tvBadgesLine = tvCaps.featureBadges.joinToString(" · ")
-                        val prefInfo = if (preferredStudio.isNotBlank()) {
-                            "Ваш ТВ: $tvBadgesLine   ·   Любимая озвучка: $preferredStudio"
-                        } else {
-                            "Ваш ТВ: $tvBadgesLine   ·   Автоподбор лучших раздач под ваш экран"
-                        }
-                        Text(
-                            text = prefInfo,
-                            color = palette.accentSky,
-                            fontSize = 12.sp
-                        )
+                    val headerSub = if (details.isSeries && seasonNumber >= 0 && episodeNumber > 0) {
+                        val sLabel = if (seasonNumber == 0) "Спецвыпуски" else "Сезон $seasonNumber"
+                        "${details.title} · $sLabel, Серия $episodeNumber"
+                    } else {
+                        "${details.title} (${details.year})"
                     }
+                    Text(
+                        text = headerSub,
+                        color = palette.textPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
                     Spacer(Modifier.width(12.dp))
-                    LimioActionButton(text = "✕ Закрыть", onClick = onClose)
+                    LimioActionButton(
+                        text = "✕ Закрыть",
+                        modifier = Modifier.focusRequester(closeBtnFocus),
+                        onClick = onClose
+                    )
                 }
 
-                Spacer(Modifier.height(12.dp))
-
-                // Top contour tabs + quick filter toggles (Quality, SDR/HDR, Smart/Unlimited speed)
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    item(key = "tab_torrents") {
-                        val torrentTabCount = if (waitingForTorrents) "…" else filteredTorrents.size.toString()
-                        LimioActionButton(
-                            text = "⚡ Торренты ($torrentTabCount)",
-                            primary = activeTab == 1,
-                            selected = activeTab == 1,
-                            modifier = Modifier.focusRequester(torrentTabFocus),
-                            onClick = { activeTab = 1 }
-                        )
-                    }
-                    item(key = "tab_online") {
-                        val onlineTabCount = if (waitingForOnline) "…" else filteredOnline.size.toString()
-                        LimioActionButton(
-                            text = "☁ Онлайн ($onlineTabCount)",
-                            primary = activeTab == 0,
-                            selected = activeTab == 0,
-                            modifier = Modifier.focusRequester(onlineTabFocus),
-                            onClick = { activeTab = 0 }
-                        )
-                    }
-                    if (trailers.isNotEmpty()) {
-                        item(key = "tab_trailers") {
-                            LimioActionButton(
-                                text = "🎬 Трейлеры (${trailers.size})",
-                                primary = activeTab == 2,
-                                selected = activeTab == 2,
-                                onClick = { activeTab = 2 }
-                            )
-                        }
-                    }
-
-                    if (activeTab == 0 || activeTab == 1) {
-                        item(key = "filter_quality") {
-                            val qLabel = when (qualityCapFilter) {
-                                2160 -> "Качество: 4K UHD"
-                                1080 -> "Качество: 1080p"
-                                720 -> "Качество: 720p"
-                                else -> "Качество: Все"
-                            }
-                            LimioActionButton(
-                                text = qLabel,
-                                selected = qualityCapFilter != 0,
-                                onClick = {
-                                    qualityCapFilter = when (qualityCapFilter) {
-                                        0 -> 2160
-                                        2160 -> 1080
-                                        1080 -> 720
-                                        else -> 0
-                                    }
-                                }
-                            )
-                        }
-                    }
-
-                    if (activeTab == 1) {
-                        item(key = "filter_hdr") {
-                            val drLabel = when (dynamicRangeFilter) {
-                                "AUTO_TV" -> when {
-                                    tvCaps.supportsDolbyVision -> "Цвет: Авто (DV + HDR)"
-                                    tvCaps.anyHdrSupported -> "Цвет: Авто (HDR10)"
-                                    else -> "Цвет: Авто (SDR)"
-                                }
-                                "SDR" -> "Цвет: SDR"
-                                "HDR" -> "Цвет: HDR / DV"
-                                else -> "Цвет: Все"
-                            }
-                            LimioActionButton(
-                                text = drLabel,
-                                selected = dynamicRangeFilter != "AUTO_TV",
-                                onClick = {
-                                    dynamicRangeFilter = when (dynamicRangeFilter) {
-                                        "AUTO_TV" -> "SDR"
-                                        "SDR" -> "HDR"
-                                        "HDR" -> "ANY"
-                                        else -> "AUTO_TV"
-                                    }
-                                }
-                            )
-                        }
-                        item(key = "filter_network") {
-                            LimioActionButton(
-                                text = if (unlimitedNetworkMode) "Сеть: Все раздачи" else "Сеть: Быстрые",
-                                selected = unlimitedNetworkMode,
-                                onClick = { unlimitedNetworkMode = !unlimitedNetworkMode }
-                            )
-                        }
-                    }
-                }
-
-                // Episode quick-selector row for TV Series inside BOTH Online Voiceover & Torrent pickers!
-                if ((activeTab == 0 || activeTab == 1) && details.isSeries && episodes.size > 1) {
-                    Spacer(Modifier.height(8.dp))
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(episodes, key = { "ep_pick_${it.episodeNumber}" }) { ep ->
-                            LimioActionButton(
-                                text = "${ep.episodeNumber} серия",
-                                selected = ep.episodeNumber == episodeNumber,
-                                onClick = { onChangeEpisode(ep.episodeNumber) }
-                            )
-                        }
-                    }
-                }
-
-                if (activeTab != 2 && allStudios.size > 2) {
+                if (activeTab != 2 && allStudios.size > 1) {
                     Spacer(Modifier.height(8.dp))
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
@@ -1254,7 +1160,7 @@ private fun SourceAndVoicePickerOverlay(
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
 
                 val activeTabLoadingTitle = when {
                     activeTab == 1 && waitingForTorrents -> "Загружаем торрент-раздачи…"
@@ -1310,7 +1216,7 @@ private fun SourceAndVoicePickerOverlay(
                     LazyColumn(
                         state = pickerListState,
                         contentPadding = PaddingValues(vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
@@ -1318,16 +1224,28 @@ private fun SourceAndVoicePickerOverlay(
                         if (activeTab == 0) {
                             if (filteredOnline.isEmpty()) {
                                 item(key = "empty_online") {
-                                    Text(
-                                        text = if (onlineList.isEmpty()) {
-                                            "Онлайн-потоки пока не найдены. Переключитесь на «⚡ Торренты» выше."
-                                        } else {
-                                            "Для выбранного фильтра переключитесь на «⚡ Торренты» выше или выберите «Все озвучки»."
-                                        },
-                                        color = palette.textSecondary,
-                                        fontSize = 14.sp,
-                                        modifier = Modifier.padding(vertical = 20.dp)
-                                    )
+                                    Column(modifier = Modifier.padding(vertical = 18.dp)) {
+                                        Text(
+                                            text = if (onlineList.isEmpty()) {
+                                                "Онлайн-потоки пока не найдены — можно посмотреть на торрентах."
+                                            } else {
+                                                "Для выбранной озвучки онлайн-потоков нет. Выберите «Все озвучки» или перейдите в торренты."
+                                            },
+                                            color = palette.textSecondary,
+                                            fontSize = 14.sp
+                                        )
+                                        Spacer(Modifier.height(10.dp))
+                                        LimioActionButton(
+                                            text = "⚡ Перейти в торренты",
+                                            primary = true,
+                                            modifier = Modifier.focusRequester(firstRowFocus),
+                                            onClick = {
+                                                activeTab = 1
+                                                autoFocusedListOnce = false
+                                                focusFirstRowTick++
+                                            }
+                                        )
+                                    }
                                 }
                             } else {
                                 itemsIndexed(
@@ -1351,23 +1269,22 @@ private fun SourceAndVoicePickerOverlay(
                                             text = if (torrentList.isEmpty()) {
                                                 "Торрент-раздачи для этого материала пока не найдены."
                                             } else {
-                                                "По выбранным фильтрам подходящих раздач не найдено."
+                                                "По выбранной озвучке подходящих раздач не найдено."
                                             },
                                             color = palette.textSecondary,
                                             fontSize = 14.sp
                                         )
                                         if (torrentList.isNotEmpty() &&
-                                            (qualityCapFilter != 0 || dynamicRangeFilter != "ANY" || selectedStudioFilter != "Все озвучки" || !unlimitedNetworkMode)
+                                            (selectedStudioFilter != "Все озвучки" || !showAllUnfiltered)
                                         ) {
                                             Spacer(Modifier.height(10.dp))
                                             LimioActionButton(
                                                 text = "Показать все раздачи (${torrentList.size})",
                                                 primary = true,
+                                                modifier = Modifier.focusRequester(firstRowFocus),
                                                 onClick = {
-                                                    qualityCapFilter = 0
-                                                    dynamicRangeFilter = "ANY"
                                                     selectedStudioFilter = "Все озвучки"
-                                                    unlimitedNetworkMode = true
+                                                    showAllUnfiltered = true
                                                     focusFirstRowTick++
                                                 }
                                             )
@@ -1751,65 +1668,75 @@ private fun TorrentRowItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                val studiosLabel = if (torrent.studios.isNotEmpty()) {
-                    "🎙 " + torrent.studios.joinToString(", ")
-                } else {
-                    "🎙 Дубляж / Оригинальная озвучка"
-                }
-                Text(
-                    text = studiosLabel,
-                    color = if (focused) palette.focusText else palette.textPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(3.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val sizeInfo = torrent.sizeLabel.takeIf { it.isNotBlank() }?.let { "   ·   $it" }.orEmpty()
-                    val trackerInfo = torrent.tracker.takeIf { it.isNotBlank() }?.let { "   ·   $it" }.orEmpty()
-                    Text(
-                        text = "🔊 ${torrent.audioFormatBadge}$sizeInfo$trackerInfo",
-                        color = if (focused) palette.focusText.copy(alpha = 0.8f) else palette.accentSky,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+            val studiosLabel = if (torrent.studios.isNotEmpty()) {
+                "🎙 " + torrent.studios.joinToString(", ")
+            } else {
+                "🎙 Дубляж / Оригинал"
+            }
+            val metaParts = buildList {
+                if (torrent.audioFormatBadge.isNotBlank()) add("🔊 ${torrent.audioFormatBadge}")
+                if (torrent.sizeLabel.isNotBlank()) add(torrent.sizeLabel)
+                if (torrent.tracker.isNotBlank()) add(torrent.tracker)
+            }.joinToString(" · ")
+            val primaryColor = if (focused) palette.focusText else palette.textPrimary
+            val metaColor = if (focused) palette.focusText.copy(alpha = 0.8f) else palette.accentSky
+            val singleLineText = androidx.compose.ui.text.buildAnnotatedString {
+                pushStyle(
+                    androidx.compose.ui.text.SpanStyle(
+                        color = primaryColor,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
                     )
-                    if (torrent.warningLabel.isNotBlank()) {
-                        WarningPillBadge(text = torrent.warningLabel, parentFocused = focused)
-                    }
+                )
+                append(studiosLabel)
+                pop()
+                if (metaParts.isNotBlank()) {
+                    pushStyle(
+                        androidx.compose.ui.text.SpanStyle(
+                            color = metaColor,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    )
+                    append("  ·  ")
+                    append(metaParts)
+                    pop()
                 }
             }
-            Spacer(Modifier.width(12.dp))
-            Column(horizontalAlignment = Alignment.End) {
-                Surface(
-                    color = if (focused) palette.focusText.copy(alpha = 0.12f) else palette.accentFill,
-                    shape = SourceBadgeShape
-                ) {
-                    Text(
-                        text = torrent.videoBadge,
-                        color = if (focused) palette.focusText else palette.accentSky,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                    )
-                }
-                Spacer(Modifier.height(5.dp))
-                val (speedText, isFastGreen) = remember(torrent.seeds, torrent.sizeBytes) {
-                    classifyTorrentSpeed(torrent)
-                }
+            Text(
+                text = singleLineText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (torrent.warningLabel.isNotBlank()) {
+                WarningPillBadge(text = torrent.warningLabel, parentFocused = focused)
+            }
+            val (speedText, isFastGreen) = remember(torrent.seeds, torrent.sizeBytes) {
+                classifyTorrentSpeed(torrent)
+            }
+            Text(
+                text = speedText,
+                color = if (focused) palette.focusText else if (isFastGreen) palette.seedGreen else palette.textSecondary,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+            Surface(
+                color = if (focused) palette.focusText.copy(alpha = 0.12f) else palette.accentFill,
+                shape = SourceBadgeShape
+            ) {
                 Text(
-                    text = speedText,
-                    color = if (focused) palette.focusText else if (isFastGreen) palette.seedGreen else palette.textSecondary,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold
+                    text = torrent.videoBadge,
+                    color = if (focused) palette.focusText else palette.accentSky,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                 )
             }
         }

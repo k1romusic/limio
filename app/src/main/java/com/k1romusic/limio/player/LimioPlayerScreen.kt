@@ -150,6 +150,7 @@ import com.k1romusic.limio.util.TvCapabilitiesDetector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 private data class AudioTrackChoice(
@@ -359,6 +360,7 @@ fun LimioPlayerScreen(
     var hasRenderedFirstFrame by remember(episodeSessionKey) { mutableStateOf(false) }
     var ignoreInitialStartPosition by remember(episodeSessionKey) { mutableStateOf(false) }
     var videoSurfaceRef by remember { mutableStateOf<SurfaceView?>(null) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
     var chosenStudio by remember(episodeSessionKey) { mutableStateOf(request.selectedStudio) }
     var chosenAudioFormat by remember(episodeSessionKey) { mutableStateOf(request.selectedAudioFormat) }
@@ -741,23 +743,88 @@ fun LimioPlayerScreen(
     val latestEpisodeSessionKey by rememberUpdatedState(episodeSessionKey)
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var stoppedInBackground by remember(episodeSessionKey, exoPlayer) { mutableStateOf(false) }
+    var backgroundResumePosMs by remember(episodeSessionKey, exoPlayer) { mutableLongStateOf(0L) }
+    var awaitingSurfaceResume by remember(episodeSessionKey, exoPlayer) { mutableStateOf(false) }
+    val lastVideoFrameRealtimeMs = remember(episodeSessionKey, exoPlayer) { AtomicLong(0L) }
+
     DisposableEffect(lifecycleOwner, exoPlayer, episodeSessionKey) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
-                userPausedManually = true
-                wantsToPlay = false
-                controlsVisible = true
-                exoPlayer.playWhenReady = false
-                exoPlayer.pause()
-                if (hasPreparedEpisodeStream && !latestRequest.isLiveTv && exoPlayer.currentPosition > 2_000L) {
-                    latestOnSaveProgress(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L), chosenStudio, chosenAudioFormat)
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    val stopPos = exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
+                    userPausedManually = true
+                    wantsToPlay = false
+                    controlsVisible = true
+                    exoPlayer.playWhenReady = false
+                    exoPlayer.pause()
+                    playerViewRef?.onPause()
+                    if (hasPreparedEpisodeStream && !latestRequest.isLiveTv && stopPos > 2_000L) {
+                        latestOnSaveProgress(stopPos, exoPlayer.duration.coerceAtLeast(durationMs), chosenStudio, chosenAudioFormat)
+                    }
+                    // Release hardware MediaCodec cleanly before Android destroys SurfaceView's Surface in background,
+                    // preventing black screen + audio-only playback when returning from the app switcher / tray!
+                    if (hasPreparedEpisodeStream && activeStreamUrl.isNotBlank() && exoPlayer.playbackState != Player.STATE_IDLE) {
+                        backgroundResumePosMs = stopPos
+                        stoppedInBackground = true
+                        awaitingSurfaceResume = false
+                        exoPlayer.stop()
+                        LimioLogger.info("PLAYER", "Backgrounded (ON_STOP) -> released codec cleanly at ${stopPos}ms")
+                    }
                 }
+                androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                    playerViewRef?.onResume()
+                    if (stoppedInBackground && hasPreparedEpisodeStream && activeStreamUrl.isNotBlank() && playerError.isBlank()) {
+                        awaitingSurfaceResume = true
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
+    }
+
+    // Re-prepare MediaCodec directly onto the freshly created Surface #2 after returning from background/tray
+    LaunchedEffect(awaitingSurfaceResume, exoPlayer, videoSurfaceRef, episodeSessionKey) {
+        if (!awaitingSurfaceResume) return@LaunchedEffect
+        var waitedMs = 0
+        while (waitedMs < 450 && videoSurfaceRef?.holder?.surface?.isValid != true) {
+            delay(25L)
+            waitedMs += 25
+        }
+        if (!stoppedInBackground || !lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+            awaitingSurfaceResume = false
+            return@LaunchedEffect
+        }
+        stoppedInBackground = false
+        awaitingSurfaceResume = false
+        hasRenderedFirstFrame = false
+        playerViewRef?.let { pv ->
+            if (pv.player !== exoPlayer) pv.player = exoPlayer
+        }
+        videoSurfaceRef?.let { sv ->
+            if (sv.holder.surface?.isValid == true) {
+                exoPlayer.setVideoSurfaceView(sv)
+            }
+        }
+        applySurfaceFrameRateForMemc(videoSurfaceRef, latestMotionMode, videoFrameRate)
+        val shouldPlayNow = wantsToPlay && !userPausedManually && !sleepTriggeredBanner
+        val resumePos = backgroundResumePosMs.coerceAtLeast(currentPosMs)
+        exoPlayer.playWhenReady = shouldPlayNow
+        if (!latestRequest.isLiveTv && resumePos > 0L) {
+            exoPlayer.seekTo(resumePos)
+        }
+        exoPlayer.prepare()
+        if (shouldPlayNow) {
+            exoPlayer.play()
+        }
+        LimioLogger.info(
+            "PLAYER",
+            "Foregrounded (ON_START) -> re-prepared codec on fresh Surface at ${resumePos}ms (play=$shouldPlayNow, surfaceWait=${waitedMs}ms)"
+        )
     }
 
     val applyNon4kVideoCap: (androidx.media3.common.TrackSelectionParameters.Builder) -> Unit = { builder ->
@@ -790,6 +857,8 @@ fun LimioPlayerScreen(
         val shouldAutoPlay = isLifecycleStarted && !userPausedManually && !sleepTriggeredBanner
         wantsToPlay = shouldAutoPlay
         hasPreparedEpisodeStream = true
+        stoppedInBackground = false
+        awaitingSurfaceResume = false
 
         // Always clear per-stream TrackSelectionOverrides on new stream/failover/exoPlayer recreation
         manualQualityOverride = false
@@ -847,14 +916,19 @@ fun LimioPlayerScreen(
             }
             userPausedManually = !nextPlay
             wantsToPlay = nextPlay
-            exoPlayer.playWhenReady = nextPlay
-            if (nextPlay) {
-                if (exoPlayer.playbackState == Player.STATE_IDLE && activeStreamUrl.isNotBlank()) {
-                    exoPlayer.prepare()
-                }
-                exoPlayer.play()
+            if (nextPlay && stoppedInBackground && activeStreamUrl.isNotBlank()) {
+                // Returning from tray: wait for fresh Surface re-bind coroutine to prepare with playWhenReady=true
+                awaitingSurfaceResume = true
             } else {
-                exoPlayer.pause()
+                exoPlayer.playWhenReady = nextPlay
+                if (nextPlay) {
+                    if (exoPlayer.playbackState == Player.STATE_IDLE && activeStreamUrl.isNotBlank()) {
+                        exoPlayer.prepare()
+                    }
+                    exoPlayer.play()
+                } else {
+                    exoPlayer.pause()
+                }
             }
             LimioLogger.info("PLAYER_UI", "Toggled Play/Pause -> playWhenReady=$nextPlay (state=${exoPlayer.playbackState})")
         }
@@ -869,6 +943,7 @@ fun LimioPlayerScreen(
                 // Keep wantsToPlay decoupled from transient buffering so the Play/Pause button NEVER flip-flops!
                 isActuallyPlaying = playing
                 if (playing) {
+                    lastVideoFrameRealtimeMs.set(android.os.SystemClock.elapsedRealtime())
                     sleepTriggeredBanner = false
                     if (!userPausedManually) {
                         wantsToPlay = true
@@ -926,6 +1001,7 @@ fun LimioPlayerScreen(
 
             override fun onRenderedFirstFrame() {
                 hasRenderedFirstFrame = true
+                lastVideoFrameRealtimeMs.set(android.os.SystemClock.elapsedRealtime())
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -1087,6 +1163,7 @@ fun LimioPlayerScreen(
         var deltaCount = 0
         var cadenceLocked = false
         val frameListener = VideoFrameMetadataListener { presentationTimeUs, _, format, _ ->
+            lastVideoFrameRealtimeMs.set(android.os.SystemClock.elapsedRealtime())
             if (cadenceLocked) return@VideoFrameMetadataListener
             val fmtFps = format.frameRate
             if (fmtFps in 20f..125f) {
@@ -1147,6 +1224,9 @@ fun LimioPlayerScreen(
     LaunchedEffect(exoPlayer, episodeSessionKey, skipSegments, sleepChoice, sleepDeadlineEpochMs, nextReleasedEpisode) {
         var tick = 0
         var tailStallTicks = 0
+        var playingAnchorPosMs = -1L
+        var lastFreezeRecoveryRealtimeMs = 0L
+        var consecutiveFreezeRecoveries = 0
         while (true) {
             if (hasPreparedEpisodeStream && activeStreamUrl.isNotBlank() && exoPlayer.playbackState != Player.STATE_IDLE) {
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -1158,6 +1238,79 @@ fun LimioPlayerScreen(
                 if (shouldPublishPos) {
                     currentPosMs = pos
                     bufferedPosMs = bufPos
+                }
+
+                // Auto-recovery watchdog when hardware MediaCodec video freezes while audio keeps playing
+                val nowRealtimeMs = android.os.SystemClock.elapsedRealtime()
+                val activelyPlayingVideo = exoPlayer.isPlaying &&
+                    exoPlayer.playbackState == Player.STATE_READY &&
+                    hasRenderedFirstFrame &&
+                    exoPlayer.videoFormat != null &&
+                    !isBuffering &&
+                    !quickSeekVisible &&
+                    !stoppedInBackground
+                if (activelyPlayingVideo) {
+                    if (playingAnchorPosMs < 0L || pos < playingAnchorPosMs) {
+                        playingAnchorPosMs = pos
+                    }
+                    val lastFrameMs = lastVideoFrameRealtimeMs.get()
+                    if (shouldTriggerVideoFreezeRecovery(
+                            isActivelyPlayingVideo = true,
+                            currentPosMs = pos,
+                            playingAnchorPosMs = playingAnchorPosMs,
+                            lastVideoFrameRealtimeMs = lastFrameMs,
+                            nowRealtimeMs = nowRealtimeMs,
+                            lastRecoveryRealtimeMs = lastFreezeRecoveryRealtimeMs
+                        )
+                    ) {
+                        val staleMs = (nowRealtimeMs - lastFrameMs).coerceAtLeast(0L)
+                        consecutiveFreezeRecoveries = if (nowRealtimeMs - lastFreezeRecoveryRealtimeMs <= 25_000L) {
+                            consecutiveFreezeRecoveries + 1
+                        } else {
+                            1
+                        }
+                        lastFreezeRecoveryRealtimeMs = nowRealtimeMs
+                        lastVideoFrameRealtimeMs.set(nowRealtimeMs)
+                        playingAnchorPosMs = pos
+                        if (consecutiveFreezeRecoveries <= 1) {
+                            LimioLogger.warn(
+                                "VIDEO",
+                                "Video freeze while audio playing (no frame for ${staleMs}ms at ${pos}ms) -> flushing decoder & surface"
+                            )
+                            videoSurfaceRef?.let { sv ->
+                                if (sv.holder.surface?.isValid == true) {
+                                    exoPlayer.setVideoSurfaceView(sv)
+                                }
+                            }
+                            if (!latestRequest.isLiveTv) {
+                                exoPlayer.seekTo(pos)
+                            } else {
+                                exoPlayer.seekToDefaultPosition()
+                            }
+                        } else {
+                            LimioLogger.warn(
+                                "VIDEO",
+                                "Repeated video freeze #$consecutiveFreezeRecoveries (no frame for ${staleMs}ms at ${pos}ms) -> resetting MediaCodec"
+                            )
+                            hasRenderedFirstFrame = false
+                            exoPlayer.stop()
+                            videoSurfaceRef?.let { sv ->
+                                if (sv.holder.surface?.isValid == true) {
+                                    exoPlayer.setVideoSurfaceView(sv)
+                                }
+                            }
+                            exoPlayer.playWhenReady = true
+                            if (!latestRequest.isLiveTv && pos > 0L) {
+                                exoPlayer.seekTo(pos)
+                            }
+                            exoPlayer.prepare()
+                            exoPlayer.play()
+                        }
+                    } else if (nowRealtimeMs - lastFrameMs < 1_000L && nowRealtimeMs - lastFreezeRecoveryRealtimeMs > 25_000L) {
+                        consecutiveFreezeRecoveries = 0
+                    }
+                } else {
+                    playingAnchorPosMs = -1L
                 }
 
                 // Guard against HLS/DASH tail-segment buffering hangs in the final 1.2s of an episode
@@ -1655,6 +1808,7 @@ fun LimioPlayerScreen(
                     resizeMode = scaleMode.resizeMode
                     keepScreenOn = shouldKeepScreenOn
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    playerViewRef = this
                     (videoSurfaceView as? SurfaceView)?.let { sv ->
                         sv.setZOrderMediaOverlay(false)
                         videoSurfaceRef = sv
@@ -1662,7 +1816,10 @@ fun LimioPlayerScreen(
                 }
             },
             update = { view ->
-                view.player = exoPlayer
+                if (playerViewRef !== view) playerViewRef = view
+                if (view.player !== exoPlayer) {
+                    view.player = exoPlayer
+                }
                 if (view.resizeMode != scaleMode.resizeMode) {
                     view.resizeMode = scaleMode.resizeMode
                 }
@@ -1670,8 +1827,10 @@ fun LimioPlayerScreen(
                     view.keepScreenOn = shouldKeepScreenOn
                 }
                 (view.videoSurfaceView as? SurfaceView)?.let { sv ->
-                    sv.setZOrderMediaOverlay(false)
-                    if (videoSurfaceRef !== sv) videoSurfaceRef = sv
+                    if (videoSurfaceRef !== sv) {
+                        sv.setZOrderMediaOverlay(false)
+                        videoSurfaceRef = sv
+                    }
                 }
             },
             modifier = Modifier.fillMaxSize()
@@ -1788,14 +1947,42 @@ fun LimioPlayerScreen(
                     }
                 }
             } else if (isBuffering) {
-                // Mid-playback brief rebuffer: keep minimal so video stays unobstructed
-                CircularProgressIndicator(
-                    color = Color.White.copy(alpha = 0.82f),
-                    strokeWidth = 2.8.dp,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .align(Alignment.Center)
+                // Mid-playback rebuffer: sleek LIMIO Liquid Glass pill showing live load status instead of a generic ring
+                val (rebufferTitle, rebufferStats) = buildMidPlaybackBufferLabels(
+                    isTorrent = activeMagnetUri.isNotBlank(),
+                    torrentStatus = tStat
                 )
+                Surface(
+                    color = Color(0xDC0D131F),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(horizontal = 22.dp, vertical = 14.dp)
+                    ) {
+                        LimioAppleProgressPill(width = 132.dp)
+                        Spacer(Modifier.height(9.dp))
+                        Text(
+                            text = rebufferTitle,
+                            color = Color(0xFFE2E8F0),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
+                        if (rebufferStats.isNotBlank()) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = rebufferStats,
+                                color = Color(0xFF4ADE80),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -4271,6 +4458,46 @@ internal fun isGenericAudioTrackTitle(title: String): Boolean {
         t == "Основная русская дорожка" ||
         t.startsWith("Дорожка ", ignoreCase = true) ||
         Regex("^[A-Za-z]{2,3}$").matches(t)
+}
+
+internal fun shouldTriggerVideoFreezeRecovery(
+    isActivelyPlayingVideo: Boolean,
+    currentPosMs: Long,
+    playingAnchorPosMs: Long,
+    lastVideoFrameRealtimeMs: Long,
+    nowRealtimeMs: Long,
+    lastRecoveryRealtimeMs: Long,
+    minAudioAdvanceMs: Long = 1_500L,
+    maxNoFrameMs: Long = 2_600L,
+    cooldownMs: Long = 8_000L
+): Boolean {
+    if (!isActivelyPlayingVideo) return false
+    if (playingAnchorPosMs < 0L || lastVideoFrameRealtimeMs <= 0L) return false
+    if (currentPosMs - playingAnchorPosMs < minAudioAdvanceMs) return false
+    if (nowRealtimeMs - lastVideoFrameRealtimeMs < maxNoFrameMs) return false
+    if (lastRecoveryRealtimeMs > 0L && (nowRealtimeMs - lastRecoveryRealtimeMs) < cooldownMs) return false
+    return true
+}
+
+internal fun buildMidPlaybackBufferLabels(
+    isTorrent: Boolean,
+    torrentStatus: TorrentStreamStatus?
+): Pair<String, String> {
+    if (isTorrent && torrentStatus != null) {
+        val stats = buildList {
+            if (torrentStatus.seeds > 0) add("▲ ${torrentStatus.seeds} сидов")
+            if (torrentStatus.speedKbps >= 1024) {
+                add(String.format(Locale.US, "%.1f МБ/с", torrentStatus.speedKbps / 1024f))
+            } else if (torrentStatus.speedKbps > 0) {
+                add("${torrentStatus.speedKbps} КБ/с")
+            }
+        }.joinToString(" · ")
+        val title = torrentStatus.stageText
+            .takeIf { it.isNotBlank() && it != "Воспроизведение" && it != "Готово" && it.length <= 36 }
+            ?: "Подгрузка торрента…"
+        return title to stats
+    }
+    return "Подгрузка потока…" to ""
 }
 
 @Composable

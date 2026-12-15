@@ -555,12 +555,11 @@ class PlayerDpadControlsTest {
         }
         composeRule.mainClock.advanceTimeBy(300L)
 
-        // Verify Kinotrek-style Torrent Picker tabs, Auto TV HDR/Quality/Speed filters, Episode chips, and 4K releases!
-        composeRule.onNodeWithText("⚡ Торренты (3)").assertIsDisplayed()
-        composeRule.onNodeWithText("Качество: Все").assertIsDisplayed()
-        composeRule.onNodeWithText("Цвет: Авто (DV + HDR)").assertIsDisplayed()
-        composeRule.onNodeWithText("Сеть: Быстрые").assertIsDisplayed()
-        assertTrue(composeRule.onAllNodesWithText("1 серия").fetchSemanticsNodes().isNotEmpty())
+        // Verify compact Torrent Picker: title line + studio filter row ("Все озвучки") + releases (NO "Ваш ТВ:" or redundant tab/filter rows!)
+        composeRule.onNodeWithText("Разделение · Сезон 1, Серия 1").assertIsDisplayed()
+        composeRule.onNodeWithText("Все озвучки").assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText("Ваш ТВ:", substring = true).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("Качество: Все").fetchSemanticsNodes().isEmpty())
         composeRule.onNodeWithText("▲ 172 · Мгновенный старт").assertIsDisplayed()
         captureRootPng(activityRef, "limio_v16_torrents.png")
 
@@ -1445,12 +1444,10 @@ class PlayerDpadControlsTest {
         }
         composeRule.mainClock.advanceTimeBy(250L)
 
-        // 1. Must display dedicated loading card & "⚡ Торренты (…)" — NEVER an empty screen or "не найдено"!
-        composeRule.onNodeWithText("⚡ Торренты (…)").assertIsDisplayed()
-        composeRule.onNodeWithText("☁ Онлайн (1)").assertIsDisplayed()
+        // 1. Must display dedicated loading card — NEVER an empty screen or "не найдено"!
         composeRule.onNodeWithText("Загружаем торрент-раздачи…").assertIsDisplayed()
         assertTrue(
-            composeRule.onAllNodesWithText("По выбранным фильтрам подходящих раздач не найдено.")
+            composeRule.onAllNodesWithText("По выбранной озвучке подходящих раздач не найдено.")
                 .fetchSemanticsNodes()
                 .isEmpty()
         )
@@ -1468,8 +1465,98 @@ class PlayerDpadControlsTest {
                 .fetchSemanticsNodes()
                 .isEmpty()
         )
-        composeRule.onNodeWithText("⚡ Торренты (1)").assertIsDisplayed()
         composeRule.onNodeWithText("▲ 84 · Мгновенный старт").assertIsDisplayed()
+    }
+
+    @Test
+    fun offlineNoticeAutoFocusesTorrentsButtonAndCanOpenTorrentsOrCloseViaDpad() {
+        composeRule.mainClock.autoAdvance = false
+
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = LimioViewModel(app)
+
+        fun setVmField(fieldName: String, value: Any?) {
+            val f = LimioViewModel::class.java.getDeclaredField(fieldName)
+            f.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val flow = f.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<Any?>
+            flow.value = value
+        }
+
+        val details = MediaDetails(
+            id = 9901,
+            mediaType = "tv",
+            title = "Тестовый сериал",
+            originalTitle = "Test Series",
+            year = "2026",
+            releaseDate = "2026-01-10",
+            rating = 8.4,
+            runtimeText = "45 мин",
+            countries = "США",
+            genres = listOf("Драма"),
+            tagline = "",
+            overview = "Описание сериала.",
+            posterUrl = "",
+            backdropUrl = "",
+            imdbId = "tt9901001",
+            statusText = "В эфире",
+            seasons = emptyList(),
+            franchiseTitle = "",
+            franchiseParts = emptyList(),
+            cast = emptyList(),
+            similar = emptyList()
+        )
+        val ep1 = EpisodeItem(
+            seasonNumber = 1,
+            episodeNumber = 1,
+            name = "Первая серия",
+            overview = "",
+            stillUrl = "",
+            airDate = "2026-01-10",
+            runtimeMinutes = 45,
+            rating = 8.4,
+            isReleased = true
+        )
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalGlassPalette provides DarkLiquidGlass) {
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                    DetailsScreen(vm = vm)
+                }
+            }
+        }
+
+        composeRule.runOnIdle {
+            setVmField("_activeDetails", details)
+            setVmField("_isLoadingDetails", false)
+            setVmField("_seasonEpisodes", listOf(ep1))
+            setVmField("_quickStartTarget", 1 to 1)
+            setVmField("_quickStartNotice", "Серия 1 (Сезон 1) не найдена в онлайне — можно посмотреть на торрентах.")
+        }
+        composeRule.mainClock.advanceTimeBy(200L)
+
+        // Both buttons must be visible, and D-Pad OK must immediately trigger "⚡ Перейти в торренты"
+        composeRule.onNodeWithText("⚡ Перейти в торренты").assertIsDisplayed()
+        composeRule.onNodeWithText("✕ Закрыть").assertIsDisplayed()
+
+        // Press D-Pad Right -> focus moves to "✕ Закрыть" -> OK dismisses the notice!
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_RIGHT, advanceMs = 120L)
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 150L)
+        assertTrue(vm.quickStartNotice.value.isEmpty())
+        assertTrue(vm.sourceSheetTarget.value == null)
+
+        // Show notice again -> immediate D-Pad OK opens Torrents picker directly!
+        composeRule.runOnIdle {
+            setVmField("_quickStartTarget", 1 to 1)
+            setVmField("_quickStartNotice", "Серия 1 (Сезон 1) не найдена в онлайне — можно посмотреть на торрентах.")
+        }
+        composeRule.mainClock.advanceTimeBy(200L)
+        composeRule.onNodeWithText("⚡ Перейти в торренты").assertIsDisplayed()
+        sendRemoteKey(composeRule, AndroidKeyEvent.KEYCODE_DPAD_CENTER, advanceMs = 200L)
+
+        assertTrue(vm.quickStartNotice.value.isEmpty())
+        assertEquals(1 to 1, vm.sourceSheetTarget.value)
+        assertEquals(1, vm.sourcePickerInitialTab.value)
     }
 
     @Test

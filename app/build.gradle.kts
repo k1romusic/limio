@@ -21,8 +21,8 @@ android {
         applicationId = "com.k1romusic.limio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 49
-        versionName = "2.0.12"
+        versionCode = 50
+        versionName = "2.0.13"
 
         ndk {
             // Keep APK compact for Android TV & mobile ARM devices (zero x86/x86_64 bloat)

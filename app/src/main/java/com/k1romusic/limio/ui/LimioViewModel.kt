@@ -1317,9 +1317,9 @@ class LimioViewModel(
                 LimioLogger.warn("QUICK_PLAY", "No online streams yet for ${resolvedDetails.mediaKey} S${seasonNumber}E${episodeNumber}")
                 val sLabel = if (seasonNumber == 0) "Спецвыпуски" else "Сезон $seasonNumber"
                 _quickStartNotice.value = if (resolvedDetails.isSeries && episodeNumber > 0) {
-                    "Серия $episodeNumber ($sLabel) пока не найдена в онлайн-озвучках — откройте «⚡ Торренты» или «🎙 Озвучка»."
+                    "Серия $episodeNumber ($sLabel) не найдена в онлайне — можно посмотреть на торрентах."
                 } else {
-                    "Онлайн-поток для этого релиза пока не найден — проверьте «⚡ Торренты»."
+                    "В онлайне этот релиз пока не найден — можно посмотреть на торрентах."
                 }
             } finally {
                 if (quickStartJob === thisJob) {

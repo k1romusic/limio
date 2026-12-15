@@ -19,9 +19,12 @@ import com.k1romusic.limio.model.WatchHistoryEntry
 import com.k1romusic.limio.network.LimioNetwork
 import com.k1romusic.limio.player.LimioTorrentStreamer
 import com.k1romusic.limio.player.TorrentStartOutcome
+import com.k1romusic.limio.player.TorrentStreamStatus
+import com.k1romusic.limio.player.buildMidPlaybackBufferLabels
 import com.k1romusic.limio.player.detectExternalSubtitleMimeType
 import com.k1romusic.limio.player.isGenericAudioTrackTitle
 import com.k1romusic.limio.player.mergeDefaultHttpHeaders
+import com.k1romusic.limio.player.shouldTriggerVideoFreezeRecovery
 import com.k1romusic.limio.ui.LimioViewModel
 import com.k1romusic.limio.ui.ScreenRoute
 import com.k1romusic.limio.update.LimioRemoteConfig
@@ -3000,5 +3003,107 @@ class AuditFixesVerificationTest {
                 targetEpisode = 1
             )
         )
+    }
+
+    @Test
+    fun `video freeze watchdog triggers only when audio advances without video frames and respects cooldown`() {
+        // Normal playback: video frame rendered 400ms ago -> must NOT trigger
+        assertFalse(
+            shouldTriggerVideoFreezeRecovery(
+                isActivelyPlayingVideo = true,
+                currentPosMs = 25_000L,
+                playingAnchorPosMs = 20_000L,
+                lastVideoFrameRealtimeMs = 10_000L,
+                nowRealtimeMs = 10_400L,
+                lastRecoveryRealtimeMs = 0L
+            )
+        )
+        // Paused or buffering -> must NOT trigger even if last frame was long ago
+        assertFalse(
+            shouldTriggerVideoFreezeRecovery(
+                isActivelyPlayingVideo = false,
+                currentPosMs = 25_000L,
+                playingAnchorPosMs = 20_000L,
+                lastVideoFrameRealtimeMs = 10_000L,
+                nowRealtimeMs = 15_000L,
+                lastRecoveryRealtimeMs = 0L
+            )
+        )
+        // Audio has not advanced enough (< 1.5s) -> must NOT trigger
+        assertFalse(
+            shouldTriggerVideoFreezeRecovery(
+                isActivelyPlayingVideo = true,
+                currentPosMs = 21_000L,
+                playingAnchorPosMs = 20_000L,
+                lastVideoFrameRealtimeMs = 10_000L,
+                nowRealtimeMs = 13_000L,
+                lastRecoveryRealtimeMs = 0L
+            )
+        )
+        // Audio advanced 3s while NO video frame rendered for 2.8s -> MUST trigger recovery
+        assertTrue(
+            shouldTriggerVideoFreezeRecovery(
+                isActivelyPlayingVideo = true,
+                currentPosMs = 23_000L,
+                playingAnchorPosMs = 20_000L,
+                lastVideoFrameRealtimeMs = 10_000L,
+                nowRealtimeMs = 12_800L,
+                lastRecoveryRealtimeMs = 0L
+            )
+        )
+        // Same freeze inside 8s cooldown window -> must NOT loop
+        assertFalse(
+            shouldTriggerVideoFreezeRecovery(
+                isActivelyPlayingVideo = true,
+                currentPosMs = 26_000L,
+                playingAnchorPosMs = 23_000L,
+                lastVideoFrameRealtimeMs = 12_800L,
+                nowRealtimeMs = 16_000L,
+                lastRecoveryRealtimeMs = 12_800L
+            )
+        )
+        // After cooldown expires -> may trigger again
+        assertTrue(
+            shouldTriggerVideoFreezeRecovery(
+                isActivelyPlayingVideo = true,
+                currentPosMs = 31_000L,
+                playingAnchorPosMs = 28_000L,
+                lastVideoFrameRealtimeMs = 17_000L,
+                nowRealtimeMs = 21_000L,
+                lastRecoveryRealtimeMs = 12_800L
+            )
+        )
+    }
+
+    @Test
+    fun `mid playback rebuffer pill shows live torrent stats or online stream status`() {
+        val (torTitle, torStats) = buildMidPlaybackBufferLabels(
+            isTorrent = true,
+            torrentStatus = TorrentStreamStatus(
+                stageText = "Буферизация 4K потока…",
+                seeds = 18,
+                speedKbps = 5_120
+            )
+        )
+        assertEquals("Буферизация 4K потока…", torTitle)
+        assertEquals("▲ 18 сидов · 5.0 МБ/с", torStats)
+
+        val (playingFallbackTitle, playingFallbackStats) = buildMidPlaybackBufferLabels(
+            isTorrent = true,
+            torrentStatus = TorrentStreamStatus(
+                stageText = "Воспроизведение",
+                seeds = 12,
+                speedKbps = 2_560
+            )
+        )
+        assertEquals("Подгрузка торрента…", playingFallbackTitle)
+        assertEquals("▲ 12 сидов · 2.5 МБ/с", playingFallbackStats)
+
+        val (onlineTitle, onlineStats) = buildMidPlaybackBufferLabels(
+            isTorrent = false,
+            torrentStatus = null
+        )
+        assertEquals("Подгрузка потока…", onlineTitle)
+        assertEquals("", onlineStats)
     }
 }
